@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>共编原型</title>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 24px; background: #111; color: #eee; }
+    h1 { font-size: 18px; font-weight: 500; margin: 0 0 8px; }
+    p { color: #aaa; font-size: 13px; margin: 0 0 20px; }
+    #editor { width: 100%; height: 320px; background: #1a1a1a; color: #eee; border: 1px solid #333; border-radius: 8px; padding: 16px; font-size: 15px; line-height: 1.6; resize: vertical; }
+    #status { margin-top: 12px; font-size: 13px; color: #4caf50; }
+    #peers { margin-top: 8px; font-size: 13px; color: #888; }
+    .tag { display: inline-block; padding: 2px 8px; border-radius: 10px; margin-right: 6px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>共编原型 · 单一房间</h1>
+  <p>开两个浏览器窗口打开这个地址，同时编辑下面的文本，看内容是否自动同步。</p>
+  <textarea id="editor" placeholder="在这里输入……"></textarea>
+  <div id="status">连接中……</div>
+  <div id="peers"></div>
+
+  <script type="module">
+    import * as Y from "/node_modules/yjs/dist/yjs.mjs";
+    import { WebsocketProvider } from "/node_modules/y-websocket/dist/y-websocket.mjs";
+
+    const name = "user-" + Math.floor(Math.random() * 900 + 100);
+    const color = "#" + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0");
+
+    const doc = new Y.Doc();
+    const text = doc.getText("content");
+    const provider = new WebsocketProvider("ws://" + location.host, "proto-room", doc);
+    provider.awareness.setLocalStateField("user", { name, color });
+
+    const editor = document.getElementById("editor");
+    const status = document.getElementById("status");
+    const peers = document.getElementById("peers");
+
+    let applying = false;
+
+    editor.addEventListener("input", () => {
+      if (applying) return;
+      const next = editor.value;
+      doc.transact(() => {
+        if (text.toString() !== next) {
+          text.delete(0, text.length);
+          text.insert(0, next);
+        }
+      });
+    });
+
+    text.observe(() => {
+      applying = true;
+      editor.value = text.toString();
+      applying = false;
+    });
+
+    provider.on("status", (event) => {
+      status.textContent = event.status === "connected" ? "已连接" : "已断开（离线可继续输入，上线后自动合并）";
+    });
+
+    const renderPeers = () => {
+      const states = [...provider.awareness.getStates().values()];
+      peers.innerHTML = states
+        .map((s) => `<span class="tag" style="background:${s.user?.color ?? "#444"};color:#000">${s.user?.name ?? "匿名"}</span>`)
+        .join("");
+    };
+    provider.awareness.on("change", renderPeers);
+    renderPeers();
+  </script>
+</body>
+</html>
