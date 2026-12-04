@@ -11,7 +11,8 @@ import { fileURLToPath } from "node:url";
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
 const DATA_DIR = NodePath.join(APP_DIR, "data");
-const DB_FILE = NodePath.join(DATA_DIR, "db.json");
+const WORKSPACE_DIR = NodePath.join(DATA_DIR, "workspaces");
+const DB_FILE = process.env.DB_FILE ? NodePath.resolve(process.env.DB_FILE) : NodePath.join(DATA_DIR, "db.json");
 const ONECLICK_DIR = NodePath.resolve(APP_DIR, "../t3code-fork/docs/fork/config");
 const T3_SETTINGS_FILE = NodePath.join(
   process.env.USERPROFILE || process.env.HOME || "",
@@ -40,8 +41,9 @@ const minutesAgo = (m) => now() - m * 60_000;
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 2,
+    version: 3,
     me,
+    acpSessions: {},
     projects: [
       {
         id: "p_water",
@@ -137,11 +139,18 @@ function seed() {
 function load() {
   try {
     const raw = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
-    if (raw.version === 2) return raw;
+    if (raw.version === 3) return raw;
+    if (raw.version === 2) {
+      raw.version = 3;
+      raw.acpSessions = {};
+      return raw;
+    }
   } catch {
     /* 走下面的初始化 */
   }
   const fresh = seed();
+  fresh.version = 3;
+  fresh.acpSessions = {};
   save(fresh);
   return fresh;
 }
@@ -284,6 +293,14 @@ const ASK_QUESTION = {
   reason: "推荐 A：材料齐了再动笔，后面返工最少。",
 };
 
+function closeRunQuestions(project, runId) {
+  for (const message of project.messages ?? []) {
+    if (message.kind === "question" && message.runId === runId && !message.answer) {
+      message.answer = { optionId: "cancelled", label: "已停止", by: "同舟", at: now(), cancelled: true };
+    }
+  }
+}
+
 function scheduleAssistantReply(projectId, userText) {
   const project = findProject(projectId);
   if (!project) return;
@@ -329,11 +346,31 @@ function scheduleAssistantReply(projectId, userText) {
 function scheduleRealReply(projectId, userText, assistant) {
   setTyping(findProject(projectId), assistant.name);
 
-  openAcpSession(assistant.instanceId)
+  const workspaceDir = workspaceFor(projectId);
+  openAcpSession(assistant.instanceId, workspaceDir)
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
 
+      if (client.busy) {
+        delete live.typing;
+        postMessage(live, {
+          channel: "collab", author: "同舟", role: "system", kind: "text",
+          text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
+        });
+        return;
+      }
+
+      // 真协议路径也出一张运行卡，这样「停止运行」能落到真正的 ACP 会话上。
+      const run = postMessage(live, {
+        channel: "collab", author: assistant.name, role: "assistant", kind: "run",
+        title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+        lines: ["接收任务", "调用助手", "等待回话"], stopped: false,
+        instanceId: assistant.instanceId,
+      });
+
+      client.busy = true;
+      client.activeRunId = run.id;
       let chunks = [];
       client.onText = (text) => chunks.push(text);
       client.onPermission = (params) =>
@@ -344,7 +381,7 @@ function scheduleRealReply(projectId, userText, assistant) {
             label: option.name ?? option.label ?? `选项 ${index + 1}`,
             detail: option.kind ?? "",
           }));
-          postMessage(live, {
+          const question = postMessage(live, {
             channel: "collab",
             author: assistant.name,
             role: "assistant",
@@ -356,35 +393,84 @@ function scheduleRealReply(projectId, userText, assistant) {
             reason: "",
             answer: null,
             acpRequestId: true,
+            runId: run.id,
             instanceId: assistant.instanceId,
           });
+          client.activeQuestionId = question.id;
           client.answerPermission = (optionId) => {
+            if (client.activeQuestionId !== question.id) return;
+            client.activeQuestionId = null;
             resolve({ outcome: "selected", optionId });
             client.answerPermission = null;
           };
           setTimeout(() => {
-            if (client.answerPermission) {
+            if (client.answerPermission && client.activeQuestionId === question.id) {
               client.answerPermission(null);
               client.answerPermission = null;
+              client.activeQuestionId = null;
             }
           }, 120_000);
         });
+      client.cancelActive = () => {
+        client.writePermission?.({ outcome: "cancelled" });
+        client.writePermission = null;
+        client.onPermission = null;
+        client.answerPermission = null;
+        client.activeQuestionId = null;
+      };
 
-      chunks = [];
-      await client.send("session/prompt", {
-        sessionId: client.sessionId,
-        prompt: [{ type: "text", text: String(userText) }],
-      });
+      let stopReason = "end_turn";
+      try {
+        const result = await client.send("session/prompt", {
+          sessionId: client.sessionId,
+          prompt: [{ type: "text", text: String(userText) }],
+        });
+        stopReason = result?.stopReason ?? "end_turn";
+      } catch {
+        stopReason = "cancelled";
+      } finally {
+        client.busy = false;
+        client.activeRunId = null;
+        client.activeQuestionId = null;
+        client.onText = null;
+        client.onPermission = null;
+        client.answerPermission = null;
+        client.writePermission = null;
+        client.cancelActive = null;
+      }
+
       const after = findProject(projectId);
       if (!after) return;
+      const target = after.messages.find((m) => m.id === run.id);
       const text = chunks.join("").trim();
-      postMessage(after, {
-        channel: "collab",
-        author: assistant.name,
-        role: "assistant",
-        kind: "text",
+
+      // 把这一轮写进会话账本，服务重启后靠它恢复上下文。
+      const ledger = ((db.acpSessions ??= {})[assistant.instanceId] ??= { sessionId: client.sessionId, transcript: [] });
+      ledger.sessionId = client.sessionId;
+      ledger.transcript.push(`用户：${userText}`);
+      if (text) ledger.transcript.push(`助手：${text}`);
+      if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
+
+      if (!target || target.stopped || stopReason === "cancelled") {
+        if (target && stopReason === "cancelled") {
+          target.stopped = true;
+          closeRunQuestions(after, run.id);
+        }
+        save();
+        broadcast();
+        return;
+      }
+
+      Object.assign(target, {
+        kind: "result",
+        title: `${assistant.name}处理完了`,
+        minutes: "刚刚",
         text: text || "这一步做完了。",
+        files: [],
       });
+      delete target.lines;
+      save();
+      broadcast();
     })
     .catch((error) => {
       const live = findProject(projectId);
@@ -469,11 +555,24 @@ function applyAnswer(project, message, option) {
 
 function stopRun(project, messageId) {
   const message = project.messages.find((m) => m.id === messageId);
-  if (!message || message.kind !== "run") return false;
+  if (!message || message.kind !== "run" || message.stopped) return false;
   message.stopped = true;
+  closeRunQuestions(project, messageId);
+
+  // 真 ACP 运行：把取消写回助手进程，让 session/prompt 真正中断。
+  if (message.instanceId) {
+    const client = acpSessions.get(message.instanceId);
+    if (client?.sessionId) {
+      client.cancelActive?.();
+      client.notify("session/cancel", { sessionId: client.sessionId });
+    }
+  }
+
   postMessage(project, {
     channel: "collab", author: "同舟", role: "system", kind: "text",
-    text: `已停止「${message.title}」。需要的时候再点一次就行。`,
+    text: message.instanceId
+      ? `已经让助手停下「${message.title}」，后面的步骤不再继续。`
+      : `已停止「${message.title}」。需要的时候再点一次就行。`,
   });
   return true;
 }
@@ -487,6 +586,30 @@ function revertResult(project, messageId) {
     text: `已撤销「${message.title}」的改动，资料恢复到之前的样子。`,
   });
   return true;
+}
+
+// ---------- 项目工作区：助手能真正读写的文件夹 ----------
+
+function workspaceFor(projectId) {
+  const dir = NodePath.join(WORKSPACE_DIR, projectId);
+  NodeFs.mkdirSync(dir, { recursive: true });
+  const intro = NodePath.join(dir, "项目说明.txt");
+  if (!NodeFs.existsSync(intro)) {
+    const project = findProject(projectId);
+    const text = project
+      ? `${project.name}\n目标：${project.goal}\n成员：${(project.members ?? []).map((m) => m.name).join("、")}\n资料：${(project.files ?? []).map((f) => f.name).join("、") || "暂无"}\n`
+      : "同舟项目工作区。\n";
+    NodeFs.writeFileSync(intro, text, "utf8");
+  }
+  return dir;
+}
+
+// 只允许访问工作区内的相对路径，挡住 .. 之类的越界。
+function safeWorkspacePath(dir, relative) {
+  const clean = String(relative ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!clean || clean.split("/").includes("..")) return null;
+  const full = NodePath.resolve(dir, clean);
+  return full.startsWith(NodePath.resolve(dir) + NodePath.sep) ? full : null;
 }
 
 // ---------- ACP 助手会话（T3 的能力，藏在同舟后台） ----------
@@ -519,8 +642,9 @@ function cleanAcpEnvironment() {
   return env;
 }
 
-function openAcpSession(instanceId) {
-  if (acpSessions.has(instanceId)) return acpSessions.get(instanceId);
+function openAcpSession(instanceId, workspaceDir = null) {
+  const existing = acpSessions.get(instanceId);
+  if (existing && (!workspaceDir || existing.workspaceDir === workspaceDir)) return existing;
 
   const instance = readProviderInstance(instanceId);
   if (!instance?.config?.commandPath) {
@@ -541,6 +665,7 @@ function openAcpSession(instanceId) {
       id: instanceId,
       child,
       sessionId: null,
+      workspaceDir,
       onText: null,
       onPermission: null,
       answerPermission: null,
@@ -622,6 +747,41 @@ function openAcpSession(instanceId) {
           void Promise.resolve(client.onPermission?.(message.params)).then((outcome) => {
             client.writePermission?.(outcome ?? { outcome: "cancelled" });
           });
+          continue;
+        }
+        // 助手读文件：从项目工作区读，回 content。
+        if (message.method === "fs/read_text_file" && message.id !== undefined) {
+          const file = safeWorkspacePath(client.workspaceDir, message.params?.path);
+          let content = "";
+          if (file && NodeFs.existsSync(file)) {
+            try { content = NodeFs.readFileSync(file, "utf8"); } catch { content = ""; }
+          }
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content } })}\n`);
+          continue;
+        }
+        // 助手写文件：落到项目工作区，并登记到资料区让界面可见。
+        if (message.method === "fs/write_text_file" && message.id !== undefined) {
+          const file = safeWorkspacePath(client.workspaceDir, message.params?.path);
+          let ok = false;
+          if (file) {
+            try {
+              NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
+              NodeFs.writeFileSync(file, String(message.params?.content ?? ""), "utf8");
+              ok = true;
+              const project = db.projects.find((p) => NodePath.join(WORKSPACE_DIR, p.id) === client.workspaceDir);
+              const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
+              if (project && !project.files.some((f) => f.name === name)) {
+                project.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: `${String(message.params?.content ?? "").length} 字` });
+                save();
+                broadcast();
+              }
+            } catch { ok = false; }
+          }
+          const reply = ok
+            ? { jsonrpc: "2.0", id: message.id, result: {} }
+            : { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "写文件失败" } };
+          child.stdin.write(`${JSON.stringify(reply)}\n`);
+          continue;
         }
       }
     });
@@ -638,10 +798,34 @@ function openAcpSession(instanceId) {
 
     (async () => {
       try {
-        await client.send("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        await client.send("initialize", {
+          protocolVersion: 1,
+          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+        });
         client.notify("notifications/initialized", {});
-        const session = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
-        client.sessionId = session.sessionId;
+        const saved = db.acpSessions?.[instanceId];
+        if (saved?.sessionId) {
+          // 服务重启后恢复上下文：优先 session/load，失败则退回新会话。
+          try {
+            const resumed = await client.send("session/load", {
+              sessionId: saved.sessionId,
+              transcript: saved.transcript ?? [],
+              cwd: APP_DIR,
+              mcpServers: [],
+            });
+            client.sessionId = resumed?.sessionId ?? saved.sessionId;
+          } catch {
+            const fresh = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
+            client.sessionId = fresh.sessionId;
+            db.acpSessions[instanceId] = { sessionId: client.sessionId, transcript: [] };
+            save();
+          }
+        } else {
+          const session = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
+          client.sessionId = session.sessionId;
+          db.acpSessions[instanceId] = { sessionId: client.sessionId, transcript: [] };
+          save();
+        }
         finish(null, client);
       } catch (error) {
         finish(

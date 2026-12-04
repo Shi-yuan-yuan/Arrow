@@ -264,6 +264,7 @@ function loginCard(message) {
 
 function askCard(message) {
   const answered = Boolean(message.answer);
+  const cancelled = Boolean(message.answer?.cancelled);
   const picked = state.picks[message.id] ?? message.options?.find((o) => o.recommend)?.id ?? null;
   const pickedOption = (message.options ?? []).find((o) => o.id === picked);
 
@@ -285,7 +286,9 @@ function askCard(message) {
       <div class="card-head">
         ${
           answered
-            ? '<span class="chip green">已拍板</span>'
+            ? cancelled
+              ? '<span class="chip">已停止</span>'
+              : '<span class="chip green">已拍板</span>'
             : '<span class="pill-amber"><i></i>需要你拍板</span>'
         }
         <span class="ask-title">${esc(message.title ?? "")}</span>
@@ -296,7 +299,9 @@ function askCard(message) {
       ${answered ? "" : message.reason ? `<p class="reason">分析理由：${esc(message.reason.replace(/^推荐\s*[A-Z]：/, ""))}</p>` : ""}
       ${
         answered
-          ? `<div class="picked-line">${ico("check", "ico-sm")}你选了「<b>${esc(message.answer.label)}</b>」，后面的步骤都按它做。</div>`
+          ? cancelled
+            ? `<div class="picked-line">这一步已经停止，这个选择不用再管了。</div>`
+            : `<div class="picked-line">${ico("check", "ico-sm")}你选了「<b>${esc(message.answer.label)}</b>」，后面的步骤都按它做。</div>`
           : `
             <p class="decide">按 ${esc(pickedOption?.letter ?? "它")} 定下来（之后每一步都按它做）</p>
             <button class="btn btn-dark" data-action="confirm" data-message="${message.id}" data-option="${picked ?? ""}">就按这个</button>
@@ -306,6 +311,7 @@ function askCard(message) {
 }
 
 function runCard(message) {
+  const stopped = Boolean(message.stopped);
   const lines = (message.lines ?? [])
     .map((line) => {
       const space = line.indexOf(" ");
@@ -319,14 +325,14 @@ function runCard(message) {
   return `
     <div class="card">
       <div class="card-head">
-        <span class="spinner"></span>
+        ${stopped ? '<span class="chip">已停止</span>' : '<span class="spinner"></span>'}
         <span>${esc(message.title)}</span>
-        <span class="meta">· 进行中</span>
+        <span class="meta">· ${stopped ? "已停止" : "进行中"}</span>
       </div>
       <div class="card-lines">${lines}</div>
       <div class="card-actions">
         <button class="btn btn-ghost btn-sm" data-action="logs">看日志</button>
-        <button class="btn btn-ghost btn-sm" data-action="stop" data-message="${message.id}">停止运行</button>
+        ${stopped ? "" : `<button class="btn btn-ghost btn-sm" data-action="stop" data-message="${message.id}">停止运行</button>`}
       </div>
     </div>`;
 }
