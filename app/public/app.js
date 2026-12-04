@@ -17,6 +17,7 @@ const state = {
   stickBottom: true,
   seen: new Set(),
   loginPoll: null,
+  execPoll: null,
   agentSettings: null,
   editingAgentId: null,
 };
@@ -234,6 +235,7 @@ function renderTopbar() {
   }
   el.topbar.hidden = false;
   const status = projectStatus(p);
+  const busy = (state.data?.executions ?? []).filter((e) => e.status === "working" || e.status === "waiting").length;
   el.topbar.innerHTML = `
     <div class="head-row">
       <div class="crumb">
@@ -243,6 +245,7 @@ function renderTopbar() {
         <span class="chip ${status.cls}">${status.text}</span>
       </div>
       <div class="head-actions">
+        <button class="icon-btn exec-entry" data-action="executions" title="谁在干活" aria-label="谁在干活">${ico("users")}${busy ? `<span class="exec-badge">${busy}</span>` : ""}</button>
         <button class="icon-btn" data-action="settings-agents" title="Agent 设置" aria-label="Agent 设置">${ico("settings")}</button>
         <button class="icon-btn" data-action="toggle-theme" title="切换深浅色" aria-label="切换深浅色">${ico("theme")}</button>
         ${state.railCollapsed ? `<button class="icon-btn" data-action="toggle-rail" title="展开项目配置" aria-label="展开项目配置">${ico("panel")}</button>` : ""}
@@ -498,7 +501,7 @@ function renderChat() {
       </div>
       <div class="messages" id="messages">
         ${state.feedFilter === "related" && state.channel === "collab" ? guideHtml() : ""}
-        ${messages.length ? messages.map((m) => messageHtml(m, p)).join("") : emptyChatHtml(p)}
+        ${messages.length ? messages.map((m) => `<div class="msg-anchor" id="msg-${m.id}">${messageHtml(m, p)}</div>`).join("") : emptyChatHtml(p)}
         ${typingHtml(p)}
       </div>
       <div class="composer-wrap">
@@ -994,8 +997,79 @@ function openModal(title, html) {
 
 function closeModal() {
   stopLoginPoll();
+  stopExecPoll();
   el.modal.hidden = true;
   el.modalBody.innerHTML = "";
+}
+
+/* ---------- 谁在干活：Orca 式 Agent 看板 ---------- */
+
+function stopExecPoll() {
+  if (!state.execPoll) return;
+  clearInterval(state.execPoll);
+  state.execPoll = null;
+}
+
+async function openExecutions() {
+  el.modalTitle.textContent = "谁在干活";
+  el.modalBody.innerHTML = `<p class="modal-note">正在看看谁在干活…</p>`;
+  el.modal.hidden = false;
+  try {
+    state.data = await api("/api/state");
+  } catch {
+    /* 用已有数据先渲染 */
+  }
+  renderExecutions();
+  stopExecPoll();
+  state.execPoll = setInterval(async () => {
+    if (el.modal.hidden || el.modalTitle.textContent !== "谁在干活") return stopExecPoll();
+    try {
+      state.data = await api("/api/state");
+      renderExecutions();
+    } catch {
+      /* 下一轮再试 */
+    }
+  }, 2500);
+}
+
+function renderExecutions() {
+  if (el.modalTitle.textContent !== "谁在干活") return;
+  const list = state.data?.executions ?? [];
+  const meta = {
+    working: { text: "干活中", cls: "working" },
+    waiting: { text: "等你确认", cls: "waiting" },
+    done: { text: "完成", cls: "done" },
+    stopped: { text: "已停止", cls: "stopped" },
+  };
+  if (!list.length) {
+    el.modalBody.innerHTML = `
+      <div class="exec-empty">
+        <b>现在没有 Agent 在干活</b>
+        <p>在项目里发一句话，它就会出现在这里，能看到它走到哪一步、正在写什么。</p>
+      </div>`;
+    return;
+  }
+  el.modalBody.innerHTML = `
+    <p class="modal-note">谁在干活、干到哪一步都在这。点一张卡片，进入那条消息看完整过程。</p>
+    <div class="exec-list">
+      ${list
+        .map((ex) => {
+          const m = meta[ex.status] ?? meta.done;
+          const seconds = Math.max(0, Math.round((Date.now() - (ex.startedAt ?? Date.now())) / 1000));
+          return `
+          <button class="exec-card ${m.cls}" data-action="goto-execution" data-exec-project="${esc(ex.projectId)}" data-run="${esc(ex.runId)}">
+            <div class="exec-top">
+              <span class="exec-dot ${m.cls}"></span>
+              <strong>${esc(ex.agentName)}</strong>
+              <span class="exec-state">${m.text}</span>
+              <span class="exec-time">${seconds}s</span>
+            </div>
+            <div class="exec-project">${esc(ex.projectName)} · ${esc(ex.step || "")}</div>
+            ${ex.output ? `<div class="exec-output">${esc(ex.output.slice(-180))}</div>` : ""}
+          </button>`;
+        })
+        .join("")}
+    </div>`;
 }
 
 /* ---------- 助手登录：不用命令行，点一下就走完授权 ---------- */
@@ -1467,6 +1541,22 @@ document.addEventListener("click", async (event) => {
   if (action === "close-modal") return closeModal();
   if (action === "add-assistant") return assistantModal();
   if (action === "call-agent") return callAgent(target.dataset.id);
+  if (action === "executions") return openExecutions();
+  if (action === "goto-execution") {
+    const projectId = target.dataset.execProject;
+    const runId = target.dataset.run;
+    closeModal();
+    state.activeId = projectId;
+    state.channel = "collab";
+    state.view = "activity";
+    await loadState();
+    render();
+    setTimeout(() => {
+      const anchor = document.getElementById(`msg-${runId}`);
+      (anchor?.firstElementChild ?? anchor)?.scrollIntoView({ block: "center", behavior: "smooth" });
+    }, 150);
+    return;
+  }
   if (action === "settings-agents") return openAgentSettings();
   if (action === "agent-edit") {
     state.editingAgentId = target.dataset.id ?? null;

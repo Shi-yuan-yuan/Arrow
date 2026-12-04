@@ -2424,6 +2424,130 @@ html[data-theme="dark"] .member-row {
 }
 
 /* Agent 设置：先配身份能力，再进项目调用 */
+.msg-anchor {
+  display: contents;
+}
+
+.exec-entry {
+  position: relative;
+}
+
+.exec-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 8px;
+  background: #d99a2b;
+  color: #fff;
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+}
+
+.exec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.exec-card {
+  width: 100%;
+  text-align: left;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--soft);
+  padding: 10px 12px;
+  cursor: pointer;
+  color: inherit;
+  font: inherit;
+}
+
+.exec-card:hover {
+  border-color: var(--ink-2);
+}
+
+.exec-card.waiting {
+  border-color: #d99a2b;
+}
+
+.exec-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.exec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: #9a9aa2;
+}
+
+.exec-dot.working,
+.exec-dot.waiting {
+  background: #d99a2b;
+}
+
+.exec-dot.done {
+  background: #3f8f63;
+}
+
+.exec-dot.stopped {
+  background: #a04b43;
+}
+
+.exec-state {
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.exec-time {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.exec-project {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--ink-2);
+}
+
+.exec-output {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--ink-2);
+  line-height: 1.5;
+  max-height: 54px;
+  overflow: hidden;
+  white-space: pre-wrap;
+}
+
+.exec-empty {
+  padding: 36px 12px;
+  text-align: center;
+  color: var(--ink-2);
+}
+
+.exec-empty b {
+  display: block;
+  color: var(--ink);
+  font-size: 14px;
+  margin-bottom: 6px;
+}
+
+.exec-empty p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 .model-box {
   border: 1px solid var(--line);
   border-radius: 12px;

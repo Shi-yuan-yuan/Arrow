@@ -465,10 +465,31 @@ function scheduleRealReply(projectId, userText, assistant) {
         instanceId: assistant.instanceId,
       });
 
+      executions.set(run.id, {
+        runId: run.id,
+        projectId,
+        projectName: live.name,
+        agentName: assistant.name,
+        instanceId: assistant.instanceId,
+        status: "working",
+        step: "调用助手",
+        output: "",
+        startedAt: now(),
+        updatedAt: now(),
+      });
+
       client.busy = true;
       client.activeRunId = run.id;
       let chunks = [];
-      client.onText = (text) => chunks.push(text);
+      client.onText = (text) => {
+        chunks.push(text);
+        const ex = executions.get(run.id);
+        if (ex) {
+          ex.output = (ex.output + text).slice(-3000);
+          ex.step = "写回话";
+          ex.updatedAt = now();
+        }
+      };
       client.onPermission = (params) =>
         new Promise((resolve) => {
           const options = (params.options ?? []).map((option, index) => ({
@@ -493,9 +514,20 @@ function scheduleRealReply(projectId, userText, assistant) {
             instanceId: assistant.instanceId,
           });
           client.activeQuestionId = question.id;
+          const ex = executions.get(run.id);
+          if (ex) {
+            ex.status = "waiting";
+            ex.step = "等你确认";
+            ex.updatedAt = now();
+          }
           client.answerPermission = (optionId) => {
             if (client.activeQuestionId !== question.id) return;
             client.activeQuestionId = null;
+            if (ex && optionId) {
+              ex.status = "working";
+              ex.step = "按你的选择继续";
+              ex.updatedAt = now();
+            }
             resolve({ outcome: "selected", optionId });
             client.answerPermission = null;
           };
@@ -536,6 +568,12 @@ function scheduleRealReply(projectId, userText, assistant) {
         client.answerPermission = null;
         client.writePermission = null;
         client.cancelActive = null;
+        const ex = executions.get(run.id);
+        if (ex) {
+          ex.status = "done";
+          ex.step = "完成";
+          ex.updatedAt = now();
+        }
       }
 
       const after = findProject(projectId);
@@ -551,6 +589,12 @@ function scheduleRealReply(projectId, userText, assistant) {
       if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
 
       if (!target || target.stopped || stopReason === "cancelled") {
+        const stoppedEx = executions.get(run.id);
+        if (stoppedEx) {
+          stoppedEx.status = "stopped";
+          stoppedEx.step = "已停止";
+          stoppedEx.updatedAt = now();
+        }
         if (target && stopReason === "cancelled") {
           target.stopped = true;
           closeRunQuestions(after, run.id);
@@ -724,6 +768,9 @@ function safeWorkspacePath(dir, relative) {
 // ---------- ACP 助手会话（T3 的能力，藏在同舟后台） ----------
 
 const acpSessions = new Map();
+
+// 谁在干活：每个进行中的 run 一条，前端看板和「点进去看」都读这里。
+const executions = new Map();
 
 function readProviderInstance(instanceId) {
   // 演示助手：随应用自带，走真 ACP 协议，不需要登录，用来验证整条链路。
@@ -1244,7 +1291,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (pathname === "/api/state" && req.method === "GET") {
       const at = now();
       const projects = db.projects.map((p) => (p.typing && p.typing.until > at ? p : { ...p, typing: undefined }));
-      return json(res, 200, { projects, agents: db.agents, me: db.me, online: Math.max(clients.size, 1) });
+      const executionList = [...executions.values()]
+        .filter((ex) => ex.status === "working" || ex.status === "waiting" || now() - ex.updatedAt < 5 * 60_000)
+        .sort((a, b) => b.startedAt - a.startedAt);
+      return json(res, 200, { projects, agents: db.agents, me: db.me, online: Math.max(clients.size, 1), executions: executionList });
     }
 
     if (pathname === "/api/events" && req.method === "GET") {
