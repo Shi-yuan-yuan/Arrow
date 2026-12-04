@@ -442,8 +442,11 @@ function scheduleAssistantReply(projectId, userText) {
 function scheduleRealReply(projectId, userText, assistant) {
   setTyping(findProject(projectId), assistant.name);
 
-  const workspaceDir = workspaceFor(projectId);
-  openAcpSession(assistant.instanceId, workspaceDir)
+  const project = findProject(projectId);
+  const instanceId = assistant.instanceId || "demo";
+  // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
+  const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  openAcpSession(instanceId, workspaceDir)
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
@@ -462,7 +465,9 @@ function scheduleRealReply(projectId, userText, assistant) {
         channel: "collab", author: assistant.name, role: "assistant", kind: "run",
         title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
         lines: ["接收任务", "调用助手", "等待回话"], stopped: false,
-        instanceId: assistant.instanceId,
+        instanceId,
+        sessionKey: sessionKeyFor(instanceId, workspaceDir),
+        worktree: workspaceDir,
       });
 
       executions.set(run.id, {
@@ -470,7 +475,7 @@ function scheduleRealReply(projectId, userText, assistant) {
         projectId,
         projectName: live.name,
         agentName: assistant.name,
-        instanceId: assistant.instanceId,
+        instanceId,
         status: "working",
         step: "调用助手",
         output: "",
@@ -511,7 +516,8 @@ function scheduleRealReply(projectId, userText, assistant) {
             answer: null,
             acpRequestId: true,
             runId: run.id,
-            instanceId: assistant.instanceId,
+            instanceId,
+            sessionKey: sessionKeyFor(instanceId, workspaceDir),
           });
           client.activeQuestionId = question.id;
           const ex = executions.get(run.id);
@@ -582,7 +588,7 @@ function scheduleRealReply(projectId, userText, assistant) {
       const text = chunks.join("").trim();
 
       // 把这一轮写进会话账本，服务重启后靠它恢复上下文。
-      const ledger = ((db.acpSessions ??= {})[assistant.instanceId] ??= { sessionId: client.sessionId, transcript: [] });
+      const ledger = ((db.acpSessions ??= {})[sessionKeyFor(instanceId, workspaceDir)] ??= { sessionId: client.sessionId, transcript: [] });
       ledger.sessionId = client.sessionId;
       ledger.transcript.push(`用户：${userText}`);
       if (text) ledger.transcript.push(`助手：${text}`);
@@ -656,7 +662,8 @@ function applyAnswer(project, message, option) {
   if (message.acpRequestId && message.instanceId) {
     save();
     broadcast();
-    const client = acpSessions.get(message.instanceId);
+    const runMessage = message.runId ? project.messages.find((m) => m.id === message.runId) : null;
+    const client = acpSessions.get(message.sessionKey ?? runMessage?.sessionKey ?? message.instanceId);
     if (client?.answerPermission) {
       client.answerPermission(option.id);
       postMessage(project, {
@@ -714,7 +721,7 @@ function stopRun(project, messageId) {
 
   // 真 ACP 运行：把取消写回助手进程，让 session/prompt 真正中断。
   if (message.instanceId) {
-    const client = acpSessions.get(message.instanceId);
+    const client = acpSessions.get(message.sessionKey ?? message.instanceId);
     if (client?.sessionId) {
       client.cancelActive?.();
       client.notify("session/cancel", { sessionId: client.sessionId });
@@ -757,12 +764,118 @@ function workspaceFor(projectId) {
   return dir;
 }
 
+// ---------- worktree 并行：每个 Agent 一个独立工作区 ----------
+
+const PARALLEL_REPO = "repo";
+const PARALLEL_WORKTREES = "worktrees";
+const GIT_IDENTITY = ["-c", "user.name=同舟", "-c", "user.email=sameboat@local"];
+
+function gitSync(args, cwd) {
+  return NodeChildProcess.execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  }).trim();
+}
+
+function ensureProjectRepo(projectId) {
+  const base = workspaceFor(projectId);
+  const repo = NodePath.join(base, PARALLEL_REPO);
+  if (!NodeFs.existsSync(NodePath.join(repo, ".git"))) {
+    NodeFs.mkdirSync(repo, { recursive: true });
+    NodeFs.writeFileSync(
+      NodePath.join(repo, "README.md"),
+      "# 项目工作区\n\n这是同舟为项目维护的仓库。每个 Agent 在独立 worktree 里干活，确认后再合并。\n",
+      "utf8",
+    );
+    gitSync(["init", "-b", "main"], repo);
+    gitSync([...GIT_IDENTITY, "add", "-A"], repo);
+    gitSync([...GIT_IDENTITY, "commit", "-m", "初始化项目仓库"], repo);
+  }
+  return repo;
+}
+
+function agentWorktree(projectId, agentId) {
+  const repo = ensureProjectRepo(projectId);
+  const dir = NodePath.join(workspaceFor(projectId), PARALLEL_WORKTREES, agentId);
+  const branch = `agent/${agentId}`;
+  if (!NodeFs.existsSync(dir)) {
+    NodeFs.mkdirSync(NodePath.dirname(dir), { recursive: true });
+    try {
+      gitSync(["worktree", "add", "-b", branch, dir, "HEAD"], repo);
+    } catch {
+      gitSync(["worktree", "add", dir, branch], repo);
+    }
+  }
+  return dir;
+}
+
+function worktreeInfo(projectId, agent) {
+  const dir = agentWorktree(projectId, agent.id);
+  const branch = `agent/${agent.id}`;
+  let changed = 0;
+  let ahead = 0;
+  try {
+    const out = gitSync(["status", "--porcelain"], dir);
+    changed = out ? out.split("\n").filter(Boolean).length : 0;
+  } catch {
+    /* 工作区还没建好 */
+  }
+  try {
+    ahead = Number(gitSync(["rev-list", "--count", `main..${branch}`], dir)) || 0;
+  } catch {
+    /* 分支还没提交 */
+  }
+  return { agentId: agent.id, agentName: agent.name, branch, changed, ahead };
+}
+
+function mergeAgentWorktree(projectId, agentId) {
+  const repo = ensureProjectRepo(projectId);
+  const dir = agentWorktree(projectId, agentId);
+  const branch = `agent/${agentId}`;
+  // 先把工作区里的改动提交，否则合并拿不到未提交的文件。
+  try {
+    const pending = gitSync(["status", "--porcelain"], dir);
+    if (pending) {
+      gitSync([...GIT_IDENTITY, "add", "-A"], dir);
+      gitSync([...GIT_IDENTITY, "commit", "-m", `提交 ${branch} 的工作`], dir);
+    }
+  } catch {
+    /* 没有改动 */
+  }
+  gitSync([...GIT_IDENTITY, "checkout", "main"], repo);
+  return gitSync([...GIT_IDENTITY, "merge", "--no-ff", "-m", `合并 ${branch}`, branch], repo);
+}
+
+function discardAgentWorktree(projectId, agentId) {
+  const repo = ensureProjectRepo(projectId);
+  const dir = NodePath.join(workspaceFor(projectId), PARALLEL_WORKTREES, agentId);
+  try {
+    gitSync(["worktree", "remove", "--force", dir], repo);
+  } catch {
+    /* 已经没了 */
+  }
+  try {
+    gitSync(["branch", "-D", `agent/${agentId}`], repo);
+  } catch {
+    /* 分支已经没了 */
+  }
+}
+
 // 只允许访问工作区内的相对路径，挡住 .. 之类的越界。
 function safeWorkspacePath(dir, relative) {
-  const clean = String(relative ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
-  if (!clean || clean.split("/").includes("..")) return null;
-  const full = NodePath.resolve(dir, clean);
-  return full.startsWith(NodePath.resolve(dir) + NodePath.sep) ? full : null;
+  const base = NodePath.resolve(dir);
+  const raw = String(relative ?? "").replace(/\\/g, "/").trim();
+  if (!raw) return null;
+  const candidate = NodePath.isAbsolute(raw) ? raw : NodePath.resolve(base, raw.replace(/^\/+/, ""));
+  const full = NodePath.resolve(candidate);
+  // Windows 盘符大小写可能不一致（d: / D:），统一小写再比较。
+  const baseLower = base.toLowerCase();
+  const fullLower = full.toLowerCase();
+  if (fullLower !== baseLower && !fullLower.startsWith(baseLower + NodePath.sep)) return null;
+  return full;
 }
 
 // ---------- ACP 助手会话（T3 的能力，藏在同舟后台） ----------
@@ -798,10 +911,15 @@ function cleanAcpEnvironment() {
   return env;
 }
 
+function sessionKeyFor(instanceId, workspaceDir) {
+  return `${instanceId}::${workspaceDir ?? ""}`;
+}
+
 function openAcpSession(instanceId, workspaceDir = null) {
-  const existing = acpSessions.get(instanceId);
-  // 始终返回 Promise：会话就绪后 map 里存的是 client 对象，调用方统一 .then。
-  if (existing && (!workspaceDir || existing.workspaceDir === workspaceDir)) return Promise.resolve(existing);
+  const cacheKey = sessionKeyFor(instanceId, workspaceDir);
+  // 同一助手在不同工作区各起一个会话，worktree 并行时才不会串。
+  const existing = acpSessions.get(cacheKey);
+  if (existing) return Promise.resolve(existing);
 
   const instance = readProviderInstance(instanceId);
   if (!instance?.config?.commandPath) {
@@ -809,6 +927,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
   }
 
   const pending = new Promise((resolve, reject) => {
+    const acpCwd = workspaceDir || APP_DIR;
     const launchArgs = [...(instance.config.commandArgs ?? [])];
     // 按当前选定的模型启动；换模型后重建会话即可生效。
     if (instanceId === "codebuddy" && db.llm?.model && !launchArgs.includes("--model")) {
@@ -817,7 +936,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
     const child = NodeChildProcess.spawn(
       instance.config.commandPath,
       launchArgs,
-      { stdio: ["pipe", "pipe", "pipe"], shell: false, env: cleanAcpEnvironment(), windowsHide: true },
+      { stdio: ["pipe", "pipe", "pipe"], shell: false, env: cleanAcpEnvironment(), windowsHide: true, cwd: acpCwd },
     );
     let buffer = "";
     let nextId = 10;
@@ -844,7 +963,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
       },
       close() {
         if (!child.killed) child.kill();
-        acpSessions.delete(instanceId);
+        acpSessions.delete(cacheKey);
       },
     };
 
@@ -854,10 +973,10 @@ function openAcpSession(instanceId, workspaceDir = null) {
       clearTimeout(timer);
       if (error) {
         child.kill();
-        acpSessions.delete(instanceId);
+        acpSessions.delete(cacheKey);
         reject(error);
       } else {
-        acpSessions.set(instanceId, client);
+        acpSessions.set(cacheKey, client);
         resolve(client);
       }
     };
@@ -924,13 +1043,14 @@ function openAcpSession(instanceId, workspaceDir = null) {
         // 助手写文件：落到项目工作区，并登记到资料区让界面可见。
         if (message.method === "fs/write_text_file" && message.id !== undefined) {
           const file = safeWorkspacePath(client.workspaceDir, message.params?.path);
+          if (process.env.DEBUG_LOGIN) console.error("[fs write]", message.params?.path, "=>", file);
           let ok = false;
           if (file) {
             try {
               NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
               NodeFs.writeFileSync(file, String(message.params?.content ?? ""), "utf8");
               ok = true;
-              const project = db.projects.find((p) => NodePath.join(WORKSPACE_DIR, p.id) === client.workspaceDir);
+              const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(WORKSPACE_DIR, p.id)));
               const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
               if (project && !project.files.some((f) => f.name === name)) {
                 project.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: `${String(message.params?.content ?? "").length} 字` });
@@ -954,7 +1074,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
         entry.fail({ code: "exited", message: `助手退出（${code ?? signal}）` });
       }
       waiting.clear();
-      acpSessions.delete(instanceId);
+      acpSessions.delete(cacheKey);
       if (!settled) finish({ code: "exited", message: `助手退出（${code ?? signal}）` }, null);
     });
 
@@ -965,27 +1085,27 @@ function openAcpSession(instanceId, workspaceDir = null) {
           clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
         });
         client.notify("notifications/initialized", {});
-        const saved = db.acpSessions?.[instanceId];
+        const saved = db.acpSessions?.[cacheKey];
         if (saved?.sessionId) {
           // 服务重启后恢复上下文：优先 session/load，失败则退回新会话。
           try {
             const resumed = await client.send("session/load", {
               sessionId: saved.sessionId,
               transcript: saved.transcript ?? [],
-              cwd: APP_DIR,
+              cwd: acpCwd,
               mcpServers: [],
             });
             client.sessionId = resumed?.sessionId ?? saved.sessionId;
           } catch {
-            const fresh = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
+            const fresh = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
             client.sessionId = fresh.sessionId;
-            db.acpSessions[instanceId] = { sessionId: client.sessionId, transcript: [] };
+            db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
             save();
           }
         } else {
-          const session = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
+          const session = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
           client.sessionId = session.sessionId;
-          db.acpSessions[instanceId] = { sessionId: client.sessionId, transcript: [] };
+          db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
           save();
         }
         finish(null, client);
@@ -1002,7 +1122,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
   });
 
   pending.workspaceDir = workspaceDir;
-  acpSessions.set(instanceId, pending);
+  acpSessions.set(cacheKey, pending);
   return pending;
 }
 
@@ -1343,6 +1463,58 @@ const server = NodeHttp.createServer(async (req, res) => {
       return json(res, 201, { project });
     }
 
+    // 并行工作区：查看 / 合并 / 丢弃
+    const worktreeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/worktrees(?:\/([^/]+))?(?:\/(merge|discard))?$/);
+    if (worktreeMatch) {
+      const project = findProject(worktreeMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const agentId = worktreeMatch[2];
+      const op = worktreeMatch[3];
+
+      if (!agentId && req.method === "GET") {
+        const list = (project.assistants ?? []).map((agent) => {
+          try {
+            return worktreeInfo(project.id, agent);
+          } catch (error) {
+            return {
+              agentId: agent.id,
+              agentName: agent.name,
+              branch: `agent/${agent.id}`,
+              changed: 0,
+              ahead: 0,
+              error: String(error.message ?? error),
+            };
+          }
+        });
+        return json(res, 200, { enabled: Boolean(project.parallel), worktrees: list });
+      }
+
+      if (agentId && op === "merge" && req.method === "POST") {
+        try {
+          const output = mergeAgentWorktree(project.id, agentId);
+          save();
+          broadcast();
+          return json(res, 200, { ok: true, output });
+        } catch (error) {
+          const detail = String(error.stderr ?? error.message ?? error).slice(0, 400);
+          return json(res, 409, { error: `合并没成功：${detail}` });
+        }
+      }
+
+      if (agentId && op === "discard" && req.method === "POST") {
+        try {
+          discardAgentWorktree(project.id, agentId);
+        } catch {
+          /* 已经清掉了 */
+        }
+        save();
+        broadcast();
+        return json(res, 200, { ok: true });
+      }
+
+      return json(res, 404, { error: "没有这个操作" });
+    }
+
     const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+)(?:\/([^/]+))?)?$/);
     if (rest) {
       const project = findProject(rest[1]);
@@ -1351,13 +1523,34 @@ const server = NodeHttp.createServer(async (req, res) => {
 
       if (!action && req.method === "GET") return json(res, 200, { project });
 
+      if (action === "parallel" && req.method === "POST") {
+        const body = await readBody(req);
+        project.parallel = Boolean(body.enabled);
+        if (project.parallel) {
+          try {
+            ensureProjectRepo(project.id);
+            for (const agent of project.assistants ?? []) agentWorktree(project.id, agent.id);
+          } catch (error) {
+            project.parallel = false;
+            return json(res, 500, { error: `没能建并行工作区：${String(error.message ?? error).slice(0, 200)}` });
+          }
+        }
+        save();
+        broadcast();
+        return json(res, 200, { enabled: project.parallel });
+      }
+
       if (action === "messages" && req.method === "POST") {
         const body = await readBody(req);
         const text = String(body.text ?? "").trim();
         if (!text) return json(res, 400, { error: "说点什么再发" });
         const channel = body.channel === "team" ? "team" : "collab";
         const message = postMessage(project, { channel, author: body.author ?? "我", role: "human", kind: "text", text });
-        if (channel === "collab") scheduleAssistantReply(project.id, text);
+        if (channel === "collab") {
+          const target = body.assistantId ? project.assistants.find((a) => a.id === body.assistantId) : null;
+          if (target) scheduleRealReply(project.id, text, target);
+          else scheduleAssistantReply(project.id, text);
+        }
         return json(res, 201, { message });
       }
 

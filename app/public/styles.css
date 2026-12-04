@@ -2447,6 +2447,32 @@ html[data-theme="dark"] .member-row {
   text-align: center;
 }
 
+.parallel-head {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  justify-content: space-between;
+  margin-top: 12px;
+}
+
+.parallel-copy b {
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.parallel-copy p {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-2);
+}
+
+.parallel-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+
 .exec-list {
   display: flex;
   flex-direction: column;

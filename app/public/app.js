@@ -883,6 +883,12 @@ function renderRail() {
     </div>
     <div class="rail-body config-body">
       ${cards}
+      <button class="config-card" data-action="parallel">
+        <span class="cfg-icon">${ico("folder")}</span>
+        <span class="cfg-copy"><strong>并行工作区</strong><small>${p.parallel ? "每位 Agent 独立 worktree" : "开启后互不覆盖"}</small></span>
+        <span class="cfg-count">${p.parallel ? "已开启" : "未开启"}</span>
+        <span class="cfg-add">${ico("chevron", "ico-sm")}</span>
+      </button>
       <div class="rail-members">
         <div class="rail-members-head"><span>协作成员</span><button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button></div>
         <div class="member-stack">
@@ -1030,6 +1036,64 @@ async function openExecutions() {
       /* 下一轮再试 */
     }
   }, 2500);
+}
+
+/* ---------- 并行工作区 ---------- */
+
+async function openParallel() {
+  const p = project();
+  if (!p) return;
+  el.modalTitle.textContent = "并行工作区";
+  el.modalBody.innerHTML = `<p class="modal-note">正在读取工作区…</p>`;
+  el.modal.hidden = false;
+  await renderParallel();
+}
+
+async function renderParallel() {
+  const p = project();
+  if (!p || el.modalTitle.textContent !== "并行工作区") return;
+  let data;
+  try {
+    data = await api(`/api/projects/${p.id}/worktrees`);
+  } catch (error) {
+    el.modalBody.innerHTML = `<p class="modal-note">读取失败：${esc(error.message)}</p>`;
+    return;
+  }
+  const enabled = Boolean(data.enabled);
+  const list = data.worktrees ?? [];
+  el.modalBody.innerHTML = `
+    <div class="parallel-head">
+      <div class="parallel-copy">
+        <b>${enabled ? "已开启并行" : "并行还没开"}</b>
+        <p>开启后，每位 Agent 在独立 worktree 里干活，互不覆盖；做完可以逐个合并或丢弃。</p>
+      </div>
+      <button class="btn ${enabled ? "btn-ghost" : "btn-dark"} btn-sm" data-action="parallel-toggle" data-enabled="${enabled ? "0" : "1"}">${enabled ? "关闭并行" : "开启并行"}</button>
+    </div>
+    <div class="exec-list">
+      ${
+        list
+          .map(
+            (wt) => `
+        <div class="exec-card">
+          <div class="exec-top">
+            <strong>${esc(wt.agentName)}</strong>
+            <span class="exec-state">${wt.changed ? `${wt.changed} 个改动` : "没有改动"}</span>
+            <span class="exec-time">${wt.ahead ? `领先 ${wt.ahead} 次提交` : ""}</span>
+          </div>
+          <div class="exec-project">${esc(wt.branch)}</div>
+          ${
+            wt.error
+              ? `<div class="exec-output">${esc(wt.error)}</div>`
+              : `<div class="parallel-actions">
+                  <button class="btn btn-ghost btn-sm" data-action="parallel-merge" data-agent="${esc(wt.agentId)}" ${wt.changed || wt.ahead ? "" : "disabled"}>合并到 main</button>
+                  <button class="btn btn-ghost btn-sm" data-action="parallel-discard" data-agent="${esc(wt.agentId)}">丢弃</button>
+                </div>`
+          }
+        </div>`,
+          )
+          .join("") || `<p class="modal-note">项目里还没有 Agent，先接入一位。</p>`
+      }
+    </div>`;
 }
 
 function renderExecutions() {
@@ -1541,6 +1605,47 @@ document.addEventListener("click", async (event) => {
   if (action === "close-modal") return closeModal();
   if (action === "add-assistant") return assistantModal();
   if (action === "call-agent") return callAgent(target.dataset.id);
+  if (action === "parallel") return openParallel();
+  if (action === "parallel-toggle") {
+    const p = project();
+    if (!p) return;
+    const enabled = target.dataset.enabled === "1";
+    try {
+      await api(`/api/projects/${p.id}/parallel`, { method: "POST", body: { enabled } });
+      await loadState();
+      await renderParallel();
+      toast(enabled ? "并行已开启，每位 Agent 各用一个工作区" : "并行已关闭");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "parallel-merge") {
+    const p = project();
+    if (!p) return;
+    try {
+      await api(`/api/projects/${p.id}/worktrees/${target.dataset.agent}/merge`, { method: "POST", body: {} });
+      await loadState();
+      await renderParallel();
+      toast("已合并到 main");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "parallel-discard") {
+    const p = project();
+    if (!p) return;
+    try {
+      await api(`/api/projects/${p.id}/worktrees/${target.dataset.agent}/discard`, { method: "POST", body: {} });
+      await loadState();
+      await renderParallel();
+      toast("已丢弃这个工作区");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
   if (action === "executions") return openExecutions();
   if (action === "goto-execution") {
     const projectId = target.dataset.execProject;
