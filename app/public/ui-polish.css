@@ -146,6 +146,9 @@ body {
 }
 
 .modal-body {
+  /* 弹层用 flex 撑高度：不写 flex/min-height 的话内容会被 .modal 的 overflow:hidden 裁掉，底部按钮点不到 */
+  flex: 1 1 auto;
+  min-height: 0;
   overflow: auto;
 }
 

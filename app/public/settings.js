@@ -22,6 +22,31 @@ const THEMES = [
 
 let settingsEl = null;
 let systemThemeQuery = null;
+let editingModelId = null;
+let modelCache = [];
+
+async function apiJson(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    headers: { "content-type": "application/json", ...(options.headers ?? {}) },
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+function formatBytes(value) {
+  const number = Number(value) || 0;
+  if (number < 1024) return `${number} B`;
+  const units = ["KB", "MB", "GB", "TB"];
+  let size = number / 1024;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size >= 10 ? size.toFixed(0) : size.toFixed(1)} ${units[index]}`;
+}
 
 function escHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -150,7 +175,9 @@ function settingsMarkup() {
       <div class="tz-set-body">
         <nav class="tz-set-nav" aria-label="设置分区">
           <button class="on" data-tz-tab="appearance">外观</button>
+          <button data-tz-tab="models">模型</button>
           <button data-tz-tab="agent">Agent</button>
+          <button data-tz-tab="storage">存储</button>
           <button data-tz-tab="notify">通知</button>
           <button data-tz-tab="about">关于</button>
         </nav>
@@ -180,12 +207,116 @@ function settingsMarkup() {
           </div>
         </section>
 
+        <section class="tz-set-pane" data-tz-pane="models" hidden>
+          <div class="tz-set-section">
+            <div class="tz-model-head">
+              <div>
+                <p class="tz-set-label">自定义模型</p>
+                <p class="tz-set-desc">OpenAI 兼容接口。保存后，在 Agent 设置的「调用模型」里选它。</p>
+              </div>
+              <button class="btn btn-dark btn-sm" data-tz-model-add>添加模型</button>
+            </div>
+            <div id="tz-model-list"><p class="tz-set-desc">正在读取…</p></div>
+          </div>
+
+          <div class="tz-set-section" id="tz-model-form" hidden>
+            <p class="tz-set-label" id="tz-model-form-title">添加模型</p>
+            <div class="tz-form-grid">
+              <label class="tz-form-field">供应商预设
+                <select data-tz-model-field="provider">
+                  <option value="openai">OpenAI</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="custom">自定义</option>
+                </select>
+              </label>
+              <label class="tz-form-field">显示名称
+                <input data-tz-model-field="name" placeholder="例如：我的 GPT-4o" autocomplete="off" />
+              </label>
+            </div>
+            <label class="tz-form-field">接口地址
+              <input data-tz-model-field="baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" />
+            </label>
+            <label class="tz-form-field">API Key
+              <span class="tz-key-row">
+                <input type="password" data-tz-model-field="apiKey" placeholder="输入你的 API Key" autocomplete="off" />
+                <button class="btn btn-ghost btn-sm" data-tz-model-test>测试连接</button>
+              </span>
+            </label>
+            <label class="tz-form-field">模型名称
+              <input data-tz-model-field="model" placeholder="例如：gpt-4o 或 openai/gpt-4o" autocomplete="off" />
+            </label>
+            <div class="tz-advanced">
+              <p class="tz-set-label">高级配置</p>
+              <div class="tz-checks">
+                <label><input type="checkbox" data-tz-adv="tools" />工具调用</label>
+                <label><input type="checkbox" data-tz-adv="image" />图片输入</label>
+                <label><input type="checkbox" data-tz-adv="thinking" />思考模式</label>
+                <label><input type="checkbox" data-tz-adv="protocol" />自定义协议</label>
+                <label><input type="checkbox" data-tz-adv="responses" />OpenAI Responses API</label>
+              </div>
+              <div class="tz-form-grid">
+                <label class="tz-form-field">输入上限
+                  <select data-tz-model-field="inputLimit">
+                    <option value="">使用提供商默认值</option>
+                    <option value="32000">32K</option>
+                    <option value="64000">64K</option>
+                    <option value="128000">128K</option>
+                    <option value="256000">256K</option>
+                  </select>
+                </label>
+                <label class="tz-form-field">输出上限
+                  <select data-tz-model-field="outputLimit">
+                    <option value="">使用提供商默认值</option>
+                    <option value="8000">8K</option>
+                    <option value="16000">16K</option>
+                    <option value="32000">32K</option>
+                    <option value="64000">64K</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="tz-form-status" id="tz-model-status" hidden></div>
+            <div class="tz-form-actions">
+              <button class="btn btn-ghost" data-tz-model-cancel>取消</button>
+              <button class="btn btn-dark" data-tz-model-save>保存</button>
+            </div>
+          </div>
+        </section>
+
         <section class="tz-set-pane" data-tz-pane="agent" hidden>
           <div class="tz-set-section">
             <p class="tz-set-label">每位 Agent 独立模型</p>
             <p class="tz-set-desc">CodeBuddy、Codex、Trae 等 Agent 各自选择模型，换一个不会影响其他 Agent。</p>
             <div id="tz-agent-list"><p class="tz-set-desc">正在读取 Agent…</p></div>
             <p class="tz-set-desc">新增 Agent 或改连接：点顶栏齿轮「Agent 设置」。把已配置的 Agent 加进项目：点项目顶栏「接入 Agent」。</p>
+          </div>
+        </section>
+
+        <section class="tz-set-pane" data-tz-pane="storage" hidden>
+          <div class="tz-set-section">
+            <p class="tz-set-label">系统缓存目录</p>
+            <p class="tz-set-desc">存放对话记录、运行缓存与临时文件。</p>
+            <div class="tz-path-row">
+              <code id="tz-cache-dir">读取中…</code>
+              <button class="btn btn-ghost btn-sm" data-tz-open="cache">打开目录</button>
+            </div>
+            <div class="tz-disk">
+              <span class="tz-disk-track"><i id="tz-disk-used"></i></span>
+              <span class="tz-disk-copy" id="tz-disk-copy">磁盘占用读取中…</span>
+            </div>
+          </div>
+          <div class="tz-set-section">
+            <p class="tz-set-label">工作空间存储路径</p>
+            <p class="tz-set-desc">新建任务、分组时自动存放在该路径下；修改后不影响已有数据。</p>
+            <div class="tz-path-row">
+              <code id="tz-workspace-dir">读取中…</code>
+              <button class="btn btn-ghost btn-sm" data-tz-open="workspace">打开目录</button>
+            </div>
+            <div class="tz-path-edit">
+              <input id="tz-workspace-input" placeholder="例如：D:\workbuddy" autocomplete="off" />
+              <button class="btn btn-dark btn-sm" data-tz-workspace-save>更改</button>
+            </div>
+            <div class="tz-form-status" id="tz-storage-status" hidden></div>
           </div>
         </section>
 
@@ -232,6 +363,210 @@ function settingsMarkup() {
   </div>`;
 }
 
+function modelField(name) {
+  return settingsEl?.querySelector(`[data-tz-model-field="${name}"]`) ?? null;
+}
+
+function setModelStatus(text, tone = "") {
+  const box = settingsEl?.querySelector("#tz-model-status");
+  if (!box) return;
+  box.hidden = !text;
+  box.textContent = text;
+  box.className = `tz-form-status ${tone}`.trim();
+}
+
+async function loadCustomModels() {
+  const list = settingsEl?.querySelector("#tz-model-list");
+  if (!list) return;
+  list.innerHTML = '<p class="tz-set-desc">正在读取…</p>';
+  try {
+    const data = await apiJson("/api/settings/custom-models");
+    modelCache = Array.isArray(data.items) ? data.items : [];
+    if (!modelCache.length) {
+      list.innerHTML = '<p class="tz-set-desc">还没有自定义模型。点「添加模型」接入一个 OpenAI 兼容接口。</p>';
+      return;
+    }
+    list.innerHTML = modelCache
+      .map((item) => `
+        <div class="tz-model-item">
+          <div class="tz-model-copy">
+            <strong>${escHtml(item.name)}</strong>
+            <small>${escHtml(item.model)} · ${escHtml(item.baseUrl)}</small>
+          </div>
+          <span class="tz-model-key">${item.hasKey ? escHtml(item.apiKeyMasked) : "无 Key"}</span>
+          <div class="tz-model-actions">
+            <button class="btn btn-ghost btn-sm" data-tz-model-edit="${escHtml(item.id)}">编辑</button>
+            <button class="btn btn-ghost btn-sm" data-tz-model-del="${escHtml(item.id)}">删除</button>
+          </div>
+        </div>`)
+      .join("");
+  } catch (error) {
+    list.innerHTML = `<p class="tz-set-desc">读取失败：${escHtml(error.message)}</p>`;
+  }
+}
+
+function openModelForm(item = null) {
+  if (!settingsEl) return;
+  editingModelId = item?.id ?? null;
+  const form = settingsEl.querySelector("#tz-model-form");
+  const title = settingsEl.querySelector("#tz-model-form-title");
+  if (!form || !title) return;
+  title.textContent = item ? "编辑模型" : "添加模型";
+  const setValue = (name, value) => {
+    const field = modelField(name);
+    if (field) field.value = value ?? "";
+  };
+  const provider = ["openai", "deepseek", "custom"].includes(item?.provider) ? item.provider : "custom";
+  setValue("provider", provider);
+  setValue("name", item?.name ?? "");
+  setValue("baseUrl", item?.baseUrl ?? (provider === "openai" ? "https://api.openai.com/v1" : provider === "deepseek" ? "https://api.deepseek.com/v1" : ""));
+  setValue("model", item?.model ?? "");
+  setValue("inputLimit", item?.inputLimit ?? "");
+  setValue("outputLimit", item?.outputLimit ?? "");
+  const key = modelField("apiKey");
+  if (key) {
+    key.value = "";
+    key.placeholder = item ? "已保存，留空不修改" : "输入你的 API Key";
+  }
+  settingsEl.querySelectorAll("[data-tz-adv]").forEach((checkbox) => {
+    checkbox.checked = Boolean(item?.advanced?.[checkbox.dataset.tzAdv]);
+  });
+  setModelStatus("");
+  form.hidden = false;
+  form.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+function readModelForm() {
+  const value = (name) => modelField(name)?.value.trim() ?? "";
+  const advanced = {};
+  settingsEl.querySelectorAll("[data-tz-adv]").forEach((checkbox) => {
+    advanced[checkbox.dataset.tzAdv] = checkbox.checked;
+  });
+  return {
+    id: editingModelId || undefined,
+    provider: value("provider") || "custom",
+    name: value("name"),
+    baseUrl: value("baseUrl"),
+    apiKey: modelField("apiKey")?.value.trim() ?? "",
+    model: value("model"),
+    advanced,
+    inputLimit: value("inputLimit"),
+    outputLimit: value("outputLimit"),
+  };
+}
+
+async function testCustomModel() {
+  const body = readModelForm();
+  if (!/^https?:\/\//i.test(body.baseUrl)) return setModelStatus("接口地址要以 http:// 或 https:// 开头", "bad");
+  if (!body.model) return setModelStatus("先填模型名称", "bad");
+  const button = settingsEl?.querySelector("[data-tz-model-test]");
+  if (button) button.disabled = true;
+  setModelStatus("正在测试连接…");
+  try {
+    const result = await apiJson("/api/settings/custom-models/test", {
+      method: "POST",
+      body: JSON.stringify({
+        id: body.id,
+        baseUrl: body.baseUrl,
+        apiKey: body.apiKey,
+        model: body.model,
+      }),
+    });
+    if (result.ok) setModelStatus(`连接成功 · ${result.latency}ms`, "ok");
+    else setModelStatus(`连接失败：${result.message}`, "bad");
+  } catch (error) {
+    setModelStatus(`连接失败：${error.message}`, "bad");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function saveCustomModel() {
+  const body = readModelForm();
+  if (!body.name) return setModelStatus("给它起个名字，方便在 Agent 设置里认出来", "bad");
+  if (!/^https?:\/\//i.test(body.baseUrl)) return setModelStatus("接口地址要以 http:// 或 https:// 开头", "bad");
+  if (!body.model) return setModelStatus("先填模型名称", "bad");
+  const button = settingsEl?.querySelector("[data-tz-model-save]");
+  if (button) button.disabled = true;
+  setModelStatus("正在保存…");
+  try {
+    await apiJson("/api/settings/custom-models", { method: "POST", body: JSON.stringify(body) });
+    editingModelId = null;
+    const form = settingsEl?.querySelector("#tz-model-form");
+    if (form) form.hidden = true;
+    setModelStatus("");
+    await loadCustomModels();
+  } catch (error) {
+    setModelStatus(`保存失败：${error.message}`, "bad");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function deleteCustomModel(id) {
+  if (!id) return;
+  if (!window.confirm("删除这个模型？已接入它的 Agent 需要重新连接。")) return;
+  try {
+    await apiJson(`/api/settings/custom-models/${encodeURIComponent(id)}`, { method: "DELETE" });
+    await loadCustomModels();
+  } catch (error) {
+    setModelStatus(`删除失败：${error.message}`, "bad");
+  }
+}
+
+function setStorageStatus(text, tone = "") {
+  const box = settingsEl?.querySelector("#tz-storage-status");
+  if (!box) return;
+  box.hidden = !text;
+  box.textContent = text;
+  box.className = `tz-form-status ${tone}`.trim();
+}
+
+async function loadStorage() {
+  try {
+    const data = await apiJson("/api/settings/storage");
+    settingsEl.querySelector("#tz-cache-dir").textContent = data.cacheDir ?? "—";
+    settingsEl.querySelector("#tz-workspace-dir").textContent = data.workspaceDir ?? "—";
+    const input = settingsEl.querySelector("#tz-workspace-input");
+    if (input) input.value = data.workspaceDir ?? "";
+    if (data.disk) {
+      const percent = Math.max(0, Math.min(100, (data.disk.used / data.disk.total) * 100));
+      const used = settingsEl.querySelector("#tz-disk-used");
+      if (used) used.style.width = `${percent.toFixed(1)}%`;
+      const copy = settingsEl.querySelector("#tz-disk-copy");
+      if (copy) copy.textContent = `已用 ${formatBytes(data.disk.used)} / 共 ${formatBytes(data.disk.total)} · 可用 ${formatBytes(data.disk.free)}`;
+    }
+    setStorageStatus("");
+  } catch (error) {
+    setStorageStatus(`读取存储信息失败：${error.message}`, "bad");
+  }
+}
+
+async function openStorageDir(which) {
+  try {
+    await apiJson("/api/settings/storage/open", { method: "POST", body: JSON.stringify({ which }) });
+  } catch (error) {
+    setStorageStatus(`打不开目录：${error.message}`, "bad");
+  }
+}
+
+async function saveWorkspacePath() {
+  const input = settingsEl?.querySelector("#tz-workspace-input");
+  const path = input?.value.trim() ?? "";
+  if (!path) return setStorageStatus("先填一个目录", "bad");
+  try {
+    const data = await apiJson("/api/settings/storage/workspace", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+    settingsEl.querySelector("#tz-workspace-dir").textContent = data.workspaceDir ?? path;
+    setStorageStatus("已保存，新任务会写到这个目录", "ok");
+    await loadStorage();
+  } catch (error) {
+    setStorageStatus(`更改失败：${error.message}`, "bad");
+  }
+}
+
 function ensureSettingsModal() {
   if (settingsEl) return settingsEl;
   const holder = document.createElement("div");
@@ -251,6 +586,37 @@ function ensureSettingsModal() {
     if (size) applySize(size.dataset.tzSize);
     const notify = event.target.closest("[data-tz-notify]");
     if (notify) toggleNotify(notify);
+    const modelAdd = event.target.closest("[data-tz-model-add]");
+    if (modelAdd) openModelForm();
+    const modelEdit = event.target.closest("[data-tz-model-edit]");
+    if (modelEdit) openModelForm(modelCache.find((item) => item.id === modelEdit.dataset.tzModelEdit) ?? null);
+    const modelDelete = event.target.closest("[data-tz-model-del]");
+    if (modelDelete) deleteCustomModel(modelDelete.dataset.tzModelDel);
+    const modelTest = event.target.closest("[data-tz-model-test]");
+    if (modelTest) testCustomModel();
+    const modelSave = event.target.closest("[data-tz-model-save]");
+    if (modelSave) saveCustomModel();
+    const modelCancel = event.target.closest("[data-tz-model-cancel]");
+    if (modelCancel) {
+      editingModelId = null;
+      const form = settingsEl.querySelector("#tz-model-form");
+      if (form) form.hidden = true;
+      setModelStatus("");
+    }
+    const openDir = event.target.closest("[data-tz-open]");
+    if (openDir) openStorageDir(openDir.dataset.tzOpen);
+    const workspaceSave = event.target.closest("[data-tz-workspace-save]");
+    if (workspaceSave) saveWorkspacePath();
+  });
+
+  settingsEl.addEventListener("change", (event) => {
+    if (!event.target.matches('[data-tz-model-field="provider"]')) return;
+    const presets = {
+      openai: "https://api.openai.com/v1",
+      deepseek: "https://api.deepseek.com/v1",
+    };
+    const base = modelField("baseUrl");
+    if (base && presets[event.target.value]) base.value = presets[event.target.value];
   });
 
   document.addEventListener("keydown", (event) => {
@@ -285,6 +651,8 @@ function switchTab(id) {
     pane.hidden = pane.dataset.tzPane !== id;
   });
   if (id === "agent") loadAgents();
+  if (id === "models") loadCustomModels();
+  if (id === "storage") loadStorage();
 }
 
 async function loadAgents() {
