@@ -1101,8 +1101,12 @@ async function openAgentSettings() {
 
 async function loadAgentSettings() {
   try {
-    const [config, scan] = await Promise.all([api("/api/settings/agents"), api("/api/agents/scan")]);
-    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [] };
+    const [config, scan, llm] = await Promise.all([
+      api("/api/settings/agents"),
+      api("/api/agents/scan"),
+      api("/api/settings/llm"),
+    ]);
+    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [], llm };
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
   } catch (error) {
@@ -1111,7 +1115,14 @@ async function loadAgentSettings() {
 }
 
 function renderAgentSettings() {
-  const { agents, scan } = state.agentSettings ?? { agents: [], scan: [] };
+  const { agents, scan, llm } = state.agentSettings ?? { agents: [], scan: [], llm: { models: [], current: "" } };
+  const currentModel = (llm?.models ?? []).find((m) => m.id === llm?.current);
+  const modelOptions = (llm?.models ?? [])
+    .map(
+      (m) =>
+        `<option value="${esc(m.id)}" ${llm?.current === m.id ? "selected" : ""}>${esc(m.label)} — ${esc(m.note)}</option>`,
+    )
+    .join("");
   const editing = agents.find((a) => a.id === state.editingAgentId);
   const values = new Set(scan.map((item) => item.instanceId ?? item.name));
   if (editing && editing.instanceId) values.add(editing.instanceId);
@@ -1142,6 +1153,14 @@ function renderAgentSettings() {
 
   el.modalBody.innerHTML = `
     <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入助手」直接调用。主 Agent 会排在最前面。</p>
+    <div class="model-box">
+      <div class="model-head">
+        <span>对话模型</span>
+        <span class="model-current">${esc(currentModel?.label ?? llm?.current ?? "未设置")}</span>
+      </div>
+      <select id="llmModel">${modelOptions}</select>
+      <div class="hint">额度用完或某个模型太慢时，换一个就能接着干；下一句话自动生效，不用重启。</div>
+    </div>
     <div class="agent-settings-list">${rows || '<p class="modal-note">还没有配置 Agent，用下面的表单加一个。</p>'}</div>
     <div class="agent-form">
       <div class="field"><label>名字</label><input id="agName" value="${esc(editing?.name ?? "")}" placeholder="例如：小淀" autocomplete="off" /></div>
@@ -1158,6 +1177,17 @@ function renderAgentSettings() {
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
       <button class="btn btn-dark" data-action="agent-save">${editing ? "更新 Agent" : "保存 Agent"}</button>
     </div>`;
+
+  $("#llmModel")?.addEventListener("change", async (event) => {
+    const model = event.target.value;
+    try {
+      await api("/api/settings/llm", { method: "PATCH", body: { model } });
+      toast("模型已切换，下一句就按新模型干");
+      await loadAgentSettings();
+    } catch (error) {
+      toast(error.message);
+    }
+  });
 }
 
 async function saveAgent() {

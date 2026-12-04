@@ -41,6 +41,22 @@ const minutesAgo = (m) => now() - m * 60_000;
 
 const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules"];
 
+// CodeBuddy Code 支持的模型（来自 CLI --help）；换模型是额度用完时最直接的出路。
+const MODEL_CATALOG = [
+  { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "快、省额度，日常推荐" },
+  { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", note: "更强，耗额度更快" },
+  { id: "hy3", label: "混元 3", note: "腾讯自研，通用任务" },
+  { id: "hy3-x", label: "混元 3-X", note: "混元增强版" },
+  { id: "hy4-preview", label: "混元 4 预览", note: "预览版，能力更强" },
+  { id: "glm-5.3-flash", label: "GLM 5.3 Flash", note: "轻量快速" },
+  { id: "glm-5.3", label: "GLM 5.3", note: "综合能力均衡" },
+  { id: "glm-5.2", label: "GLM 5.2", note: "上一代稳定版" },
+  { id: "kimi-k2.7", label: "Kimi K2.7", note: "长上下文见长" },
+  { id: "minimax-m2.7", label: "MiniMax M2.7", note: "通用对话与代码" },
+  { id: "minimax-m3-pay", label: "MiniMax M3（付费）", note: "需要付费额度" },
+];
+const DEFAULT_MODEL = "deepseek-v4.1-flash";
+
 function normalizeConfig(config = {}) {
   const result = {};
   for (const section of CONFIG_SECTIONS) result[section] = Array.isArray(config?.[section]) ? config[section] : [];
@@ -112,6 +128,7 @@ function seed() {
   return {
     version: 4,
     agents: defaultAgents(),
+    llm: { model: DEFAULT_MODEL },
     me,
     acpSessions: {},
     projects: [
@@ -218,6 +235,7 @@ function load() {
     if (raw.version === 4) {
       raw.acpSessions = raw.acpSessions ?? {};
       raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
+      raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
       for (const project of raw.projects ?? []) {
         const hasConfig = Object.values(project.config ?? {}).some((list) => Array.isArray(list) && list.length);
         project.config = hasConfig ? normalizeConfig(project.config) : defaultConfig(project.id);
@@ -228,7 +246,6 @@ function load() {
     /* 走下面的初始化 */
   }
   const fresh = seed();
-  fresh.version = 3;
   fresh.acpSessions = {};
   save(fresh);
   return fresh;
@@ -745,9 +762,14 @@ function openAcpSession(instanceId, workspaceDir = null) {
   }
 
   const pending = new Promise((resolve, reject) => {
+    const launchArgs = [...(instance.config.commandArgs ?? [])];
+    // 按当前选定的模型启动；换模型后重建会话即可生效。
+    if (instanceId === "codebuddy" && db.llm?.model && !launchArgs.includes("--model")) {
+      launchArgs.push("--model", db.llm.model);
+    }
     const child = NodeChildProcess.spawn(
       instance.config.commandPath,
-      instance.config.commandArgs ?? [],
+      launchArgs,
       { stdio: ["pipe", "pipe", "pipe"], shell: false, env: cleanAcpEnvironment(), windowsHide: true },
     );
     let buffer = "";
@@ -1441,6 +1463,22 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 200, { task });
       }
       return json(res, 404, { error: "没找到这件事" });
+    }
+
+    if (pathname === "/api/settings/llm" && req.method === "GET") {
+      return json(res, 200, { models: MODEL_CATALOG, current: db.llm?.model ?? DEFAULT_MODEL });
+    }
+
+    if (pathname === "/api/settings/llm" && req.method === "PATCH") {
+      const body = await readBody(req);
+      const model = String(body.model ?? "").trim();
+      if (!MODEL_CATALOG.some((m) => m.id === model)) return json(res, 400, { error: "没有这个模型" });
+      db.llm = { ...(db.llm ?? {}), model };
+      // 现有会话是用旧模型启动的，清掉让下一句用新模型重建。
+      acpSessions.clear();
+      save();
+      broadcast();
+      return json(res, 200, { ok: true, current: model });
     }
 
     if (pathname === "/api/settings/agents" && req.method === "GET") {

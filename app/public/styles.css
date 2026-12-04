@@ -2424,6 +2424,34 @@ html[data-theme="dark"] .member-row {
 }
 
 /* Agent 设置：先配身份能力，再进项目调用 */
+.model-box {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+  padding: 12px 14px;
+  margin-top: 12px;
+}
+
+.model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  margin-bottom: 8px;
+}
+
+.model-current {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-2);
+}
+
+.model-box select {
+  width: 100%;
+}
+
 .agent-settings-list {
   display: flex;
   flex-direction: column;
