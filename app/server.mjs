@@ -415,6 +415,16 @@ function migrateDb(raw) {
     }
     if (raw.version === 6) {
       raw.accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
+      for (const project of raw.projects ?? []) {
+        project.files = Array.isArray(project.files) ? project.files : [];
+        project.assetFolders = Array.isArray(project.assetFolders) && project.assetFolders.length
+          ? project.assetFolders
+          : ["未分类"];
+        for (const file of project.files) {
+          if (!file.folder) file.folder = file.by === "助手" ? "Agent 产物" : "未分类";
+          if (!project.assetFolders.includes(file.folder)) project.assetFolders.push(file.folder);
+        }
+      }
       raw.net = raw.net?.code ? raw.net : { code: pairCode(), machine: MACHINE, at: Date.now() };
       raw.people = Array.isArray(raw.people) && raw.people.length ? raw.people : [{ ...raw.me, at: Date.now(), machine: MACHINE }];
       return raw;
@@ -447,7 +457,7 @@ async function bootstrap() {
   }
   db = migrateDb(raw);
   if (!db) {
-    db = seed();
+    db = migrateDb(seed()) ?? seed();
     db.acpSessions = {};
     await store.save(db);
   }
@@ -1335,11 +1345,19 @@ function scheduleCodexReply(projectId, userText, assistant) {
           ex.activities = [...(ex.activities ?? []), { kind: "file", title: paths.join("、"), at: now() }].slice(-40);
           const live = findProject(projectId);
           if (live) {
+            const root = workspaceFor(projectId);
             for (const file of paths) {
               const name = String(file).split(/[\\/]/).pop();
-              if (name && !live.files.some((entry) => entry.name === name)) {
-                live.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: "Codex 改动" });
-              }
+              if (!name) continue;
+              const abs = NodePath.resolve(root, String(file));
+              const inside = abs.startsWith(root + NodePath.sep) && NodeFs.existsSync(abs);
+              addAssetRecord(live, {
+                name,
+                by: "助手",
+                size: "Codex 改动",
+                folder: "Agent 产物",
+                ...(inside ? { path: NodePath.relative(root, abs).split(NodePath.sep).join("/") } : {}),
+              });
             }
           }
         }
@@ -1498,10 +1516,14 @@ function runCustomTool(call, options = {}) {
       NodeFs.writeFileSync(file, content);
       const base = NodePath.basename(file);
       const project = options.projectId ? findProject(options.projectId) : null;
-      if (project && base && !project.files.some((item) => item.name === base)) {
-        project.files.unshift({
-          id: uid("f"), name: base, by: options.agentName ?? "助手", at: now(),
+      if (project && base) {
+        const root = workspaceFor(options.projectId);
+        addAssetRecord(project, {
+          name: base,
+          by: options.agentName ?? "助手",
           size: content.length > 1024 ? `${Math.round(content.length / 1024)} KB` : `${content.length} B`,
+          folder: "Agent 产物",
+          path: NodePath.relative(root, file).split(NodePath.sep).join("/"),
         });
       }
       options.onActivity?.(`写文件 ${base}`);
@@ -1994,6 +2016,73 @@ function workspaceFor(projectId) {
     NodeFs.writeFileSync(intro, text, "utf8");
   }
   return dir;
+}
+
+// ---------- 资产：真实文件落到工作区 assets/<文件夹> ----------
+
+function humanSize(bytes) {
+  const value = Number(bytes) || 0;
+  if (value < 1024) return `${value} B`;
+  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
+  return `${(value / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function safeFileName(name, fallback = "未命名") {
+  const clean = String(name ?? "")
+    .trim()
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, "_")
+    .replace(/^\.+/, "");
+  return clean.slice(0, 120) || fallback;
+}
+
+function projectAssetDir(projectId, folder) {
+  const dir = NodePath.join(workspaceFor(projectId), "assets", safeFileName(folder, "未分类"));
+  NodeFs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function readRawBody(req, limit = 50 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error("文件超过 50 MB"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+    req.on("error", reject);
+  });
+}
+
+// Agent 产物/改动统一走这里登记，自动建文件夹。
+function addAssetRecord(project, { name, by, size, folder = "未分类", path = "" }) {
+  if (!project || !name) return null;
+  project.files = Array.isArray(project.files) ? project.files : [];
+  project.assetFolders = Array.isArray(project.assetFolders) && project.assetFolders.length
+    ? project.assetFolders
+    : ["未分类"];
+  const targetFolder = safeFileName(folder, "未分类");
+  const found = project.files.find(
+    (item) => item.name === name && (item.folder ?? "未分类") === targetFolder,
+  );
+  if (found) return found;
+  const file = {
+    id: uid("f"),
+    name,
+    folder: targetFolder,
+    by,
+    at: now(),
+    size,
+    ...(path ? { path } : {}),
+  };
+  project.files.unshift(file);
+  if (!project.assetFolders.includes(targetFolder)) project.assetFolders.push(targetFolder);
+  return file;
 }
 
 // ---------- worktree 并行：每个 Agent 一个独立工作区 ----------
@@ -2999,26 +3088,26 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/state" && req.method === "GET") {
-      // 云端模式没登录：只回一个空壳，项目、消息、任务一概不返回。
-      if (AUTH_REQUIRED && !account) {
+      // 云端没登录、局域网还没用配对码加入：都只回空壳，项目、消息、任务一概不返回。
+      const me = personOf(req);
+      if ((AUTH_REQUIRED && !account) || me.guest) {
         return json(res, 200, {
           projects: [],
           agents: [],
-          me: { id: "guest", name: "访客", color: "#6b5a45", guest: true },
-          needsJoin: false,
-          needsLogin: true,
-          auth: { required: true, account: null },
+          me,
+          needsJoin: Boolean(me.guest) && HOST_MODE === "local",
+          needsLogin: Boolean(AUTH_REQUIRED && !account),
+          auth: { required: AUTH_REQUIRED, account: null },
           host: { mode: HOST_MODE, storage: store.mode, pairing: HOST_MODE === "local" },
-          online: 1,
-          devices: [],
-          net: { code: "", machine: MACHINE, urls: [], port: PORT },
+          online: Math.max(devices().length, 1),
+          devices: devices(),
+          net: { code: "", machine: MACHINE, urls: HOST_MODE === "local" ? lanUrls() : [], port: PORT },
           mentionUnread: 0,
           executions: [],
           teamAssistant: { ...TEAM_ASSISTANT, platform: true },
         });
       }
       const at = now();
-      const me = personOf(req);
       if (!me.guest && !me.account) setPersonCookie(res, me.id);
       const projects = db.projects.map((p) => {
         const live = p.typing && p.typing.until > at ? p : { ...p, typing: undefined };
@@ -3228,6 +3317,27 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
 
       return json(res, 404, { error: "没有这个操作" });
+    }
+
+    // 资产文件下载：只有真实落盘的文件才有 path。
+    const fileDownload = pathname.match(/^\/api\/projects\/([^/]+)\/files\/([^/]+)\/download$/);
+    if (fileDownload && req.method === "GET") {
+      const project = findProject(fileDownload[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const file = (project.files ?? []).find((item) => item.id === fileDownload[2]);
+      if (!file) return json(res, 404, { error: "没有这份资料" });
+      if (!file.path) return json(res, 404, { error: "这是示例资料，没有真实文件" });
+      const root = NodePath.resolve(workspaceFor(project.id));
+      const target = NodePath.resolve(root, file.path);
+      if (!target.startsWith(root + NodePath.sep) || !NodeFs.existsSync(target)) {
+        return json(res, 404, { error: "文件已经不在了" });
+      }
+      res.writeHead(200, {
+        "Content-Type": MIME[NodePath.extname(target)] ?? "application/octet-stream",
+        "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(NodePath.basename(target))}`,
+        "Cache-Control": "no-store",
+      });
+      return NodeFs.createReadStream(target).pipe(res);
     }
 
     const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+)(?:\/([^/]+))?)?$/);
@@ -3458,6 +3568,56 @@ const server = NodeHttp.createServer(async (req, res) => {
         save();
         broadcast();
         return json(res, 201, { item });
+      }
+
+      // 真实上传：文件二进制放 body，文件名/文件夹放请求头，落到工作区 assets/<文件夹>。
+      if (action === "files" && rest[3] === "upload" && req.method === "POST") {
+        const me = personOf(req);
+        let name = "未命名";
+        let folder = "未分类";
+        try {
+          name = safeFileName(decodeURIComponent(String(req.headers["x-file-name"] ?? "")), "未命名");
+          folder = safeFileName(decodeURIComponent(String(req.headers["x-file-folder"] ?? "")), "未分类");
+        } catch {
+          return json(res, 400, { error: "文件名编码不对" });
+        }
+        const buffer = await readRawBody(req);
+        if (!buffer.length) return json(res, 400, { error: "文件是空的" });
+        const dir = projectAssetDir(project.id, folder);
+        const ext = NodePath.extname(name);
+        const base = NodePath.basename(name, ext);
+        let filename = name;
+        let index = 1;
+        while (NodeFs.existsSync(NodePath.join(dir, filename))) {
+          filename = `${base} (${index})${ext}`;
+          index += 1;
+        }
+        const target = NodePath.join(dir, filename);
+        NodeFs.writeFileSync(target, buffer);
+        const file = addAssetRecord(project, {
+          name: filename,
+          folder,
+          by: me.name,
+          size: humanSize(buffer.length),
+          path: NodePath.relative(workspaceFor(project.id), target).split(NodePath.sep).join("/"),
+        });
+        if (file) file.bytes = buffer.length;
+        save();
+        broadcast();
+        return json(res, 201, { file });
+      }
+
+      if (action === "folders" && req.method === "POST") {
+        const body = await readBody(req);
+        const name = safeFileName(body.name, "");
+        if (!name) return json(res, 400, { error: "写上文件夹名" });
+        project.assetFolders = Array.isArray(project.assetFolders) && project.assetFolders.length
+          ? project.assetFolders
+          : ["未分类"];
+        if (!project.assetFolders.includes(name)) project.assetFolders.push(name);
+        save();
+        broadcast();
+        return json(res, 201, { name });
       }
 
       if (action === "files" && req.method === "POST") {

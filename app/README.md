@@ -26,6 +26,14 @@
 认过身份靠一个 cookie 记住，下次打开不用再填。主持这台机器的所有者是本机访问（`localhost`）默认的「我」；局域网里没认过身份的访问只能算「访客」，会被要求先加入，不会悄悄变成「我」。配对码在「邀请成员」里可以随时换新，旧码立刻失效。
 
 > Windows 第一次启动时如果弹出防火墙提示，选「允许专用网络」，否则别的机器连不上。
+>
+> 换一台没放行过的机器时，用管理员 PowerShell 放行一次：
+>
+> ```powershell
+> New-NetFirewallRule -DisplayName "同舟 4930" -Direction Inbound -Protocol TCP -LocalPort 4930 -Action Allow -Profile Private
+> ```
+>
+> 校园网 / 同一 Wi-Fi 都能直接当局域网用。校园网重连后 IP 可能变，最新地址看「设置 → 主机」里的局域网一行，或让主持的人点「邀请成员」现取。
 
 ### 让别人电脑上的 Agent 接进来
 
