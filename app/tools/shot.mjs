@@ -73,8 +73,10 @@ socket.onmessage = (event) => {
 
 function send(method, params = {}) {
   const id = nextId++;
-  socket.send(JSON.stringify({ id, method, params }));
-  return new Promise((resolve) => pending.set(id, resolve));
+  return new Promise((resolve) => {
+    pending.set(id, resolve);
+    socket.send(JSON.stringify({ id, method, params }));
+  });
 }
 
 await send("Page.enable");

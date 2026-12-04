@@ -1,0 +1,8 @@
+{
+  "name": "tongzhou-codex-acp",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "codex-acp": "^1.11.0"
+  }
+}

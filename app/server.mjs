@@ -460,10 +460,12 @@ function scheduleAssistantReply(projectId, userText) {
 }
 
 function scheduleRealReply(projectId, userText, assistant) {
-  setTyping(findProject(projectId), assistant.name);
-
   const project = findProject(projectId);
   const instanceId = assistant.instanceId || "demo";
+  // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
+  if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant);
+  setTyping(findProject(projectId), assistant.name);
+
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
   const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
   openAcpSession(instanceId, workspaceDir, agentModel(assistant))
@@ -677,11 +679,195 @@ function scheduleRealReply(projectId, userText, assistant) {
     });
 }
 
+// ---------- Codex：走本机 CLI，模型和 worktree 都能按 Agent 生效 ----------
+
+const codexRuns = new Map();
+
+function codexCliPath() {
+  const candidates = [
+    process.env.CODEX_CLI,
+    "D:/npm-global/node_modules/@openai/codex/bin/codex.js",
+    NodePath.join(process.env.APPDATA ?? "", "npm/node_modules/@openai/codex/bin/codex.js"),
+  ].filter(Boolean);
+  return candidates.find((file) => NodeFs.existsSync(file)) ?? null;
+}
+
+function scheduleCodexReply(projectId, userText, assistant) {
+  const project = findProject(projectId);
+  if (!project) return;
+  const cli = codexCliPath();
+  if (!cli) {
+    postMessage(project, {
+      channel: "collab", author: "同舟", role: "system", kind: "text",
+      text: "没找到本机 Codex CLI，先装好 Codex 再让这位 Agent 接活。",
+    });
+    return;
+  }
+  const model = agentModel(assistant) || "gpt-6-sol";
+  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const sessionKey = sessionKeyFor("codex", workspaceDir);
+  for (const run of codexRuns.values()) {
+    if (run.sessionKey === sessionKey && !run.stopped) {
+      postMessage(project, {
+        channel: "collab", author: "同舟", role: "system", kind: "text",
+        text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
+      });
+      return;
+    }
+  }
+
+  const run = postMessage(project, {
+    channel: "collab", author: assistant.name, role: "assistant", kind: "run",
+    title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+    lines: ["接收任务", "启动 Codex", "等待回话"], stopped: false,
+    instanceId: "codex", sessionKey, worktree: workspaceDir, model,
+  });
+  executions.set(run.id, {
+    runId: run.id, projectId, projectName: project.name, agentName: assistant.name,
+    instanceId: "codex", model, status: "working", step: "启动 Codex", output: "",
+    worktree: workspaceDir, activities: [], startedAt: now(), updatedAt: now(),
+  });
+  delete project.typing;
+  save();
+  broadcast();
+
+  const saved = db.acpSessions?.[sessionKey];
+  const history = (saved?.transcript ?? []).slice(-10).join("\n");
+  const prompt = history ? `之前的对话：\n${history}\n\n现在：${userText}` : String(userText);
+  const child = NodeChildProcess.spawn(
+    process.execPath,
+    [cli, "exec", "--json", "--skip-git-repo-check", "-m", model, prompt],
+    { cwd: workspaceDir, env: cleanAcpEnvironment(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  codexRuns.set(run.id, { child, sessionKey, stopped: false, model });
+  let buffer = "";
+  let stderr = "";
+  let finalText = "";
+  let threadId = saved?.sessionId ?? null;
+  let finished = false;
+  const activities = [];
+
+  const finish = (failed) => {
+    if (finished) return;
+    finished = true;
+    const live = findProject(projectId);
+    const target = live?.messages.find((message) => message.id === run.id);
+    const ex = executions.get(run.id);
+    codexRuns.delete(run.id);
+    if (!live || !target) return;
+    if (target.stopped) {
+      if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
+      save();
+      broadcast();
+      return;
+    }
+    if (failed && !finalText.trim()) {
+      if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
+      postMessage(live, {
+        channel: "collab", author: "同舟", role: "system", kind: "text",
+        text: `Codex 这次没跑完：${String(stderr || "没有输出").slice(-300)}`,
+      });
+      save();
+      broadcast();
+      return;
+    }
+    Object.assign(target, {
+      kind: "result",
+      title: `${assistant.name}处理完了`,
+      minutes: "刚刚",
+      text: finalText.trim() || "这一步做完了。",
+      files: [],
+    });
+    delete target.lines;
+    if (ex) {
+      ex.status = "done";
+      ex.step = "完成";
+      ex.output = finalText.slice(-3000);
+      ex.activities = activities.slice(-40);
+      ex.updatedAt = now();
+    }
+    const ledger = ((db.acpSessions ??= {})[sessionKey] ??= { sessionId: threadId, transcript: [] });
+    ledger.sessionId = threadId ?? ledger.sessionId;
+    ledger.transcript.push(`用户：${userText}`);
+    if (finalText) ledger.transcript.push(`助手：${finalText}`);
+    if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
+    save();
+    broadcast();
+  };
+
+  const handle = (event) => {
+    const ex = executions.get(run.id);
+    if (event.type === "thread.started" && event.thread_id) {
+      threadId = event.thread_id;
+      if (ex) { ex.step = "已连上 Codex"; ex.updatedAt = now(); }
+    }
+    if (event.type === "item.completed" || event.type === "item.started") {
+      const item = event.item ?? {};
+      if (item.type === "agent_message" && item.text) {
+        if (event.type === "item.completed") {
+          finalText = finalText ? `${finalText}\n${item.text}` : item.text;
+          if (ex) { ex.output = finalText.slice(-3000); ex.step = "写回话"; ex.updatedAt = now(); }
+        }
+      }
+      if (item.type === "command_execution") {
+        if (event.type === "item.started") {
+          if (ex) { ex.step = `跑命令：${String(item.command ?? "").slice(0, 60)}`; ex.updatedAt = now(); }
+        } else {
+          activities.push({
+            kind: "command",
+            title: String(item.command ?? "").slice(0, 200),
+            status: item.status ?? "completed",
+            exitCode: item.exit_code,
+            output: String(item.aggregated_output ?? "").slice(-800),
+            at: now(),
+          });
+          if (ex) { ex.activities = activities.slice(-40); ex.updatedAt = now(); }
+        }
+      }
+      if (item.type === "file_change" && event.type === "item.completed") {
+        const paths = (item.changes ?? []).map((change) => change.path ?? change.file ?? "").filter(Boolean);
+        if (paths.length && ex) {
+          ex.step = `改文件：${paths[0].split(/[\\/]/).pop()}`;
+          ex.activities = [...(ex.activities ?? []), { kind: "file", title: paths.join("、"), at: now() }].slice(-40);
+          const live = findProject(projectId);
+          if (live) {
+            for (const file of paths) {
+              const name = String(file).split(/[\\/]/).pop();
+              if (name && !live.files.some((entry) => entry.name === name)) {
+                live.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: "Codex 改动" });
+              }
+            }
+          }
+        }
+      }
+      if (item.type === "reasoning" && event.type === "item.completed" && ex) {
+        ex.step = "思考中";
+        ex.updatedAt = now();
+      }
+    }
+    if (event.type === "turn.completed") finish(false);
+  };
+
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk.toString();
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.trim().startsWith("{")) continue;
+      try { handle(JSON.parse(line)); } catch { /* 跳过坏行 */ }
+    }
+  });
+  child.stderr.on("data", (chunk) => { stderr = (stderr + chunk.toString()).slice(-4000); });
+  child.on("error", (error) => { stderr += `\n${error.message}`; finish(true); });
+  child.on("exit", (code) => finish(code !== 0 && !finalText));
+}
+
 // ---------- 对外网关：把同舟本身当成一个可被外部调用的 Agent ----------
 
 const gatewayRuns = new Map();
 
 async function runAcpOnce(instanceId, workspaceDir, prompt, onChunk) {
+  if (providerKind(instanceId) === "codex") throw new Error("Codex 请从项目里发消息调用；对外网关暂不支持同步跑 Codex");
   const client = await openAcpSession(instanceId, workspaceDir);
   if (client.busy) throw new Error("这位 Agent 正在处理别的任务，稍后再试");
   client.busy = true;
@@ -848,6 +1034,12 @@ function stopRun(project, messageId) {
   if (!message || message.kind !== "run" || message.stopped) return false;
   message.stopped = true;
   closeRunQuestions(project, messageId);
+
+  const codex = codexRuns.get(messageId);
+  if (codex) {
+    codex.stopped = true;
+    try { codex.child.kill(); } catch { /* 已经退了 */ }
+  }
 
   // 真 ACP 运行：把取消写回助手进程，让 session/prompt 真正中断。
   if (message.instanceId) {
