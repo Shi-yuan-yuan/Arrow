@@ -2424,6 +2424,92 @@ html[data-theme="dark"] .member-row {
   }
 }
 
+/* ---------- 助手登录弹窗 ---------- */
+
+.login-hero,
+.login-wait {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+}
+
+.login-icon {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: var(--soft);
+  border: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.login-copy b {
+  display: block;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.login-copy p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  line-height: 1.7;
+}
+
+.login-wait {
+  padding: 4px 0 2px;
+}
+
+.login-spinner {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  margin-top: 2px;
+  border-radius: 50%;
+  border: 2px solid var(--line-2);
+  border-top-color: var(--ink);
+  animation: login-spin 0.8s linear infinite;
+}
+
+.login-spinner.done,
+.login-spinner.bad {
+  display: grid;
+  place-items: center;
+  animation: none;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.login-spinner.done {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.login-spinner.bad {
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+@keyframes login-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.login-link {
+  display: inline-block;
+  margin: 10px 0 2px;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-decoration: none;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.login-link:hover {
+  border-bottom-color: var(--ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     animation: none !important;

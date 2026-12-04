@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { createRequire as NodeCreateRequire } from "node:module";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
@@ -457,13 +458,16 @@ function scheduleRealReply(projectId, userText, assistant) {
       };
 
       let stopReason = "end_turn";
+      let promptError = "";
       try {
         const result = await client.send("session/prompt", {
           sessionId: client.sessionId,
           prompt: [{ type: "text", text: String(userText) }],
         });
         stopReason = result?.stopReason ?? "end_turn";
-      } catch {
+      } catch (error) {
+        promptError = error?.message ?? String(error ?? "助手没有回应");
+        if (process.env.DEBUG_LOGIN) console.error("[acp prompt error]", promptError);
         stopReason = "cancelled";
       } finally {
         client.busy = false;
@@ -492,6 +496,16 @@ function scheduleRealReply(projectId, userText, assistant) {
         if (target && stopReason === "cancelled") {
           target.stopped = true;
           closeRunQuestions(after, run.id);
+          const quota = /Quota exceeded|429|频率限制|使用量已超出/.test(promptError);
+          postMessage(after, {
+            channel: "collab",
+            author: "同舟",
+            role: "system",
+            kind: "text",
+            text: quota
+              ? "这个账号今天的用量用完了（23:59 重置），可以换模型或晚点再试。"
+              : `这次没跑完：${String(promptError).slice(0, 160)}`,
+          });
         }
         save();
         broadcast();
@@ -882,6 +896,218 @@ function openAcpSession(instanceId, workspaceDir = null) {
   return pending;
 }
 
+// ---------- 助手登录：把 CodeBuddy Code 的命令行登录搬到同舟界面 ----------
+
+function codeBuddyCliPath() {
+  const instance = readProviderInstance("codebuddy");
+  const args = instance?.config?.commandArgs ?? [];
+  return args.find((arg) => typeof arg === "string" && /[\\/]codebuddy-code[\\/]bin[\\/]codebuddy$/.test(arg)) ?? null;
+}
+
+function loadPty() {
+  try {
+    const probeDir = NodePath.resolve(APP_DIR, "../tools/codebuddy-probe");
+    return NodeCreateRequire(NodePath.join(probeDir, "package.json"))("@lydell/node-pty");
+  } catch {
+    return null;
+  }
+}
+
+// 用一次轻量的 ACP 握手判断 CLI 是否已经登录，避免界面上写死的假状态。
+let authCheckPromise = null;
+let authCache = { value: null, expires: 0 };
+function checkCodeBuddyAuth(force = false) {
+  if (!force && authCache.value !== null && authCache.expires > now()) {
+    return Promise.resolve(authCache.value);
+  }
+  if (authCheckPromise) return authCheckPromise;
+  authCheckPromise = new Promise((resolve) => {
+    const instance = readProviderInstance("codebuddy");
+    const cacheFor = (ok) => {
+      authCache = { value: ok, expires: now() + (ok ? 60_000 : 5_000) };
+      return ok;
+    };
+    if (!instance?.config?.commandPath) return resolve(cacheFor(false));
+    let child;
+    try {
+      child = NodeChildProcess.spawn(instance.config.commandPath, instance.config.commandArgs ?? [], {
+        stdio: ["pipe", "pipe", "pipe"],
+        shell: false,
+        env: cleanAcpEnvironment(),
+        windowsHide: true,
+      });
+    } catch {
+      return resolve(cacheFor(false));
+    }
+    let buffer = "";
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.kill();
+      resolve(cacheFor(ok));
+    };
+    const timer = setTimeout(() => done(false), 12_000);
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (message.id === 1 && message.result) {
+          child.stdin.write(
+            `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: APP_DIR, mcpServers: [] } })}\n`,
+          );
+        }
+        if (message.id === 2) done(Boolean(message.result?.sessionId));
+      }
+    });
+    child.on("error", () => done(false));
+    child.on("exit", () => done(false));
+    child.stdin.write(
+      `${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } })}\n`,
+    );
+  }).finally(() => {
+    authCheckPromise = null;
+  });
+  return authCheckPromise;
+}
+
+const codebuddyLogin = {
+  status: "idle",
+  url: "",
+  message: "",
+  pty: null,
+  checker: null,
+  timer: null,
+  seen: new Set(),
+};
+
+function loginSnapshot() {
+  return { status: codebuddyLogin.status, url: codebuddyLogin.url, message: codebuddyLogin.message };
+}
+
+function stopLoginProcess() {
+  clearInterval(codebuddyLogin.checker);
+  clearTimeout(codebuddyLogin.timer);
+  codebuddyLogin.checker = null;
+  codebuddyLogin.timer = null;
+  try {
+    codebuddyLogin.pty?.kill();
+  } catch {}
+  codebuddyLogin.pty = null;
+}
+
+function finishLogin(status, message) {
+  if (codebuddyLogin.status === "success") return;
+  stopLoginProcess();
+  codebuddyLogin.status = status;
+  codebuddyLogin.message = message ?? "";
+}
+
+async function startCodeBuddyLogin() {
+  if (codebuddyLogin.status === "waiting") return loginSnapshot();
+  if (codebuddyLogin.status === "success" && (await checkCodeBuddyAuth())) return loginSnapshot();
+  stopLoginProcess();
+
+  const pty = loadPty();
+  const instance = readProviderInstance("codebuddy");
+  const cli = codeBuddyCliPath();
+  if (!pty) return { status: "failed", url: "", message: "这台电脑缺少登录组件，请更新同舟" };
+  if (!instance?.config?.commandPath || !cli) {
+    return { status: "failed", url: "", message: "没找到 CodeBuddy Code，请先在一键配置里添加它" };
+  }
+
+  codebuddyLogin.status = "starting";
+  codebuddyLogin.url = "";
+  codebuddyLogin.message = "正在准备授权页面…";
+  codebuddyLogin.seen = new Set();
+  authCache = { value: null, expires: 0 };
+
+  const env = cleanAcpEnvironment();
+  env.CODEBUDDY_SKIP_GIT_BASH_CHECK = "1";
+  let child;
+  try {
+    child = pty.spawn(instance.config.commandPath, [cli], { cwd: APP_DIR, env, cols: 120, rows: 30 });
+  } catch (error) {
+    codebuddyLogin.status = "failed";
+    codebuddyLogin.message = error?.message ?? "登录窗口启动失败";
+    return loginSnapshot();
+  }
+  codebuddyLogin.pty = child;
+
+  let plain = "";
+  const once = (key, fn) => {
+    if (codebuddyLogin.seen.has(key)) return;
+    codebuddyLogin.seen.add(key);
+    fn();
+  };
+
+  child.onData((chunk) => {
+    plain = (
+      plain + String(chunk).replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, "")
+    ).slice(-200_000);
+    if (process.env.DEBUG_LOGIN) {
+      try {
+        NodeFs.appendFileSync(NodePath.join(DATA_DIR, "pty-debug.log"), String(chunk));
+      } catch {}
+    }
+
+    // 这些按键本来要用户在命令行里敲，同舟替用户点掉，界面上只留下授权链接。
+    if (/Do you trust the files in this folder\?/.test(plain)) {
+      once("trust", () => setTimeout(() => child.write("\r"), 1200));
+    }
+    if (/Tips for getting started|Recent activity/.test(plain)) {
+      once("login", () => setTimeout(() => child.write("/login\r"), 1200));
+    }
+    if (/Select login method:/.test(plain)) {
+      once("method", () => setTimeout(() => child.write("\r"), 1500));
+    }
+
+    if (!codebuddyLogin.url) {
+      const match = plain.match(/https:\/\/copilot\.tencent\.com\/login\?[^\s\u001b]+/);
+      if (match) {
+        codebuddyLogin.url = match[0].replace(/[)\],，。]+$/, "");
+        codebuddyLogin.status = "waiting";
+        codebuddyLogin.message = "授权页面已打开，登录完回到这里就行";
+        codebuddyLogin.checker = setInterval(async () => {
+          if (await checkCodeBuddyAuth()) finishLogin("success", "登录好了，回去直接干活吧");
+        }, 2500);
+      }
+    }
+    if (/Failed to login/.test(plain)) finishLogin("failed", "授权没成功，请再试一次");
+  });
+
+  child.onExit(() => {
+    if (codebuddyLogin.status === "success") return;
+    if (codebuddyLogin.status === "waiting") {
+      checkCodeBuddyAuth().then((ok) =>
+        finishLogin(ok ? "success" : "failed", ok ? "登录好了，回去直接干活吧" : "登录窗口关了，但还没确认成功，请再试一次"),
+      );
+    } else if (codebuddyLogin.status !== "failed") {
+      finishLogin("failed", "登录窗口意外关闭，请再试一次");
+    }
+  });
+
+  codebuddyLogin.timer = setTimeout(() => {
+    if (codebuddyLogin.status !== "success") finishLogin("failed", "等得有点久，请重新点一次登录");
+  }, 5 * 60_000);
+
+  return loginSnapshot();
+}
+
+function cancelCodeBuddyLogin() {
+  if (codebuddyLogin.status === "success") return loginSnapshot();
+  finishLogin("idle", "");
+  return loginSnapshot();
+}
+
 // ---------- 助手体检 ----------
 
 function t3ProviderInstances() {
@@ -1157,6 +1383,22 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (pathname === "/api/agents/scan" && req.method === "GET") {
       const result = await scanAgents();
       return json(res, 200, result);
+    }
+
+    if (pathname === "/api/agents/codebuddy/login/start" && req.method === "POST") {
+      return json(res, 200, await startCodeBuddyLogin());
+    }
+
+    if (pathname === "/api/agents/codebuddy/login/status" && req.method === "GET") {
+      return json(res, 200, loginSnapshot());
+    }
+
+    if (pathname === "/api/agents/codebuddy/login/cancel" && req.method === "POST") {
+      return json(res, 200, cancelCodeBuddyLogin());
+    }
+
+    if (pathname === "/api/agents/codebuddy/auth" && req.method === "GET") {
+      return json(res, 200, { loggedIn: await checkCodeBuddyAuth() });
     }
 
     if (pathname === "/api/reset" && req.method === "POST") {

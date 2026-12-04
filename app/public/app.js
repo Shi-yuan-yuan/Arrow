@@ -16,6 +16,7 @@ const state = {
   picks: {},
   stickBottom: true,
   seen: new Set(),
+  loginPoll: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -273,7 +274,7 @@ function loginCard(message) {
       </div>
       <p class="ask-text">${esc(message.text)}</p>
       <p class="ask-cons">登录一次就行，之后都在这里直接干活。</p>
-      <button class="btn btn-dark" data-action="login-help" data-id="${esc(message.instanceId ?? "")}">看登录方式</button>
+      <button class="btn btn-dark" data-action="login-help" data-id="${esc(message.instanceId ?? "")}">在这里登录</button>
     </div>`;
 }
 
@@ -987,8 +988,100 @@ function openModal(title, html) {
 }
 
 function closeModal() {
+  stopLoginPoll();
   el.modal.hidden = true;
   el.modalBody.innerHTML = "";
+}
+
+/* ---------- 助手登录：不用命令行，点一下就走完授权 ---------- */
+
+function stopLoginPoll() {
+  if (!state.loginPoll) return;
+  clearInterval(state.loginPoll);
+  state.loginPoll = null;
+}
+
+async function openLoginModal() {
+  openModal(
+    "让助手在这里干活",
+    `<div class="login-wait"><div class="login-spinner"></div><div class="login-copy"><b>正在看它有没有登录…</b><p>稍等一下。</p></div></div>`,
+  );
+  try {
+    const result = await api("/api/agents/codebuddy/auth");
+    if (result.loggedIn) {
+      showLoginStatus({ status: "success", message: "已经登录好了，可以直接干活", url: "" });
+      return;
+    }
+  } catch {}
+  if (el.modal.hidden) return;
+  openModal(
+    "让助手在这里干活",
+    `
+    <div class="login-hero">
+      <div class="login-icon">${ico("spark", "ico-lg")}</div>
+      <div class="login-copy">
+        <b>登录一次，以后都在这里直接干活</b>
+        <p>不用输命令。点下面的按钮，浏览器会打开腾讯云授权页，用微信、iOA 或 GitHub 登录就行。</p>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">稍后再说</button>
+      <button class="btn btn-dark" data-action="login-start">打开授权页面</button>
+    </div>`,
+  );
+}
+
+function loginStatusHtml(status) {
+  const waiting = status.status === "starting" || status.status === "waiting";
+  const done = status.status === "success";
+  return `
+    <div class="login-wait">
+      <div class="login-spinner ${waiting ? "" : done ? "done" : "bad"}">${waiting ? "" : done ? "✓" : "!"}</div>
+      <div class="login-copy">
+        <b>${esc(status.message || (waiting ? "正在准备授权页面…" : "登录状态未知"))}</b>
+        <p>${
+          waiting
+            ? "网页里登录完回到这里就行，这里会自动变成「登录好了」。"
+            : done
+              ? "现在回去发一句话，它就会用真实模型回答。"
+              : "可以重试一次，或者稍后再说。"
+        }</p>
+      </div>
+    </div>
+    ${status.url ? `<a class="login-link" href="${esc(status.url)}" target="_blank" rel="noopener">再打开一次授权页 ↗</a>` : ""}
+    <div class="modal-actions">
+      ${status.status === "failed" ? '<button class="btn btn-ghost" data-action="login-start">重试</button>' : ""}
+      <button class="btn ${done ? "btn-dark" : "btn-ghost"}" data-action="${done ? "login-done" : "login-cancel"}">${
+        done ? "回去干活" : "取消"
+      }</button>
+    </div>`;
+}
+
+function showLoginStatus(status) {
+  if (el.modal.hidden) return;
+  el.modalBody.innerHTML = loginStatusHtml(status);
+  if (status.status === "success" || status.status === "failed") stopLoginPoll();
+  if (status.status === "success") loadState();
+}
+
+async function startLogin() {
+  stopLoginPoll();
+  $("#modalTitle").textContent = "正在登录助手";
+  el.modalBody.innerHTML = loginStatusHtml({ status: "starting", message: "正在准备授权页面…", url: "" });
+  try {
+    const status = await api("/api/agents/codebuddy/login/start", { method: "POST", body: {} });
+    showLoginStatus(status);
+    if (status.status === "waiting") {
+      if (status.url) window.open(status.url, "_blank", "noopener");
+      state.loginPoll = setInterval(async () => {
+        try {
+          showLoginStatus(await api("/api/agents/codebuddy/login/status"));
+        } catch {}
+      }, 2000);
+    }
+  } catch (error) {
+    showLoginStatus({ status: "failed", message: error.message, url: "" });
+  }
 }
 
 function addTaskModal() {
@@ -1078,7 +1171,7 @@ function inviteModal() {
 
 const STATUS_MAP = {
   configured: { text: "可以直接用", tone: "ok", can: true, desc: "已经在这台电脑上，接进来就能干活" },
-  needs_login: { text: "要先去登录", tone: "warn", can: false, desc: "用之前得在它自己的窗口里登录一次" },
+  needs_login: { text: "要先登录", tone: "warn", can: false, desc: "点一下「在这里登录」，网页授权一次就好" },
   needs_license: { text: "要单位授权", tone: "warn", can: false, desc: "需要你们单位开通授权" },
   needs_install: { text: "还没装", tone: "", can: false, desc: "还没装，接的时候会帮你装上" },
   not_acp: { text: "这个版本不行", tone: "", can: false, desc: "它只能自己开窗口，没法在这里接" },
@@ -1294,16 +1387,17 @@ document.addEventListener("click", async (event) => {
   if (action === "toggle-task") return toggleTask(target.dataset.task);
   if (action === "use-agent") return useAgent(target.dataset.name, target.dataset.id ?? "");
 
-  if (action === "login-help") {
-    openModal(
-      "让它可以在这里接活",
-      `<p class="modal-note">这是一位本机助手，第一次用要在 CodeBuddy Code 命令行里登录一次。注意：桌面版或 WorkBuddy 登录不算。</p>
-       <div class="guide-list">
-         <div><b>1</b><span>双击工作区根目录的「登录CodeBuddyCode.cmd」</span></div>
-         <div><b>2</b><span>在打开的窗口里输入 <code>/login</code>，用微信、iOA 或 GitHub 登录</span></div>
-         <div><b>3</b><span>关掉窗口，回到这里再发一句话，它就会用真实模型回答</span></div>
-       </div>`,
-    );
+  if (action === "login-help") return openLoginModal();
+  if (action === "login-start") return startLogin();
+  if (action === "login-done") {
+    stopLoginPoll();
+    closeModal();
+    return;
+  }
+  if (action === "login-cancel") {
+    stopLoginPoll();
+    api("/api/agents/codebuddy/login/cancel", { method: "POST", body: {} }).catch(() => {});
+    closeModal();
     return;
   }
 

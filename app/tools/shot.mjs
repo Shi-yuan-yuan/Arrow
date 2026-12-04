@@ -89,6 +89,7 @@ if (click) {
 if (evaluate) {
   const result = await send("Runtime.evaluate", { expression: evaluate, returnByValue: true });
   console.log("eval:", JSON.stringify(result?.result?.value ?? result));
+  await sleep(1200);
 }
 
 const shot = await send("Page.captureScreenshot", { format: "png" });
