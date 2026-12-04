@@ -583,6 +583,8 @@ function personOf(req) {
   if (account) {
     return { id: account.id, name: account.name, color: account.color ?? "#1c1c20", account: true };
   }
+  // 云端只认账号：没登录就是访客，不存在「本机默认是我」这条兜底。
+  if (AUTH_REQUIRED) return { id: "guest", name: "访客", color: "#6b5a45", guest: true };
   const id = readCookies(req).tz_pid;
   const found = (db.people ?? []).find((p) => p.id === id);
   if (found) return found;
@@ -619,8 +621,11 @@ function upsertPerson(name, ip) {
 }
 
 function clientIp(req) {
-  const raw = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
-  return (raw || req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+  const peer = String(req.socket?.remoteAddress ?? "").replace(/^::ffff:/, "");
+  // 只有明确开了反代、且对端就是本机反代时才信 X-Forwarded-For，否则谁都能自报 IP。
+  const proxied = process.env.TRUST_PROXY === "1" && (peer === "127.0.0.1" || peer === "::1");
+  const raw = proxied ? String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim() : "";
+  return raw || peer;
 }
 
 // 在线设备：一个窗口算一台，同一身份的多个窗口合并展示。
@@ -2991,6 +2996,24 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/state" && req.method === "GET") {
+      // 云端模式没登录：只回一个空壳，项目、消息、任务一概不返回。
+      if (AUTH_REQUIRED && !account) {
+        return json(res, 200, {
+          projects: [],
+          agents: [],
+          me: { id: "guest", name: "访客", color: "#6b5a45", guest: true },
+          needsJoin: false,
+          needsLogin: true,
+          auth: { required: true, account: null },
+          host: { mode: HOST_MODE, storage: store.mode, pairing: HOST_MODE === "local" },
+          online: 1,
+          devices: [],
+          net: { code: "", machine: MACHINE, urls: [], port: PORT },
+          mentionUnread: 0,
+          executions: [],
+          teamAssistant: { ...TEAM_ASSISTANT, platform: true },
+        });
+      }
       const at = now();
       const me = personOf(req);
       if (!me.guest && !me.account) setPersonCookie(res, me.id);
@@ -3035,6 +3058,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/net" && req.method === "GET") {
+      // 云端模式这些信息没有公开的理由：内网地址、配对码、人员名单都要收起来。
+      if (AUTH_REQUIRED && !account) {
+        return json(res, 200, { machine: MACHINE, code: "", urls: [], port: PORT, people: [], devices: [] });
+      }
       return json(res, 200, {
         machine: db.net?.machine ?? MACHINE,
         code: db.net?.code ?? "",
