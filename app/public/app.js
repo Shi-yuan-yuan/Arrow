@@ -4,17 +4,19 @@
 const state = {
   data: null,
   activeId: null, // null = 首页（新建项目）
-  channel: "collab",
-  view: "activity",
-  feedFilter: "related",
+  view: "activity", // 协作群 / 团队群 / 成员动态 / 计划 / 任务 / 与我相关 / 资产
   guideOpen: true,
   railTab: "steps",
   railCollapsed: false,
   filter: "all",
   draft: "",
+  teamDraft: "",
   homeDraft: "",
+  planDraft: "",
+  announcementDraft: "",
   picks: {},
   stickBottom: true,
+  resetScroll: false,
   seen: new Set(),
   loginPoll: null,
   execPoll: null,
@@ -23,6 +25,7 @@ const state = {
   targetAgent: "", // "" = 自动（主 Agent），否则是项目内助手 id
   handoffDraft: null,
   handoffTo: "",
+  annOpen: false, // 公告编辑器默认收起，点「发布公告」才展开
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -201,7 +204,7 @@ function renderSidebar() {
                     </div>
                     <div class="sub">
                       <span class="chip ${status.cls}">${status.text}</span>
-                      <span>${p.tasks.filter((t) => t.state === "done").length}/${p.tasks.length} 步</span>
+                      <span>${p.tasks.filter((t) => t.state === "done").length}/${p.tasks.length} 项</span>
                     </div>
                   </button>`;
               })
@@ -223,11 +226,33 @@ function renderSidebar() {
 /* ---------- 中栏：顶栏 ---------- */
 
 const VIEWS = [
-  { id: "activity", label: "动态" },
-  { id: "plan", label: "计划" },
-  { id: "tasks", label: "任务" },
-  { id: "assets", label: "资产" },
+  { id: "collab", label: "协作群", icon: "spark" },
+  { id: "team", label: "团队群", icon: "chat" },
+  { id: "activity", label: "成员动态", icon: "users" },
+  { id: "plan", label: "计划", icon: "calendar" },
+  { id: "tasks", label: "任务", icon: "task" },
+  { id: "related", label: "与我相关", icon: "target" },
+  { id: "assets", label: "资产", icon: "folder" },
 ];
+
+function myTasks(p) {
+  const me = state.data?.me?.name ?? "我";
+  return (p?.tasks ?? []).filter((task) => task.owner === me && task.state !== "done");
+}
+
+function myPlan(p) {
+  const me = state.data?.me?.name ?? "我";
+  return (p?.plan ?? []).filter((item) => item.owner === me && item.state !== "done");
+}
+
+function mentionedMessages(p) {
+  const me = state.data?.me?.name ?? "我";
+  return (p?.messages ?? []).filter((m) => {
+    if (m.role === "system") return false;
+    if ((m.mentions ?? []).some((mention) => mention.name === me)) return true;
+    return new RegExp(`@${me}(?![\\w\\u4e00-\\u9fa5])`).test(String(m.text ?? ""));
+  });
+}
 
 function renderTopbar() {
   const p = project();
@@ -238,7 +263,7 @@ function renderTopbar() {
   }
   el.topbar.hidden = false;
   const status = projectStatus(p);
-  const busy = (state.data?.executions ?? []).filter((e) => e.status === "working" || e.status === "waiting").length;
+  const relatedCount = myTasks(p).length + myPlan(p).length;
   el.topbar.innerHTML = `
     <div class="head-row">
       <div class="crumb">
@@ -248,16 +273,18 @@ function renderTopbar() {
         <span class="chip ${status.cls}">${status.text}</span>
       </div>
       <div class="head-actions">
-        <button class="icon-btn exec-entry" data-action="executions" title="谁在干活" aria-label="谁在干活">${ico("users")}${busy ? `<span class="exec-badge">${busy}</span>` : ""}</button>
         <button class="icon-btn" data-action="settings-agents" title="Agent 设置" aria-label="Agent 设置">${ico("settings")}</button>
         <button class="icon-btn" data-action="toggle-theme" title="切换深浅色" aria-label="切换深浅色">${ico("theme")}</button>
         ${state.railCollapsed ? `<button class="icon-btn" data-action="toggle-rail" title="展开项目配置" aria-label="展开项目配置">${ico("panel")}</button>` : ""}
-        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
-        <button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请</button>
+        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button>
+        <button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请成员</button>
       </div>
     </div>
     <nav class="view-tabs">
-      ${VIEWS.map((view) => `<button class="${state.view === view.id ? "on" : ""}" data-view="${view.id}">${view.label}</button>`).join("")}
+      ${VIEWS.map((view) => {
+        const badge = view.id === "related" && relatedCount ? `<span class="tab-count">${relatedCount}</span>` : "";
+        return `<button class="${state.view === view.id ? "on" : ""}" data-view="${view.id}">${ico(view.icon, "ico-sm")}${view.label}${badge}</button>`;
+      }).join("")}
     </nav>`;
 }
 
@@ -268,12 +295,15 @@ function formatMentions(text) {
 }
 
 function assistantMeta(message, p) {
-  const assistant = p.assistants.find((a) => a.name === message.author);
+  const team = state.data?.teamAssistant;
+  const assistant =
+    p.assistants.find((a) => a.name === message.author) ??
+    (message.platform || message.author === team?.name ? team : null);
   return `
     <div class="a-meta">
       ${avatar(message.author, assistant?.color ?? "#1c1c20", "avatar-xs")}
       <strong>${esc(message.author)}</strong>
-      <span class="role">${esc(assistant?.role ?? "助手")}</span>
+      ${message.platform ? '<i class="platform-tag">平台</i>' : `<span class="role">${esc(assistant?.role ?? "助手")}</span>`}
       ${message.meta ? `<span class="sep">·</span><span>${esc(message.meta)}</span>` : ""}
       ${message.dispatchedBy ? `<span class="relay-tag">${esc(message.dispatchedBy)} 派发</span>` : ""}
       <span class="sep">·</span><span>${timeLabel(message.at)}</span>
@@ -406,13 +436,14 @@ function messageHtml(message, p) {
   }
 
   if (message.role === "human") {
-    if (message.author === "我") {
+    const me = state.data?.me?.name ?? "我";
+    if (message.author === me) {
       return `<div class="msg own${fresh}"><span class="time">${timeLabel(message.at)}</span><div class="bubble">${formatMentions(message.text)}</div></div>`;
     }
     const member = p.members.find((m) => m.name === message.author);
     return `
       <div class="msg other${fresh}">
-        <div class="who">${avatar(message.author, member?.color ?? "#5b5b63", "avatar-xs")}<strong>${esc(message.author)}</strong><span>${timeLabel(message.at)}</span></div>
+        <div class="who">${avatar(message.author, member?.color ?? "#5b5b63", "avatar-xs")}<strong>${esc(message.author)}</strong><span>${esc(member?.role ?? "")}</span><span>${timeLabel(message.at)}</span></div>
         <div class="bubble">${formatMentions(message.text)}</div>
       </div>`;
   }
@@ -423,7 +454,7 @@ function messageHtml(message, p) {
   else if (message.kind === "result") body = resultCard(message);
 
   const others = p.assistants.filter((a) => a.name !== message.author);
-  const relay = message.kind === "result" && others.length
+  const relay = state.view === "collab" && message.kind === "result" && others.length
     ? `<div class="relay">
         <button class="relay-btn" data-action="handoff" data-message="${message.id}" data-from="${esc(message.author)}" data-mode="handoff">${ico("send", "ico-sm")}交给别人接着做</button>
         <button class="relay-btn" data-action="handoff" data-message="${message.id}" data-from="${esc(message.author)}" data-mode="review">${ico("check", "ico-sm")}请人复核</button>
@@ -434,8 +465,11 @@ function messageHtml(message, p) {
 }
 
 function typingHtml(p) {
-  if (!p.typing || state.channel !== "collab") return "";
-  const assistant = p.assistants.find((a) => a.name === p.typing.author);
+  if (!p.typing) return "";
+  const team = state.data?.teamAssistant;
+  const typingTeam = p.typing.author === team?.name;
+  if (state.view === "team" ? !typingTeam : typingTeam) return "";
+  const assistant = p.assistants.find((a) => a.name === p.typing.author) ?? (typingTeam ? team : null);
   return `
     <div class="msg assistant">
       <div class="a-meta">
@@ -452,16 +486,16 @@ function emptyChatHtml(p) {
     return `
       <div class="empty">
         <div class="art">${ico("spark", "ico-lg")}</div>
-        <div class="big">先接一位助手</div>
-        <p>接进来之后，把要做的事说一句，它会一步步做给你看。</p>
-        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
+        <div class="big">协作群还没有 Agent</div>
+        <p>接一位进来，它就会在这里接活。你可以在上面输入 @ 指定谁做，也可以直接说一句交给主 Agent。</p>
+        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button>
       </div>`;
   }
   return `
     <div class="empty">
       <div class="art">${ico("pen", "ico-lg")}</div>
-      <div class="big">这里还很安静</div>
-      <p>说一句就行，比如「把资料过一遍」。它会在这一页回你，遇到要拿主意的事会列选项。</p>
+      <div class="big">协作群还很安静</div>
+      <p>说一句就行，比如「把资料过一遍」，或输入 @ 点名某位 Agent。遇到要拿主意的事，它会列选项等你拍板。</p>
     </div>`;
 }
 
@@ -480,48 +514,60 @@ function guideHtml() {
         <button data-action="toggle-guide">收起</button>
       </div>
       <div class="guide-body">
-        <strong>欢迎来到项目工作台——这里是团队和 AI 一起做事的地方</strong>
-        <p>先认识几个常用的位置：</p>
+        <strong>这里是团队和 Agent 一起做事的地方</strong>
+        <p>每个页签管一件事，别混着用：</p>
         <ul>
-          <li><b>动态</b>：在这里说话，助手会回在这里；要拿主意时，它会列出选项等你拍板。</li>
-          <li><b>计划</b>和<b>任务</b>：谁在做、做到哪一步，一眼能看清。</li>
-          <li><b>资产</b>：报告、表格和访谈记录都放这里，助手读得到。</li>
-          <li><b>项目配置</b>：右侧放指令、连接器、专家、技能和定时任务，随时能改。</li>
+          <li><b>协作群</b>：和 Agent 干活的地方。输入 @ 指定谁接，不写 @ 由主 Agent 兜底。</li>
+          <li><b>团队群</b>：只给真人沟通。需要总结讨论、研读资料时，@团队助手。</li>
+          <li><b>成员动态</b>：公告 + 谁在干活 + 每个人的任务进度。</li>
+          <li><b>计划</b>给自己列；<b>任务</b>派给别人；<b>与我相关</b>是 @ 你的消息和手上的事。</li>
         </ul>
       </div>
     </div>`;
 }
 
-function renderChat() {
+function scrollSnapshot() {
+  const list = $("#messages");
+  if (!list) return { prevTop: 0, wasAtBottom: true, hadList: false };
+  return {
+    prevTop: list.scrollTop,
+    wasAtBottom: list.scrollHeight - list.scrollTop - list.clientHeight < 48,
+    hadList: true,
+  };
+}
+
+function messageStream(messages, p) {
+  if (!messages.length) return "";
+  return messages.map((m) => `<div class="msg-anchor" id="msg-${m.id}">${messageHtml(m, p)}</div>`).join("");
+}
+
+function renderCollab() {
   const p = project();
-  // 整块重绘会丢掉滚动位置，先把用户读到哪儿记下来。
-  const prevList = $("#messages");
-  const prevTop = prevList ? prevList.scrollTop : 0;
-  const channelMessages = p.messages.filter((m) => m.channel === state.channel);
-  const messages = state.feedFilter === "members"
-    ? channelMessages.filter((m) => m.role === "human" && m.author !== "我")
-    : channelMessages.filter((m) => m.role !== "human" || m.author === "我");
-  const pending = state.channel === "collab" ? openQuestions(p) : [];
+  const snap = scrollSnapshot();
+  const reset = state.resetScroll;
+  state.resetScroll = false;
+  const prevTop = reset ? 0 : snap.prevTop;
+  const wasAtBottom = reset ? true : snap.wasAtBottom;
+  if (snap.hadList && !reset) state.stickBottom = wasAtBottom;
+
+  const messages = p.messages.filter((m) => m.channel === "collab");
+  const pending = openQuestions(p);
   const lastIsHuman = messages.length && messages[messages.length - 1].role === "human";
-  const showQuick = state.channel === "collab" && p.assistants.length && (!messages.length || lastIsHuman);
+  const showQuick = p.assistants.length && (!messages.length || lastIsHuman);
   const dispatchTarget = p.assistants.find((a) => a.id === state.targetAgent) ?? null;
 
   el.main.innerHTML = `
     <div class="chat">
-      <div class="feed-bar">
-        <button class="btn btn-ghost btn-sm publish" data-action="publish">${ico("plus", "ico-sm")}发布留言</button>
-        <div class="seg compact">
-          <button class="${state.channel === "collab" ? "on" : ""}" data-channel="collab">${ico("chat", "ico-sm")}协作群</button>
-          <button class="${state.channel === "team" ? "on" : ""}" data-channel="team">${ico("users", "ico-sm")}团队群</button>
+      <div class="channel-bar">
+        <div class="channel-who">
+          <strong>协作群</strong>
+          <span>${p.assistants.length ? `${p.assistants.length} 位 Agent 在群里` : "还没有 Agent"}</span>
         </div>
-        <div class="feed-filters">
-          <button class="${state.feedFilter === "related" ? "on" : ""}" data-feed="related">与我相关</button>
-          <button class="${state.feedFilter === "members" ? "on" : ""}" data-feed="members">成员动态</button>
-        </div>
+        <span class="channel-hint">${ico("info", "ico-sm")}输入 @ 指定谁接；不写 @ 时由主 Agent 兜底</span>
       </div>
       <div class="messages" id="messages">
-        ${state.feedFilter === "related" && state.channel === "collab" ? guideHtml() : ""}
-        ${messages.length ? messages.map((m) => `<div class="msg-anchor" id="msg-${m.id}">${messageHtml(m, p)}</div>`).join("") : emptyChatHtml(p)}
+        ${state.guideOpen ? guideHtml() : ""}
+        ${messages.length ? messageStream(messages, p) : emptyChatHtml(p)}
         ${typingHtml(p)}
       </div>
       <div class="composer-wrap">
@@ -537,9 +583,9 @@ function renderChat() {
         }
         <button class="jump-latest" data-action="jump-latest" hidden>回到最新 ↓</button>
         <div class="composer">
-          <textarea id="composer" rows="2" placeholder="今天帮你做些什么？@ 引用资产文件、项目待办或调用技能"></textarea>
+          <textarea id="composer" rows="2" placeholder="交代一件事，或用 @ 指定谁来做"></textarea>
           <div class="tools">
-            <button class="tool dispatch ${dispatchTarget ? "on" : ""}" data-action="pick-target" title="指定由谁接这句话">${ico("users", "ico-sm")}派给：${esc(dispatchTarget?.name ?? "自动")}</button>
+            <button class="tool dispatch ${dispatchTarget ? "on" : ""}" data-action="pick-target" title="不写 @ 时由谁接">${ico("users", "ico-sm")}派给：${esc(dispatchTarget?.name ?? "自动")}</button>
             <button class="tool" data-action="add-file">${ico("upload", "ico-sm")}上传资料</button>
             <button class="tool" data-action="config" data-section="skills">${ico("spark", "ico-sm")}调用技能</button>
             <button class="tool ${p.askBeforeRun === false ? "" : "on"}" data-action="toggle-ask">${ico("question", "ico-sm")}跑前先问：${p.askBeforeRun === false ? "关" : "开"}</button>
@@ -549,11 +595,92 @@ function renderChat() {
       </div>
     </div>`;
 
-  bindComposer("#composer", "draft", send);
-  settleMessages(prevTop);
+  bindComposer("#composer", "draft", send, "collab");
+  settleMessages(prevTop, wasAtBottom);
 }
 
-function bindComposer(selector, draftKey, onSend) {
+function teamIntroHtml(team) {
+  return `
+    <div class="team-intro">
+      <div class="team-intro-head">
+        ${avatar(team.name, team.color ?? "#2f6f5e", "avatar-sm")}
+        <div>
+          <strong>${esc(team.name)}</strong>
+          <span>平台级 · 谁都可以 @ 它</span>
+        </div>
+      </div>
+      <p>它不接项目里的活，只帮团队看东西：总结之前的讨论、给出建议、把文档整理分类、研读资料内容。</p>
+      <div class="team-intro-actions">
+        <button class="mini-chip" data-action="team-ask" data-text="@${esc(team.name)} 帮我总结一下团队群最近的讨论">总结最近的讨论</button>
+        <button class="mini-chip" data-action="team-ask" data-text="@${esc(team.name)} 把资料区的文档按主题整理分类">整理资料</button>
+        <button class="mini-chip" data-action="team-ask" data-text="@${esc(team.name)} 帮我研读一下资料区最近的文档，说说重点">研读文档</button>
+      </div>
+    </div>`;
+}
+
+function renderTeam() {
+  const p = project();
+  const snap = scrollSnapshot();
+  const reset = state.resetScroll;
+  state.resetScroll = false;
+  const prevTop = reset ? 0 : snap.prevTop;
+  const wasAtBottom = reset ? true : snap.wasAtBottom;
+  if (snap.hadList && !reset) state.stickBottom = wasAtBottom;
+
+  const team = state.data?.teamAssistant ?? { name: "团队助手", role: "总结讨论", color: "#2f6f5e" };
+  const messages = p.messages.filter((m) => m.channel === "team" && m.role !== "system");
+  const empty = `
+    <div class="empty">
+      <div class="art">${ico("chat", "ico-lg")}</div>
+      <div class="big">团队群还没有人说话</div>
+      <p>这里是成员之间沟通的地方，只有真人和团队助手。项目里的 Agent 不在这里接活——要派活去协作群，或用 @ 叫它们。</p>
+    </div>`;
+
+  el.main.innerHTML = `
+    <div class="chat">
+      <div class="channel-bar">
+        <div class="channel-who">
+          <strong>团队群</strong>
+          <span>${p.members.length} 位成员 · 只给真人沟通</span>
+        </div>
+        <span class="channel-hint">${ico("info", "ico-sm")}这里不派活；@ 团队成员或 @团队助手</span>
+      </div>
+      ${teamIntroHtml(team)}
+      <div class="messages" id="messages">
+        ${messages.length ? messageStream(messages, p) : empty}
+        ${typingHtml(p)}
+      </div>
+      <div class="composer-wrap">
+        <button class="jump-latest" data-action="jump-latest" hidden>回到最新 ↓</button>
+        <div class="composer">
+          <textarea id="composer" rows="2" placeholder="和团队说点什么。输入 @ 可以叫人，也可以 @团队助手"></textarea>
+          <div class="tools">
+            <span class="composer-note">${ico("chat", "ico-sm")}团队群只聊天，不跑 Agent 任务</span>
+            <button class="send" data-action="send" title="发送">${ico("send")}</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  bindComposer("#composer", "teamDraft", send, "team");
+  settleMessages(prevTop, wasAtBottom);
+}
+
+function mentionTargets(mode) {
+  const p = project();
+  if (!p) return [];
+  const me = state.data?.me?.name ?? "我";
+  const humans = (p.members ?? [])
+    .filter((m) => m.name !== me)
+    .map((m) => ({ ...m, kind: "human" }));
+  if (mode === "team") {
+    const team = state.data?.teamAssistant;
+    return team ? [...humans, { ...team, kind: "agent" }] : humans;
+  }
+  return [...humans, ...(p.assistants ?? []).map((a) => ({ ...a, kind: "agent" }))];
+}
+
+function bindComposer(selector, draftKey, onSend, mode = "collab") {
   const box = $(selector);
   if (!box) return;
   box.value = state[draftKey];
@@ -566,14 +693,14 @@ function bindComposer(selector, draftKey, onSend) {
   };
   sync();
 
-  // @ 补全：输入 @ 后弹出 Agent 候选，锚在输入框上方，点外部/Esc 关闭。
+  // @ 补全：输入 @ 后弹出候选（人 + Agent），锚在输入框上方，点外部/Esc 关闭。
   const wrap = box.closest(".composer");
   let menu = wrap?.querySelector(".mention-pop") ?? null;
   if (wrap && !menu) {
     menu = document.createElement("div");
     menu.className = "mention-pop";
     menu.setAttribute("role", "listbox");
-    menu.setAttribute("aria-label", "选择要 @ 的 Agent");
+    menu.setAttribute("aria-label", "选择要 @ 的人或 Agent");
     wrap.appendChild(menu);
   }
   let ctx = null;
@@ -594,11 +721,13 @@ function bindComposer(selector, draftKey, onSend) {
     menu.innerHTML =
       items
         .map(
-          (agent, index) => `
-        <button class="mention-item ${index === cursor ? "on" : ""}" role="option" aria-selected="${index === cursor}" data-mention="${agent.id}">
-          ${avatar(agent.name, agent.color, "avatar-xs")}
-          <span class="mention-name">${esc(agent.name)}${agent.primary ? '<i class="primary-tag">主</i>' : ""}</span>
-          <span class="mention-role">${esc(agent.role)}</span>
+          (item, index) => `
+        <button class="mention-item ${index === cursor ? "on" : ""}" role="option" aria-selected="${index === cursor}" data-mention="${esc(item.id ?? item.name)}">
+          ${avatar(item.name, item.color ?? (item.kind === "human" ? "#5b5b63" : "#1c1c20"), "avatar-xs")}
+          <span class="mention-name">${esc(item.name)}${
+            item.primary ? '<i class="primary-tag">主</i>' : item.platform ? '<i class="primary-tag">平台</i>' : ""
+          }</span>
+          <span class="mention-role">${esc(item.kind === "human" ? "成员" : item.role ?? "Agent")}</span>
         </button>`,
         )
         .join("") + `<div class="mention-hint">↑↓ 选，Enter 确认，Esc 关掉</div>`;
@@ -607,8 +736,7 @@ function bindComposer(selector, draftKey, onSend) {
 
   const refreshMenu = () => {
     if (!menu) return;
-    const p = project();
-    if (state.channel !== "collab" || !p?.assistants?.length) return closeMenu();
+    if (!project()) return closeMenu();
     const pos = box.selectionStart ?? 0;
     const before = box.value.slice(0, pos);
     // @ 前面必须是行首或空白，避免把邮箱当成提及。
@@ -616,36 +744,40 @@ function bindComposer(selector, draftKey, onSend) {
     if (!match) return closeMenu();
     ctx = { start: pos - match[2].length - 1, end: pos };
     const query = match[2].toLowerCase();
-    items = p.assistants.filter((a) => a.name.toLowerCase().includes(query)).slice(0, 6);
+    items = mentionTargets(mode)
+      .filter((item) => String(item.name ?? "").toLowerCase().includes(query))
+      .slice(0, 8);
     if (!items.length) return closeMenu();
     cursor = 0;
     paintMenu();
   };
 
-  const applyMention = (agent) => {
-    if (!agent || !ctx) return;
+  const applyMention = (item) => {
+    if (!item || !ctx) return;
     const before = box.value.slice(0, ctx.start);
     const after = box.value.slice(ctx.end);
-    box.value = `${before}@${agent.name} ${after}`;
-    const caret = before.length + agent.name.length + 2;
+    box.value = `${before}@${item.name} ${after}`;
+    const caret = before.length + item.name.length + 2;
     closeMenu();
     sync();
     box.focus();
     box.setSelectionRange(caret, caret);
   };
 
+  const findItem = (key) => items.find((item) => String(item.id ?? item.name) === key);
+
   menu?.addEventListener("mousedown", (event) => {
     // 用 mousedown + preventDefault，避免输入框先失焦把菜单关掉。
     event.preventDefault();
     const btn = event.target.closest("[data-mention]");
     if (!btn) return;
-    applyMention(items.find((a) => a.id === btn.dataset.mention));
+    applyMention(findItem(btn.dataset.mention));
   });
 
   menu?.addEventListener("mousemove", (event) => {
     const btn = event.target.closest("[data-mention]");
     if (!btn) return;
-    const next = items.findIndex((a) => a.id === btn.dataset.mention);
+    const next = items.findIndex((item) => String(item.id ?? item.name) === btn.dataset.mention);
     if (next >= 0 && next !== cursor) {
       cursor = next;
       paintMenu();
@@ -698,19 +830,25 @@ function autoGrow(box) {
   box.style.height = `${Math.min(box.scrollHeight, 120)}px`;
 }
 
-function settleMessages(prevTop = 0) {
+function settleMessages(prevTop = 0, wasAtBottom = true) {
   const list = $("#messages");
   if (!list) return;
-  list.classList.remove("short");
-  if (list.scrollHeight <= list.clientHeight + 2) list.classList.add("short");
+  // 只有「整页就一个空状态」时才做垂直居中，避免团队群把介绍卡推到屏幕中间。
+  const onlyEmpty = list.children.length === 1 && list.firstElementChild?.classList.contains("empty");
+  list.classList.toggle("short", onlyEmpty && list.scrollHeight <= list.clientHeight + 2);
   const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
-  // 只在用户本来就在底部时贴底；否则回到他原来读到的位置。
-  list.scrollTop = state.stickBottom ? maxTop : Math.min(prevTop, maxTop);
+  // 重建前在底部才贴底；否则精确回到原来读到的位置。
+  list.scrollTop = wasAtBottom ? maxTop : Math.min(prevTop, maxTop);
+  state.stickBottom = wasAtBottom;
+  // 只绑定一次；否则每次重绘都会叠加监听。
+  if (!list.dataset.scrollBound) {
+    list.dataset.scrollBound = "1";
+    list.addEventListener("scroll", () => {
+      state.stickBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+      syncJumpLatest();
+    });
+  }
   syncJumpLatest();
-  list.addEventListener("scroll", () => {
-    state.stickBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
-    syncJumpLatest();
-  });
 }
 
 function syncJumpLatest() {
@@ -770,29 +908,97 @@ function pageHead(title, meta, actions = "") {
 }
 
 function planHtml(p) {
-  const done = p.tasks.filter((t) => t.state === "done").length;
-  const rows = p.tasks.length
-    ? p.tasks
+  const me = state.data?.me?.name ?? "我";
+  const mine = (p.plan ?? []).filter((item) => item.owner === me);
+  const done = mine.filter((item) => item.state === "done").length;
+  const pct = mine.length ? Math.round((done / mine.length) * 100) : 0;
+  const mineRows = mine.length
+    ? mine
         .map(
-          (task) => `
-        <div class="plan-row ${task.state}">
-          ${stepMark(task)}
+          (item) => `
+        <div class="plan-row ${item.state}">
+          <button class="plan-check ${item.state === "done" ? "on" : ""}" data-action="toggle-plan" data-item="${item.id}" aria-label="${item.state === "done" ? "改回未完成" : "标记完成"}">${ico("check", "ico-sm")}</button>
           <div class="plan-main">
-            <div class="plan-title">${esc(task.title)} <span>· ${STATE_TEXT[task.state] ?? ""}</span></div>
-            ${task.note ? `<p>${esc(task.note)}</p>` : ""}
+            <div class="plan-title">${esc(item.title)}</div>
+            <span>${item.state === "done" ? "已完成" : "在做"}</span>
           </div>
-          <span class="plan-owner">${avatar(task.owner, "#3a3a40", "avatar-xs")}${esc(task.owner)}</span>
-          <button class="btn btn-ghost btn-sm" data-action="toggle-task" data-task="${task.id}">${task.state === "done" ? "改回待做" : "标完成"}</button>
         </div>`,
         )
         .join("")
-    : `<div class="empty"><div class="art">${ico("task", "ico-lg")}</div><div class="big">还没有计划</div><p>在动态里说一句要做的事，助手会拆成步骤。</p></div>`;
+    : `<div class="plan-empty">还没有计划项。计划是给自己列的，做完打勾，别人能看到你的进度。</div>`;
+
+  const others = [...new Set((p.plan ?? []).map((item) => item.owner))].filter((name) => name !== me);
+  const otherRows = others.length
+    ? others
+        .map((name) => {
+          const list = p.plan.filter((item) => item.owner === name);
+          const ok = list.filter((item) => item.state === "done").length;
+          const width = list.length ? Math.round((ok / list.length) * 100) : 0;
+          return `
+            <div class="member-progress">
+              <div class="mp-head">${avatar(name, "#4b5a6b", "avatar-xs")}<strong>${esc(name)}</strong><span>${ok}/${list.length}</span></div>
+              <div class="mp-bar"><i style="width:${width}%"></i></div>
+              <div class="progress-tasks">${list
+                .slice(0, 3)
+                .map((item) => `<span class="pt ${item.state}">${esc(item.title)}</span>`)
+                .join("")}</div>
+            </div>`;
+        })
+        .join("")
+    : `<p class="page-hint">还没有其他成员列计划。</p>`;
 
   el.main.innerHTML = `
     <div class="view-page">
-      ${pageHead("计划", `${done}/${p.tasks.length} 完成`, `<button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加一步</button>`)}
-      <div class="plan-list">${rows}</div>
+      ${pageHead("计划", "给自己列的事", "")}
+      <div class="page-note">${ico("info", "ico-sm")}计划是个人清单：自己列、自己打勾，其他成员看得到你的进度。要给别人派活，去「任务」。</div>
+      <section class="panel">
+        <div class="panel-head">
+          <div>
+            <h3>我的计划</h3>
+            <span>${done}/${mine.length} 完成</span>
+          </div>
+          <div class="panel-actions">
+            <input id="planInput" class="inline-input" placeholder="加一条计划，回车即可" autocomplete="off" />
+            <button class="btn btn-dark btn-sm" data-action="create-plan">${ico("plus", "ico-sm")}加上</button>
+          </div>
+        </div>
+        <div class="plan-progress"><i style="width:${pct}%"></i></div>
+        <div class="plan-list">${mineRows}</div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><div><h3>其他成员的进度</h3><span>只读</span></div></div>
+        <div class="member-progress-list">${otherRows}</div>
+      </section>
     </div>`;
+
+  const input = $("#planInput");
+  input?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      createPlan();
+    }
+  });
+}
+
+function taskCard(task) {
+  const done = task.state === "done";
+  return `
+    <article class="task-card ${task.state}">
+      <div class="task-card-top">
+        <button class="plan-check ${done ? "on" : ""}" data-action="toggle-task" data-task="${task.id}" aria-label="${done ? "改回待做" : "标记完成"}">${ico("check", "ico-sm")}</button>
+        <strong>${esc(task.title)}</strong>
+      </div>
+      <div class="task-meta">
+        <span class="task-owner">${avatar(task.owner, task.kind === "agent" ? "#3f5a48" : "#4b5a6b", "avatar-xs")}${esc(task.owner)}</span>
+        <span class="task-kind">${task.kind === "agent" ? "Agent" : "成员"}</span>
+        ${task.due ? `<span class="task-due">${ico("calendar", "ico-sm")}${esc(task.due)}</span>` : ""}
+      </div>
+      ${task.note ? `<p class="task-note">${esc(task.note)}</p>` : ""}
+      <footer>
+        <span class="task-source">来自 ${esc(task.source ?? "我派的")}</span>
+        <span class="task-time">${timeLabel(task.at)}</span>
+      </footer>
+    </article>`;
 }
 
 function tasksHtml(p) {
@@ -803,35 +1009,236 @@ function tasksHtml(p) {
   ];
   el.main.innerHTML = `
     <div class="view-page">
-      ${pageHead("任务", `${p.tasks.length} 件事`, `<button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加任务</button>`)}
+      ${pageHead("任务", `${(p.tasks ?? []).length} 件事`, `<button class="btn btn-dark btn-sm" data-action="assign-task">${ico("plus", "ico-sm")}派任务</button>`)}
+      <div class="page-note">${ico("info", "ico-sm")}任务是派给别人的（人或 Agent）：写清负责人、截止和来源。谁打勾完成，就会出现在「成员动态」。</div>
       <div class="task-board">
         ${groups
           .map((group) => {
-            const list = p.tasks.filter((t) => t.state === group.state);
+            const list = (p.tasks ?? []).filter((t) => t.state === group.state);
             return `
               <section class="task-col">
                 <h3>${group.label}<span>${list.length}</span></h3>
-                ${
-                  list.length
-                    ? list
-                        .map(
-                          (task) => `
-                      <article class="task-card ${task.state}">
-                        <div class="task-card-top">
-                          <strong>${esc(task.title)}</strong>
-                          <button class="btn btn-ghost btn-sm" data-action="toggle-task" data-task="${task.id}">${task.state === "done" ? "改回待做" : "标完成"}</button>
-                        </div>
-                        ${task.note ? `<p>${esc(task.note)}</p>` : ""}
-                        <footer>${avatar(task.owner, "#3a3a40", "avatar-xs")}${esc(task.owner)}<span>${timeLabel(task.at)}</span></footer>
-                      </article>`,
-                        )
-                        .join("")
-                    : `<div class="task-empty">暂无</div>`
-                }
+                ${list.length ? list.map((task) => taskCard(task)).join("") : `<div class="task-empty">暂无</div>`}
               </section>`;
           })
           .join("")}
       </div>
+    </div>`;
+}
+
+function announcementCard(item) {
+  const me = state.data?.me?.name ?? "我";
+  const readers = Array.isArray(item.readBy) ? item.readBy : [];
+  const unread = !readers.includes(me);
+  const memberTotal = (project()?.members ?? []).length || 1;
+  return `
+    <article class="ann-card ${unread ? "unread" : ""}">
+      <div class="ann-top">
+        ${avatar(item.author, "#6b5a45", "avatar-xs")}
+        <strong>${esc(item.author)}</strong>
+        <span>${timeLabel(item.at)}</span>
+        ${unread ? '<i class="ann-dot">未读</i>' : '<i class="ann-read">已读</i>'}
+      </div>
+      <h4>${esc(item.title)}</h4>
+      <p>${esc(item.text)}</p>
+      <div class="ann-foot">
+        <span>${readers.length}/${memberTotal} 位成员已读</span>
+        ${unread ? `<button class="ann-mark" data-action="read-announcement" data-id="${item.id}">标为已读</button>` : ""}
+      </div>
+    </article>`;
+}
+
+function liveCards(p) {
+  const runs = (state.data?.executions ?? []).filter(
+    (ex) => ex.projectId === p.id && (ex.status === "working" || ex.status === "waiting"),
+  );
+  const running = (p.tasks ?? []).filter((t) => t.state === "running");
+  if (!runs.length && !running.length) {
+    return `<div class="live-empty">现在没有人或 Agent 在干活。派一件事出去，这里会实时显示它在做什么。</div>`;
+  }
+  return `
+    <div class="live-grid">
+      ${runs
+        .map((ex) => {
+          const seconds = Math.max(0, Math.round((Date.now() - (ex.startedAt ?? Date.now())) / 1000));
+          return `
+            <button class="exec-card working" data-action="goto-execution" data-exec-project="${esc(ex.projectId)}" data-run="${esc(ex.runId)}">
+              <div class="exec-top">
+                <span class="exec-dot working"></span>
+                <strong>${esc(ex.agentName)}</strong>
+                <span class="exec-state">${ex.status === "waiting" ? "等你确认" : "干活中"}</span>
+                <span class="exec-time">${seconds}s</span>
+              </div>
+              <div class="exec-project">${esc(ex.step || "调用助手")}</div>
+              ${(ex.files ?? []).length ? `<div class="exec-files">${ex.files.slice(0, 4).map((f) => `<span>${esc(f)}</span>`).join("")}</div>` : ""}
+              ${ex.output ? `<div class="exec-output">${esc(ex.output.slice(-160))}</div>` : ""}
+            </button>`;
+        })
+        .join("")}
+      ${running
+        .map(
+          (task) => `
+          <div class="live-card">
+            <div class="exec-top">
+              <span class="exec-dot working"></span>
+              <strong>${esc(task.owner)}</strong>
+              <span class="exec-state">进行中</span>
+              ${task.due ? `<span class="exec-time">${esc(task.due)}</span>` : ""}
+            </div>
+            <div class="exec-project">${esc(task.title)}</div>
+            ${task.note ? `<div class="exec-output">${esc(task.note)}</div>` : ""}
+          </div>`,
+        )
+        .join("")}
+    </div>`;
+}
+
+function activityHtml(p) {
+  const me = state.data?.me?.name ?? "我";
+  const admin = Boolean(p.isAdmin);
+  const announcements = p.announcements ?? [];
+  const liveCount =
+    (state.data?.executions ?? []).filter((ex) => ex.projectId === p.id && (ex.status === "working" || ex.status === "waiting")).length +
+    (p.tasks ?? []).filter((task) => task.state === "running").length;
+  const people = [...(p.members ?? []).map((m) => ({ ...m, kind: "human" })), ...(p.assistants ?? []).map((a) => ({ ...a, kind: "agent" }))];
+  const progress = people
+    .map((person) => {
+      const list = (p.tasks ?? []).filter((task) => task.owner === person.name);
+      if (!list.length) return "";
+      const done = list.filter((task) => task.state === "done").length;
+      return `
+        <div class="progress-row">
+          ${avatar(person.name, person.color ?? "#4b5a6b", "avatar-xs")}
+          <div class="progress-main">
+            <div class="progress-head"><strong>${esc(person.name)}</strong><span>${done}/${list.length}</span></div>
+            <div class="mp-bar"><i style="width:${list.length ? Math.round((done / list.length) * 100) : 0}%"></i></div>
+            <div class="progress-tasks">${list
+              .slice(0, 3)
+              .map((task) => `<span class="pt ${task.state}">${esc(task.title)}</span>`)
+              .join("")}</div>
+          </div>
+        </div>`;
+    })
+    .filter(Boolean)
+    .join("");
+
+  el.main.innerHTML = `
+    <div class="view-page">
+      ${pageHead("成员动态", "谁在做什么，做到哪了", admin ? `<button class="btn btn-dark btn-sm" data-action="focus-announce">${ico("plus", "ico-sm")}发布公告</button>` : "")}
+      <div class="page-note">${ico("info", "ico-sm")}公告是给成员看的，不是给 Agent 的留言；「谁在干活」也并到了这里。</div>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div><h3>公告</h3><span>${announcements.length} 条</span></div>
+        </div>
+        ${
+          admin && state.annOpen
+            ? `<div class="ann-compose">
+                <input id="annTitle" class="inline-input" placeholder="公告标题，例如：周四晚 8 点前交数据口径" autocomplete="off" />
+                <textarea id="annText" rows="2" placeholder="写清楚要成员做什么、什么时候做。"></textarea>
+                <div class="ann-compose-foot">
+                  <span>发出去后成员会看到未读标记</span>
+                  <div class="compose-btns">
+                    <button class="btn btn-ghost btn-sm" data-action="close-announce">取消</button>
+                    <button class="btn btn-dark btn-sm" data-action="publish-announcement">发布公告</button>
+                  </div>
+                </div>
+              </div>`
+            : admin
+              ? ""
+              : `<p class="page-hint">只有组长或管理员能发公告。</p>`
+        }
+        <div class="ann-list">${
+          announcements.length
+            ? announcements.map((item) => announcementCard(item)).join("")
+            : `<div class="ann-empty">还没有公告。公告用来对齐全组：要交什么、什么时候交。</div>`
+        }</div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <div><h3>正在干活</h3><span>${liveCount} 件在手上</span></div>
+          <button class="btn btn-ghost btn-sm" data-action="executions">看全部</button>
+        </div>
+        ${liveCards(p)}
+      </section>
+
+      <section class="panel">
+        <div class="panel-head"><div><h3>进度</h3><span>人和 Agent 都在这里</span></div></div>
+        <div class="progress-list">${progress || `<p class="page-hint">还没有分到人身上的任务。去「任务」派一件。</p>`}</div>
+      </section>
+    </div>`;
+
+  // 不自动标已读：未读状态要能在公告卡片上看见，由成员自己点「标为已读」。
+}
+
+function markAnnouncementRead(id) {
+  const p = project();
+  if (!p) return;
+  api(`/api/projects/${p.id}/announcements`, { method: "POST", body: { readId: id } })
+    .then(() => loadState())
+    .catch((error) => toast(error.message));
+}
+
+function relatedHtml(p) {
+  const me = state.data?.me?.name ?? "我";
+  const tasks = (p.tasks ?? []).filter((task) => task.owner === me && task.state !== "done");
+  const plans = (p.plan ?? []).filter((item) => item.owner === me && item.state !== "done");
+  const mentions = mentionedMessages(p).slice(-12).reverse();
+  const taskRows = tasks.length
+    ? tasks
+        .map(
+          (task) => `
+        <div class="related-row">
+          <span class="related-icon">${ico("task", "ico-sm")}</span>
+          <div class="related-main"><strong>${esc(task.title)}</strong><span>${esc(task.source ?? "我派的")} · ${task.due ? `截止 ${esc(task.due)}` : "没写截止"}${task.state === "running" ? " · 进行中" : ""}</span></div>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-task" data-task="${task.id}">标完成</button>
+        </div>`,
+        )
+        .join("")
+    : "";
+  const planRows = plans.length
+    ? plans
+        .map(
+          (item) => `
+        <div class="related-row">
+          <span class="related-icon">${ico("calendar", "ico-sm")}</span>
+          <div class="related-main"><strong>${esc(item.title)}</strong><span>我的计划${item.state === "running" ? " · 进行中" : ""}</span></div>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-plan" data-item="${item.id}">标完成</button>
+        </div>`,
+        )
+        .join("")
+    : "";
+  const mentionRows = mentions.length
+    ? mentions
+        .map(
+          (message) => `
+        <button class="mention-row" data-action="goto-message" data-message="${message.id}" data-channel="${message.channel}">
+          ${avatar(message.author, message.role === "human" ? "#4b5a6b" : "#3f5a48", "avatar-xs")}
+          <div class="mention-main">
+            <div class="mention-head"><strong>${esc(message.author)}</strong><span>${message.channel === "team" ? "团队群" : "协作群"}</span><span>${timeLabel(message.at)}</span></div>
+            <p>${esc(String(message.text ?? "").slice(0, 90))}</p>
+          </div>
+          <span class="mention-go">${ico("chevron", "ico-sm")}</span>
+        </button>`,
+        )
+        .join("")
+    : "";
+
+  el.main.innerHTML = `
+    <div class="view-page">
+      ${pageHead("与我相关", "我手上的事和 @ 我的消息", "")}
+      <div class="page-note">${ico("info", "ico-sm")}人和 Agent @ 你，都会落到这里。所有对话都靠 @ 建立联系。</div>
+      <section class="panel">
+        <div class="panel-head"><div><h3>我手上的事</h3><span>${tasks.length + plans.length} 件</span></div></div>
+        ${tasks.length ? `<div class="related-list">${taskRows}</div>` : ""}
+        ${plans.length ? `<div class="related-list">${planRows}</div>` : ""}
+        ${!tasks.length && !plans.length ? `<p class="page-hint">手上没有待办。想给自己列计划去「计划」，接别人的活去「任务」。</p>` : ""}
+      </section>
+      <section class="panel">
+        <div class="panel-head"><div><h3>@ 我的消息</h3><span>${mentions.length} 条</span></div></div>
+        ${mentions.length ? `<div class="mention-list">${mentionRows}</div>` : `<p class="page-hint">还没有人 @ 你。在群里输入 @ 可以叫人，也可以叫 Agent。</p>`}
+      </section>
     </div>`;
 }
 
@@ -861,10 +1268,15 @@ function assetsHtml(p) {
 }
 
 function renderView() {
-  if (state.view === "plan") planHtml(project());
-  else if (state.view === "tasks") tasksHtml(project());
-  else if (state.view === "assets") assetsHtml(project());
-  else renderChat();
+  const p = project();
+  if (!p) return renderHome();
+  if (state.view === "collab") renderCollab();
+  else if (state.view === "team") renderTeam();
+  else if (state.view === "plan") planHtml(p);
+  else if (state.view === "tasks") tasksHtml(p);
+  else if (state.view === "related") relatedHtml(p);
+  else if (state.view === "assets") assetsHtml(p);
+  else activityHtml(p);
 }
 
 /* ---------- 右栏 ---------- */
@@ -899,23 +1311,23 @@ function renderSteps(p) {
         </div>`,
         )
         .join("")
-    : `<div class="empty"><div class="art">${ico("task", "ico-lg")}</div><div class="big">还没有步骤</div><p>在群里说一句要做的事，助手会自己拆成步骤。</p></div>`;
+    : `<div class="empty"><div class="art">${ico("task", "ico-lg")}</div><div class="big">还没有任务</div><p>在「任务」里派一件事，人或 Agent 接了就显示在这里。</p></div>`;
 
   el.rail.innerHTML = `
     <div class="rail-tabs">
-      <button class="on" data-rail="steps">步骤</button>
+      <button class="on" data-rail="steps">任务</button>
       <button data-rail="files">资料</button>
       <button data-rail="members">成员</button>
     </div>
     <div class="rail-body">
       <div class="rail-h">
-        <h3>步骤</h3>
+        <h3>任务</h3>
         <span>${done}/${p.tasks.length} 完成</span>
-        <button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加一步</button>
+        <button class="btn btn-ghost btn-sm" data-action="assign-task">${ico("plus", "ico-sm")}派任务</button>
       </div>
       ${
         running
-          ? `<div class="running-banner"><span class="spinner"></span><span>有 ${running} 个步骤正在进行</span></div>`
+          ? `<div class="running-banner"><span class="spinner"></span><span>有 ${running} 件事正在进行</span></div>`
           : ""
       }
       ${steps}
@@ -940,7 +1352,7 @@ function renderFiles(p) {
 
   el.rail.innerHTML = `
     <div class="rail-tabs">
-      <button data-rail="steps">步骤</button>
+      <button data-rail="steps">任务</button>
       <button class="on" data-rail="files">资料</button>
       <button data-rail="members">成员</button>
     </div>
@@ -983,15 +1395,15 @@ function renderMembers(p) {
 
   el.rail.innerHTML = `
     <div class="rail-tabs">
-      <button data-rail="steps">步骤</button>
+      <button data-rail="steps">任务</button>
       <button data-rail="files">资料</button>
       <button class="on" data-rail="members">成员</button>
     </div>
     <div class="rail-body">
       <div class="rail-h">
         <h3>成员</h3>
-        <span>${p.members.length} 人 · ${p.assistants.length} 位助手</span>
-        <button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
+        <span>${p.members.length} 人 · ${p.assistants.length} 位 Agent</span>
+        <button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button>
       </div>
       ${humans}
       ${bots || `<div class="empty" style="padding:24px 8px"><div class="big">还没有助手</div><p>接一位进来，它就能在协作群里接活。</p></div>`}
@@ -1050,7 +1462,7 @@ function renderRail() {
         <span class="cfg-add">${ico("chevron", "ico-sm")}</span>
       </button>
       <div class="rail-members">
-        <div class="rail-members-head"><span>协作成员</span><button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button></div>
+        <div class="rail-members-head"><span>协作成员</span><button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button></div>
         <div class="member-stack">
           ${people.map((person) => `<span title="${esc(person.name)}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`).join("")}
           <span class="member-more">${p.members.length + p.assistants.length} 人</span>
@@ -1078,12 +1490,17 @@ async function send() {
   if (!p || !box) return;
   const text = box.value.trim();
   if (!text) return;
-  state.draft = "";
+  const isTeam = state.view === "team";
+  state[isTeam ? "teamDraft" : "draft"] = "";
   state.stickBottom = true;
   try {
     await api(`/api/projects/${p.id}/messages`, {
       method: "POST",
-      body: { text, channel: state.channel, assistantId: state.targetAgent || undefined },
+      body: {
+        text,
+        channel: isTeam ? "team" : "collab",
+        assistantId: isTeam ? undefined : state.targetAgent || undefined,
+      },
     });
     await loadState();
     $("#composer")?.focus();
@@ -1100,7 +1517,7 @@ async function createProject() {
     const { project: created } = await api("/api/projects", { method: "POST", body: { sentence } });
     state.homeDraft = "";
     state.activeId = created.id;
-    state.channel = "collab";
+    state.view = "activity";
     state.stickBottom = true;
     await loadState();
     toast("项目建好了");
@@ -1155,6 +1572,50 @@ async function toggleTask(taskId) {
     toast(error.message);
   }
 }
+
+async function togglePlan(itemId) {
+  const item = (project()?.plan ?? []).find((row) => row.id === itemId);
+  if (!item) return;
+  try {
+    await api(`/api/plan/${itemId}`, { method: "PATCH", body: { done: item.state !== "done" } });
+    await loadState();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createPlan() {
+  const p = project();
+  const input = $("#planInput");
+  const title = input?.value.trim() ?? state.planDraft.trim();
+  if (!p || !title) return toast("先写一句计划");
+  try {
+    await api(`/api/projects/${p.id}/plan`, { method: "POST", body: { title } });
+    state.planDraft = "";
+    await loadState();
+    $("#planInput")?.focus();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function publishAnnouncement() {
+  const p = project();
+  if (!p) return;
+  const title = $("#annTitle")?.value.trim() ?? "";
+  const text = $("#annText")?.value.trim() ?? "";
+  if (!title) return toast("公告得有个标题");
+  if (!text) return toast("写清楚要成员做什么");
+  try {
+    await api(`/api/projects/${p.id}/announcements`, { method: "POST", body: { title, text } });
+    state.annOpen = false;
+    await loadState();
+    toast("公告发出来了");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 
 /* ---------- 弹窗 ---------- */
 
@@ -1464,7 +1925,7 @@ function renderAgentSettings() {
     .join("");
 
   el.modalBody.innerHTML = `
-    <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入助手」直接调用。每位 Agent 的模型分开设置，换模型不会影响别人。</p>
+    <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入 Agent」直接调用。每位 Agent 的模型分开设置，换模型不会影响别人。</p>
     <div class="agent-settings-list">${rows || '<p class="modal-note">还没有配置 Agent，用下面的表单加一个。</p>'}</div>
     <div class="agent-form">
       <div class="field"><label>名字</label><input id="agName" value="${esc(editing?.name ?? "")}" placeholder="例如：小淀" autocomplete="off" /></div>
@@ -1656,6 +2117,52 @@ function addTaskModal() {
   setTimeout(() => $("#taskTitle")?.focus(), 30);
 }
 
+function assignTaskModal() {
+  const p = project();
+  if (!p) return;
+  const people = [
+    ...(p.members ?? []).map((m) => ({ name: m.name, role: m.role, kind: "human" })),
+    ...(p.assistants ?? []).map((a) => ({ name: a.name, role: a.role, kind: "agent" })),
+  ];
+  openModal(
+    "派任务",
+    `
+    <p class="modal-note">任务派给别人（人或 Agent）。完成打勾后，会自动出现在「成员动态」。</p>
+    <div class="field">
+      <label>要做的事</label>
+      <input id="assignTitle" placeholder="例如：把访谈记录拆成问题清单" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label>负责人</label>
+      <select id="assignOwner">
+        ${people
+          .map((person) => `<option value="${esc(person.name)}">${esc(person.name)}（${person.kind === "agent" ? "Agent" : "成员"} · ${esc(person.role)}）</option>`)
+          .join("")}
+      </select>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>截止</label>
+        <input id="assignDue" placeholder="例如：本周五 / 12月8日" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label>来源</label>
+        <select id="assignSource">
+          <option>我派的</option>
+          <option>公告</option>
+          <option>协作群</option>
+          <option>团队群</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="create-assigned-task">派出去</button>
+    </div>`,
+  );
+  setTimeout(() => $("#assignTitle")?.focus(), 30);
+}
+
 function addFileModal() {
   openModal(
     "添加资料",
@@ -1837,7 +2344,7 @@ async function useAgent(name, instanceId = "") {
 /* ---------- 事件 ---------- */
 
 document.addEventListener("click", async (event) => {
-  const target = event.target.closest("[data-action], [data-project], [data-channel], [data-view], [data-feed], [data-rail], [data-filter]");
+  const target = event.target.closest("[data-action], [data-project], [data-view], [data-rail], [data-filter]");
   if (!target) {
     if (event.target === el.modal) closeModal();
     return;
@@ -1845,9 +2352,13 @@ document.addEventListener("click", async (event) => {
 
   const projectId = target.dataset.project;
   if (projectId) {
-    if (projectId !== state.activeId) state.targetAgent = "";
+    if (projectId !== state.activeId) {
+      state.targetAgent = "";
+      state.view = "activity";
+    }
     state.activeId = projectId;
     state.stickBottom = true;
+    state.resetScroll = true;
     render();
     return;
   }
@@ -1855,20 +2366,7 @@ document.addEventListener("click", async (event) => {
   if (target.dataset.view) {
     state.view = target.dataset.view;
     state.stickBottom = true;
-    render();
-    return;
-  }
-
-  if (target.dataset.feed) {
-    state.feedFilter = target.dataset.feed;
-    state.stickBottom = true;
-    render();
-    return;
-  }
-
-  if (target.dataset.channel) {
-    state.channel = target.dataset.channel;
-    state.stickBottom = true;
+    state.resetScroll = true;
     render();
     return;
   }
@@ -1944,14 +2442,24 @@ document.addEventListener("click", async (event) => {
     const runId = target.dataset.run;
     closeModal();
     state.activeId = projectId;
-    state.channel = "collab";
-    state.view = "activity";
+    state.view = "collab";
     await loadState();
-    render();
     setTimeout(() => {
       const anchor = document.getElementById(`msg-${runId}`);
+      const node = anchor?.firstElementChild ?? anchor;
+      node?.scrollIntoView({ block: "center", behavior: "smooth" });
+      if (!anchor) toast("这条运行记录已经不在聊天里了");
+    }, 220);
+    return;
+  }
+  if (action === "goto-message") {
+    const channel = target.dataset.channel === "team" ? "team" : "collab";
+    state.view = channel;
+    await loadState();
+    setTimeout(() => {
+      const anchor = document.getElementById(`msg-${target.dataset.message}`);
       (anchor?.firstElementChild ?? anchor)?.scrollIntoView({ block: "center", behavior: "smooth" });
-    }, 150);
+    }, 220);
     return;
   }
   if (action === "settings-agents") return openAgentSettings();
@@ -2022,7 +2530,7 @@ document.addEventListener("click", async (event) => {
   if (action === "set-target") {
     state.targetAgent = target.dataset.id ?? "";
     closeModal();
-    renderChat();
+    renderCollab();
     toast(state.targetAgent ? `这句话交给 ${target.dataset.name ?? "指定 Agent"}` : "改回自动派活");
     return;
   }
@@ -2063,11 +2571,52 @@ document.addEventListener("click", async (event) => {
   if (action === "logs") return toast("预览版还没有日志视图");
   if (action === "compare") return toast("预览版还没有对比视图");
 
-  if (action === "publish") {
+  if (action === "focus-announce") {
     state.view = "activity";
+    state.annOpen = true;
     render();
-    $("#composer")?.focus();
+    $("#annTitle")?.focus();
     return;
+  }
+  if (action === "close-announce") {
+    state.annOpen = false;
+    render();
+    return;
+  }
+  if (action === "publish-announcement") return publishAnnouncement();
+  if (action === "read-announcement") return markAnnouncementRead(target.dataset.id);
+  if (action === "toggle-plan") return togglePlan(target.dataset.item);
+  if (action === "create-plan") return createPlan();
+  if (action === "assign-task") return assignTaskModal();
+  if (action === "create-assigned-task") {
+    const p = project();
+    const title = $("#assignTitle")?.value.trim();
+    if (!p || !title) return toast("写一句要派的事");
+    try {
+      await api(`/api/projects/${p.id}/tasks`, {
+        method: "POST",
+        body: {
+          title,
+          owner: $("#assignOwner")?.value ?? "我",
+          due: $("#assignDue")?.value.trim() ?? "",
+          source: $("#assignSource")?.value ?? "我派的",
+        },
+      });
+      closeModal();
+      state.view = "tasks";
+      await loadState();
+      toast("派下去了");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "team-ask") {
+    const text = target.dataset.text ?? "";
+    state.view = "team";
+    state.teamDraft = text;
+    render();
+    return send();
   }
   if (action === "config") return configModal(target.dataset.section);
   if (action === "invite") return inviteModal();
@@ -2078,7 +2627,7 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "toggle-guide") {
     state.guideOpen = !state.guideOpen;
-    renderChat();
+    renderCollab();
     return;
   }
   if (action === "toggle-theme") {

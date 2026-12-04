@@ -132,10 +132,27 @@ function defaultAgents() {
   ];
 }
 
+// 团队助手是平台级的：只在团队群里被 @ 时出面，不进协作群的派活列表。
+const TEAM_ASSISTANT = {
+  id: "ag_team",
+  name: "团队助手",
+  role: "总结讨论 · 研读资料 · 给建议",
+  color: "#2f6f5e",
+  capability: "读群里的讨论和资料区，帮你总结、分类、提建议",
+  instanceId: "codebuddy",
+};
+
+const ADMIN_ROLES = ["组长", "管理员", "发起人"];
+
+function isAdmin(project, name = db?.me?.name ?? "我") {
+  const member = (project?.members ?? []).find((m) => m.name === name);
+  return Boolean(member && ADMIN_ROLES.includes(String(member.role ?? "")));
+}
+
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 4,
+    version: 5,
     agents: defaultAgents(),
     llm: { model: DEFAULT_MODEL },
     models: { codebuddy: DEFAULT_MODEL },
@@ -160,20 +177,47 @@ function seed() {
           { id: "a_zhou", name: "小舟", role: "写作助手", owner: "陈老师", color: "#6b5a45", status: "idle", note: "等资料齐了再动笔" },
         ],
         flow: "asked",
+        announcements: [
+          {
+            id: "an_water_1",
+            author: "我",
+            title: "周四晚 8 点前交数据口径",
+            text: "这周四晚 8 点前，把各自手上的数据口径发到群里。评审最认数字来源，先把这块对齐，报告骨架再往下写。",
+            at: minutesAgo(300),
+            readBy: ["我", "陈老师"],
+          },
+          {
+            id: "an_water_2",
+            author: "陈老师",
+            title: "访谈记录统一放资料区",
+            text: "访谈记录不要私发，统一放到资料区，方便助手一起读。文件名按「日期—对象—记录人」来。",
+            at: minutesAgo(180),
+            readBy: ["陈老师"],
+          },
+        ],
+        plan: [
+          { id: "pl_water_1", title: "把三年水质数据核一遍", owner: "我", state: "done", at: minutesAgo(260) },
+          { id: "pl_water_2", title: "读完 6 份访谈记录", owner: "我", state: "running", at: minutesAgo(120) },
+          { id: "pl_water_3", title: "列出报告提纲的四个一级标题", owner: "我", state: "todo", at: minutesAgo(60) },
+          { id: "pl_water_4", title: "约陈老师对一次评审要点", owner: "小赵", state: "running", at: minutesAgo(90) },
+        ],
         tasks: [
           {
             id: uid("t"), title: "汇总近三年淀区水质数据", owner: "小淀", state: "done", at: minutesAgo(200),
+            due: "本周三", source: "协作群", kind: "agent",
             note: "三年数据已拉成一张趋势表，缺 2024 年 3 月和 7 月两个值，已标出待补。",
           },
           {
             id: uid("t"), title: "整理 6 份现场访谈记录", owner: "小赵", state: "done", at: minutesAgo(150),
+            due: "本周三", source: "公告", kind: "human",
             note: "6 份全部拆成「问题—原因—建议」。一线最集中的一条是夏季打捞人力不够。",
           },
           {
             id: uid("t"), title: "确认报告评审要点", owner: "陈老师", state: "running", at: minutesAgo(80),
+            due: "本周四", source: "我派的", kind: "human",
             note: "已给三条要点，还差一条，等他回复。",
           },
-          { id: uid("t"), title: "写调研提纲", owner: "小舟", state: "todo", at: minutesAgo(40), note: "" },
+          { id: uid("t"), title: "写调研提纲", owner: "小舟", state: "todo", at: minutesAgo(40), due: "本周五", source: "协作群", kind: "agent", note: "" },
         ],
         files: [
           { id: uid("f"), name: "淀区水质监测_2023-2025.xlsx", by: "陈老师", at: minutesAgo(240), size: "2.4 MB" },
@@ -224,8 +268,22 @@ function seed() {
           { id: "a_ce", name: "小测", role: "测试助手", owner: "我", color: "#1c1c20", status: "idle", note: "暂无任务" },
         ],
         flow: "new",
+        announcements: [
+          {
+            id: "an_platform_1",
+            author: "我",
+            title: "试用只记可复现的问题",
+            text: "反馈时写清操作路径和截图，说不清复现步骤的先不进清单。周五收一轮。",
+            at: minutesAgo(560),
+            readBy: [],
+          },
+        ],
+        plan: [
+          { id: "pl_platform_1", title: "写一份试用任务清单", owner: "我", state: "running", at: minutesAgo(520) },
+          { id: "pl_platform_2", title: "把反馈按模块归档", owner: "我", state: "todo", at: minutesAgo(300) },
+        ],
         tasks: [
-          { id: uid("t"), title: "约 5 位试用同学", owner: "李工", state: "running", at: minutesAgo(600), note: "已约到 3 位，还差 2 位。" },
+          { id: uid("t"), title: "约 5 位试用同学", owner: "李工", state: "running", at: minutesAgo(600), due: "本周五", source: "我派的", kind: "human", note: "已约到 3 位，还差 2 位。" },
         ],
         files: [],
         messages: [
@@ -244,6 +302,54 @@ function load() {
       raw.agents = defaultAgents();
     }
     if (raw.version === 4) {
+      raw.version = 5;
+      // 老数据升级：给两个示例项目补上公告与个人计划，免得新页签全空。
+      for (const project of raw.projects ?? []) {
+        if (project.id === "p_water") {
+          project.announcements = project.announcements ?? [
+            {
+              id: "an_water_1",
+              author: "我",
+              title: "周四晚 8 点前交数据口径",
+              text: "这周四晚 8 点前，把各自手上的数据口径发到群里。评审最认数字来源，先把这块对齐，报告骨架再往下写。",
+              at: minutesAgo(300),
+              readBy: ["我", "陈老师"],
+            },
+            {
+              id: "an_water_2",
+              author: "陈老师",
+              title: "访谈记录统一放资料区",
+              text: "访谈记录不要私发，统一放到资料区，方便助手一起读。文件名按「日期—对象—记录人」来。",
+              at: minutesAgo(180),
+              readBy: ["陈老师"],
+            },
+          ];
+          project.plan = project.plan ?? [
+            { id: "pl_water_1", title: "把三年水质数据核一遍", owner: "我", state: "done", at: minutesAgo(260) },
+            { id: "pl_water_2", title: "读完 6 份访谈记录", owner: "我", state: "running", at: minutesAgo(120) },
+            { id: "pl_water_3", title: "列出报告提纲的四个一级标题", owner: "我", state: "todo", at: minutesAgo(60) },
+            { id: "pl_water_4", title: "约陈老师对一次评审要点", owner: "小赵", state: "running", at: minutesAgo(90) },
+          ];
+        }
+        if (project.id === "p_platform") {
+          project.announcements = project.announcements ?? [
+            {
+              id: "an_platform_1",
+              author: "我",
+              title: "试用只记可复现的问题",
+              text: "反馈时写清操作路径和截图，说不清复现步骤的先不进清单。周五收一轮。",
+              at: minutesAgo(560),
+              readBy: [],
+            },
+          ];
+          project.plan = project.plan ?? [
+            { id: "pl_platform_1", title: "写一份试用任务清单", owner: "我", state: "running", at: minutesAgo(520) },
+            { id: "pl_platform_2", title: "把反馈按模块归档", owner: "我", state: "todo", at: minutesAgo(300) },
+          ];
+        }
+      }
+    }
+    if (raw.version === 5) {
       raw.acpSessions = raw.acpSessions ?? {};
       raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
       raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
@@ -259,6 +365,15 @@ function load() {
       for (const project of raw.projects ?? []) {
         const hasConfig = Object.values(project.config ?? {}).some((list) => Array.isArray(list) && list.length);
         project.config = hasConfig ? normalizeConfig(project.config) : defaultConfig(project.id);
+        project.announcements = Array.isArray(project.announcements) ? project.announcements : [];
+        project.plan = Array.isArray(project.plan) ? project.plan : [];
+        for (const task of project.tasks ?? []) {
+          if (task.due === undefined) task.due = "";
+          if (task.source === undefined) task.source = "我派的";
+          if (task.kind === undefined) {
+            task.kind = (project.assistants ?? []).some((a) => a.name === task.owner) ? "agent" : "human";
+          }
+        }
       }
       return raw;
     }
@@ -466,22 +581,22 @@ function escapeRegExp(text) {
 }
 
 // 只认带 @ 前缀的真实 Agent 名字；名字后面必须是空白、标点或结尾，避免「@小淀子」误命中「小淀」。
-function parseMentions(text, assistants = []) {
+function parseMentions(text, targets = []) {
   const source = String(text ?? "");
   const hits = [];
-  for (const assistant of assistants) {
-    const name = String(assistant.name ?? "").trim();
+  for (const target of targets) {
+    const name = String(target.name ?? "").trim();
     if (!name) continue;
     const pattern = new RegExp(`@${escapeRegExp(name)}(?![\\w\\u4e00-\\u9fa5])`, "i");
     const match = pattern.exec(source);
-    if (match) hits.push({ assistant, index: match.index });
+    if (match) hits.push({ target, index: match.index });
   }
   // 兜底：用户习惯说「@主Agent」，这不是真实名字，但意图明确指向主 Agent。
-  const primary = assistants.find((a) => a.primary);
-  if (primary && !hits.some((hit) => hit.assistant.id === primary.id)) {
-    if (/@(主\s?Agent|主)(?![\w\u4e00-\u9fa5])/i.test(source)) hits.unshift({ assistant: primary, index: -1 });
+  const primary = targets.find((a) => a.primary);
+  if (primary && !hits.some((hit) => hit.target.id === primary.id)) {
+    if (/@(主\s?Agent|主)(?![\w\u4e00-\u9fa5])/i.test(source)) hits.unshift({ target: primary, index: -1 });
   }
-  return hits.sort((a, b) => a.index - b.index).map((hit) => hit.assistant);
+  return hits.sort((a, b) => a.index - b.index).map((hit) => hit.target);
 }
 
 // 主 Agent 用这个格式交派发计划；解析不出来就按普通回复处理。
@@ -568,6 +683,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         status: "working",
         step: "调用助手",
         output: "",
+        files: [],
         startedAt: now(),
         updatedAt: now(),
       });
@@ -575,6 +691,17 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       client.busy = true;
       client.activeRunId = run.id;
       let chunks = [];
+      client.onTool = (info) => {
+        const ex = executions.get(run.id);
+        if (!ex) return;
+        if (info.title) ex.step = info.title;
+        ex.files = Array.isArray(ex.files) ? ex.files : [];
+        for (const fullPath of info.paths ?? []) {
+          const name = String(fullPath).split(/[\\/]/).pop();
+          if (name && !ex.files.includes(name)) ex.files.push(name);
+        }
+        ex.updatedAt = now();
+      };
       client.onText = (text) => {
         chunks.push(text);
         const ex = executions.get(run.id);
@@ -660,6 +787,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         client.activeRunId = null;
         client.activeQuestionId = null;
         client.onText = null;
+        client.onTool = null;
         client.onPermission = null;
         client.answerPermission = null;
         client.writePermission = null;
@@ -995,8 +1123,90 @@ async function runAcpOnce(instanceId, workspaceDir, prompt, onChunk) {
   } finally {
     client.busy = false;
     client.onText = null;
+    client.onTool = null;
     client.onPermission = null;
   }
+}
+
+// ---------- 团队助手：只在团队群被 @ 时出面 ----------
+
+function teamDigest(project) {
+  const recent = (project.messages ?? [])
+    .filter((m) => m.channel === "team" && m.role !== "system")
+    .slice(-24)
+    .map((m) => `${m.author}：${String(m.text ?? "").replace(/\s+/g, " ").slice(0, 160)}`)
+    .join("\n");
+  const tasks = (project.tasks ?? [])
+    .map((t) => `${t.title}（${t.owner}，${STATE_TEXT_FOR_PROMPT[t.state] ?? t.state}${t.due ? `，截止 ${t.due}` : ""}）`)
+    .join("；");
+  const files = (project.files ?? []).map((f) => `${f.name}（${f.by} 上传）`).join("；");
+  const notes = (project.announcements ?? []).slice(-4).map((a) => `${a.author}：${a.title}`).join("；");
+  return { recent, tasks, files, notes };
+}
+
+const STATE_TEXT_FOR_PROMPT = { done: "已完成", running: "进行中", todo: "待做" };
+
+function localTeamSummary(project, userText) {
+  const { recent, tasks, files } = teamDigest(project);
+  const lines = [];
+  const count = recent ? recent.split("\n").length : 0;
+  if (count) {
+    lines.push(`我把团队群最近 ${count} 条讨论过了一遍。`);
+  } else {
+    lines.push("团队群还没有太多讨论，我先按项目现状给你一份底。");
+  }
+  if (tasks) lines.push(`任务这边：${tasks}。`);
+  if (files) lines.push(`资料区有：${files}。`);
+  if (project.announcements?.length) {
+    lines.push(`最近的公告是「${project.announcements[project.announcements.length - 1].title}」。`);
+  }
+  lines.push(`关于「${String(userText ?? "").slice(0, 60)}」：建议先把还没定口径的那几项在群里确认掉，再让对应的 Agent 往下做。`);
+  return lines.join("\n");
+}
+
+async function scheduleTeamAssistantReply(projectId, userText) {
+  const project = findProject(projectId);
+  if (!project) return;
+  setTyping(project, TEAM_ASSISTANT.name);
+  const digest = teamDigest(project);
+  const prompt = [
+    "你是团队里的「团队助手」，只做四件事：总结之前的讨论、给建议、整理/分类文档、研读文档。",
+    "不要冒充项目里的执行 Agent，也不要承诺去改代码或写文件。",
+    project.name ? `项目：${project.name}（目标：${project.goal ?? "未写"}）` : "",
+    digest.recent ? `团队群最近讨论：\n${digest.recent}` : "团队群还没有讨论记录。",
+    digest.tasks ? `当前任务：${digest.tasks}` : "",
+    digest.files ? `资料区：${digest.files}` : "资料区还没有文件。",
+    digest.notes ? `公告：${digest.notes}` : "",
+    `成员刚说：${String(userText ?? "").trim()}`,
+    "请用简洁的中文回答，先给结论，再列 2—4 条要点，不要超过 200 字。",
+  ].filter(Boolean).join("\n\n");
+
+  let text = "";
+  let meta = "读过群里的讨论";
+  try {
+    const cwd = workspaceFor(projectId);
+    if (providerKind(TEAM_ASSISTANT.instanceId) !== "codex" && (await checkCodeBuddyAuth())) {
+      const result = await runAcpOnce(TEAM_ASSISTANT.instanceId, cwd, prompt);
+      text = String(result.text ?? "").trim();
+    }
+  } catch {
+    text = "";
+  }
+  if (!text) {
+    text = localTeamSummary(project, userText);
+    meta = "本机摘要";
+  }
+  const live = findProject(projectId);
+  if (!live) return;
+  postMessage(live, {
+    channel: "team",
+    author: TEAM_ASSISTANT.name,
+    role: "assistant",
+    kind: "text",
+    text,
+    meta,
+    platform: true,
+  });
 }
 
 function gatewayManifest() {
@@ -1616,6 +1826,19 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
           const update = message.params?.update;
           if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
             client.onText?.(update.content.text);
+          } else if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
+            const paths = [];
+            for (const location of update.locations ?? []) {
+              if (location?.path) paths.push(String(location.path));
+            }
+            for (const key of ["path", "file_path", "filePath"]) {
+              if (typeof update.rawInput?.[key] === "string") paths.push(update.rawInput[key]);
+            }
+            client.onTool?.({
+              title: String(update.title ?? update.kind ?? "").trim(),
+              paths,
+              status: update.status ?? "",
+            });
           }
           continue;
         }
@@ -2030,11 +2253,21 @@ const server = NodeHttp.createServer(async (req, res) => {
   try {
     if (pathname === "/api/state" && req.method === "GET") {
       const at = now();
-      const projects = db.projects.map((p) => (p.typing && p.typing.until > at ? p : { ...p, typing: undefined }));
+      const projects = db.projects.map((p) => {
+        const live = p.typing && p.typing.until > at ? p : { ...p, typing: undefined };
+        return { ...live, isAdmin: isAdmin(p) };
+      });
       const executionList = [...executions.values()]
         .filter((ex) => ex.status === "working" || ex.status === "waiting" || now() - ex.updatedAt < 5 * 60_000)
         .sort((a, b) => b.startedAt - a.startedAt);
-      return json(res, 200, { projects, agents: db.agents, me: db.me, online: Math.max(clients.size, 1), executions: executionList });
+      return json(res, 200, {
+        projects,
+        agents: db.agents,
+        me: db.me,
+        online: Math.max(clients.size, 1),
+        executions: executionList,
+        teamAssistant: { ...TEAM_ASSISTANT, platform: true },
+      });
     }
 
     if (pathname === "/api/events" && req.method === "GET") {
@@ -2166,46 +2399,57 @@ const server = NodeHttp.createServer(async (req, res) => {
         if (!text) return json(res, 400, { error: "说点什么再发" });
         const channel = body.channel === "team" ? "team" : "collab";
         const assistants = project.assistants ?? [];
-        const mentions = channel === "collab" ? parseMentions(text, assistants) : [];
+        const humans = (project.members ?? []).map((m) => ({ ...m, kind: "human" }));
+        const agentTargets = channel === "team"
+          ? [{ ...TEAM_ASSISTANT, kind: "agent", platform: true }]
+          : assistants.map((a) => ({ ...a, kind: "agent" }));
+        const mentions = parseMentions(text, [...humans, ...agentTargets]);
+        const agentMentions = mentions.filter((m) => m.kind === "agent");
+        const humanMentions = mentions.filter((m) => m.kind === "human");
         const primary = assistants.find((a) => a.primary) ?? null;
-        const mentionsPrimary = Boolean(primary && mentions.some((a) => a.id === primary.id));
+        const mentionsPrimary = Boolean(primary && agentMentions.some((a) => a.id === primary.id));
         const message = postMessage(project, {
           channel,
           author: body.author ?? "我",
           role: "human",
           kind: "text",
           text,
-          mentions: mentions.map((a) => ({ id: a.id, name: a.name })),
+          mentions: mentions.map((m) => ({ id: m.id, name: m.name, kind: m.kind })),
         });
 
-        if (channel === "collab") {
-          if (mentionsPrimary && primary) {
-            const others = assistants.filter((a) => a.id !== primary.id);
-            if (!others.length) {
-              // 项目里只有主 Agent 一位，没人可派，自己做完就行。
-              scheduleRealReply(project.id, text, primary, { viaMention: true });
-            } else {
-              scheduleRealReply(project.id, dispatchPrompt(text, primary, others), primary, {
-                viaMention: true,
-                expectDispatch: true,
-              });
-            }
-          } else if (mentions.length === 1) {
-            scheduleRealReply(project.id, text, mentions[0], { viaMention: true });
-          } else if (mentions.length > 1) {
-            postMessage(project, {
-              channel: "collab",
-              author: "同舟",
-              role: "system",
-              kind: "text",
-              text: `这条同时派给了 ${mentions.map((a) => a.name).join("、")}，各自做各自那份。`,
-            });
-            for (const target of mentions) scheduleRealReply(project.id, text, target, { viaMention: true });
-          } else {
-            const target = body.assistantId ? assistants.find((a) => a.id === body.assistantId) : null;
-            if (target) scheduleRealReply(project.id, text, target);
-            else scheduleAssistantReply(project.id, text);
+        if (channel === "team") {
+          // 团队群只给真人沟通；只有 @团队助手 才会让它出面。
+          if (agentMentions.some((m) => m.id === TEAM_ASSISTANT.id)) {
+            scheduleTeamAssistantReply(project.id, text);
           }
+        } else if (mentionsPrimary && primary) {
+          const others = assistants.filter((a) => a.id !== primary.id);
+          if (!others.length) {
+            // 项目里只有主 Agent 一位，没人可派，自己做完就行。
+            scheduleRealReply(project.id, text, primary, { viaMention: true });
+          } else {
+            scheduleRealReply(project.id, dispatchPrompt(text, primary, others), primary, {
+              viaMention: true,
+              expectDispatch: true,
+            });
+          }
+        } else if (agentMentions.length === 1) {
+          scheduleRealReply(project.id, text, agentMentions[0], { viaMention: true });
+        } else if (agentMentions.length > 1) {
+          postMessage(project, {
+            channel: "collab",
+            author: "同舟",
+            role: "system",
+            kind: "text",
+            text: `这条同时派给了 ${agentMentions.map((a) => a.name).join("、")}，各自做各自那份。`,
+          });
+          for (const target of agentMentions) scheduleRealReply(project.id, text, target, { viaMention: true });
+        } else if (humanMentions.length) {
+          // 只 @ 了人：这就是一句通知，不触发任何 Agent。
+        } else {
+          const target = body.assistantId ? assistants.find((a) => a.id === body.assistantId) : null;
+          if (target) scheduleRealReply(project.id, text, target);
+          else scheduleAssistantReply(project.id, text);
         }
         return json(res, 201, { message, mentions: message.mentions });
       }
@@ -2262,10 +2506,67 @@ const server = NodeHttp.createServer(async (req, res) => {
         const body = await readBody(req);
         const title = String(body.title ?? "").trim();
         if (!title) return json(res, 400, { error: "写一句要做的事" });
-        const task = addTask(project, title, String(body.owner ?? "我"), "todo");
+        const owner = String(body.owner ?? "我").trim() || "我";
+        const task = addTask(project, title, owner, "todo");
+        task.due = String(body.due ?? "").trim();
+        task.source = String(body.source ?? "我派的").trim() || "我派的";
+        task.kind = (project.assistants ?? []).some((a) => a.name === owner) ? "agent" : "human";
+        task.note = String(body.note ?? "").trim();
+        task.updatedAt = now();
         save();
         broadcast();
         return json(res, 201, { task });
+      }
+
+      // 公告：给成员看的，不是给 Agent 的留言；只有组长/管理员能发。
+      if (action === "announcements" && req.method === "POST") {
+        const body = await readBody(req);
+        if (body.readId) {
+          const announcement = (project.announcements ?? []).find((a) => a.id === body.readId);
+          if (!announcement) return json(res, 404, { error: "没有这条公告" });
+          const reader = db.me?.name ?? "我";
+          announcement.readBy = Array.isArray(announcement.readBy) ? announcement.readBy : [];
+          if (!announcement.readBy.includes(reader)) announcement.readBy.push(reader);
+          save();
+          broadcast();
+          return json(res, 200, { announcement });
+        }
+        if (!isAdmin(project)) return json(res, 403, { error: "只有组长或管理员能发公告" });
+        const title = String(body.title ?? "").trim();
+        const text = String(body.text ?? "").trim();
+        if (!title || !text) return json(res, 400, { error: "标题和内容都写上" });
+        const announcement = {
+          id: uid("an"),
+          author: db.me?.name ?? "我",
+          title,
+          text,
+          at: now(),
+          readBy: [db.me?.name ?? "我"],
+        };
+        project.announcements = Array.isArray(project.announcements) ? project.announcements : [];
+        project.announcements.unshift(announcement);
+        save();
+        broadcast();
+        return json(res, 201, { announcement });
+      }
+
+      // 个人计划：只列给自己的事，别人看得到进度。
+      if (action === "plan" && req.method === "POST") {
+        const body = await readBody(req);
+        const title = String(body.title ?? "").trim();
+        if (!title) return json(res, 400, { error: "写一句计划" });
+        const item = {
+          id: uid("pl"),
+          title,
+          owner: db.me?.name ?? "我",
+          state: "todo",
+          at: now(),
+        };
+        project.plan = Array.isArray(project.plan) ? project.plan : [];
+        project.plan.unshift(item);
+        save();
+        broadcast();
+        return json(res, 201, { item });
       }
 
       if (action === "files" && req.method === "POST") {
@@ -2404,12 +2705,35 @@ const server = NodeHttp.createServer(async (req, res) => {
         const task = project.tasks.find((t) => t.id === taskMatch[1]);
         if (!task) continue;
         if (typeof body.done === "boolean") task.state = body.done ? "done" : "todo";
-        if (typeof body.owner === "string" && body.owner.trim()) task.owner = body.owner.trim();
+        if (typeof body.state === "string" && ["todo", "running", "done"].includes(body.state)) task.state = body.state;
+        if (typeof body.owner === "string" && body.owner.trim()) {
+          task.owner = body.owner.trim();
+          task.kind = (project.assistants ?? []).some((a) => a.name === task.owner) ? "agent" : "human";
+        }
+        if (typeof body.due === "string") task.due = body.due.trim();
+        if (typeof body.source === "string" && body.source.trim()) task.source = body.source.trim();
+        task.updatedAt = now();
         save();
         broadcast();
         return json(res, 200, { task });
       }
       return json(res, 404, { error: "没找到这件事" });
+    }
+
+    const planMatch = pathname.match(/^\/api\/plan\/([^/]+)$/);
+    if (planMatch && req.method === "PATCH") {
+      const body = await readBody(req);
+      for (const project of db.projects) {
+        const item = (project.plan ?? []).find((row) => row.id === planMatch[1]);
+        if (!item) continue;
+        if (typeof body.done === "boolean") item.state = body.done ? "done" : "todo";
+        if (typeof body.title === "string" && body.title.trim()) item.title = body.title.trim();
+        item.updatedAt = now();
+        save();
+        broadcast();
+        return json(res, 200, { item });
+      }
+      return json(res, 404, { error: "没找到这条计划" });
     }
 
     // 模型跟着助手/Agent 走，不再是一个全局开关。
