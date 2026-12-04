@@ -494,6 +494,9 @@ function guideHtml() {
 
 function renderChat() {
   const p = project();
+  // 整块重绘会丢掉滚动位置，先把用户读到哪儿记下来。
+  const prevList = $("#messages");
+  const prevTop = prevList ? prevList.scrollTop : 0;
   const channelMessages = p.messages.filter((m) => m.channel === state.channel);
   const messages = state.feedFilter === "members"
     ? channelMessages.filter((m) => m.role === "human" && m.author !== "我")
@@ -532,6 +535,7 @@ function renderChat() {
             ? `<div class="quick">${QUICK.map((text) => `<button data-action="quick" data-text="${esc(text)}">${esc(text)}</button>`).join("")}</div>`
             : ""
         }
+        <button class="jump-latest" data-action="jump-latest" hidden>回到最新 ↓</button>
         <div class="composer">
           <textarea id="composer" rows="2" placeholder="今天帮你做些什么？@ 引用资产文件、项目待办或调用技能"></textarea>
           <div class="tools">
@@ -546,7 +550,7 @@ function renderChat() {
     </div>`;
 
   bindComposer("#composer", "draft", send);
-  settleMessages();
+  settleMessages(prevTop);
 }
 
 function bindComposer(selector, draftKey, onSend) {
@@ -694,15 +698,34 @@ function autoGrow(box) {
   box.style.height = `${Math.min(box.scrollHeight, 120)}px`;
 }
 
-function settleMessages() {
+function settleMessages(prevTop = 0) {
   const list = $("#messages");
   if (!list) return;
   list.classList.remove("short");
   if (list.scrollHeight <= list.clientHeight + 2) list.classList.add("short");
-  if (state.stickBottom) list.scrollTop = list.scrollHeight;
+  const maxTop = Math.max(0, list.scrollHeight - list.clientHeight);
+  // 只在用户本来就在底部时贴底；否则回到他原来读到的位置。
+  list.scrollTop = state.stickBottom ? maxTop : Math.min(prevTop, maxTop);
+  syncJumpLatest();
   list.addEventListener("scroll", () => {
     state.stickBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+    syncJumpLatest();
   });
+}
+
+function syncJumpLatest() {
+  const list = $("#messages");
+  const jump = $(".jump-latest");
+  if (!list || !jump) return;
+  const hasMore = list.scrollHeight - list.clientHeight > 56;
+  jump.hidden = !hasMore || state.stickBottom;
+}
+
+function jumpToLatest() {
+  const list = $("#messages");
+  state.stickBottom = true;
+  if (list) list.scrollTop = list.scrollHeight;
+  syncJumpLatest();
 }
 
 /* ---------- 中栏：首页 ---------- */
@@ -1994,6 +2017,7 @@ document.addEventListener("click", async (event) => {
   if (action === "add-task") return addTaskModal();
   if (action === "add-file") return addFileModal();
   if (action === "send") return send();
+  if (action === "jump-latest") return jumpToLatest();
   if (action === "pick-target") return targetAgentModal();
   if (action === "set-target") {
     state.targetAgent = target.dataset.id ?? "";

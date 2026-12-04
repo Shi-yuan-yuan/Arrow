@@ -76,7 +76,10 @@ button {
 .app {
   display: grid;
   grid-template-columns: 264px minmax(0, 1fr) 384px;
+  /* 行高必须显式锁成一屏，否则中栏会被消息撑高，滚动条就没了。 */
+  grid-template-rows: minmax(0, 1fr);
   height: 100vh;
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -366,6 +369,8 @@ button {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   background: var(--bg);
 }
 
@@ -3186,4 +3191,36 @@ html[data-theme="dark"] .member-row {
   background: var(--amber-soft);
   color: var(--amber);
   font-size: 11px;
+}
+
+/* ---------- 回到最新 ---------- */
+
+.composer-wrap {
+  position: relative;
+}
+
+.jump-latest {
+  position: absolute;
+  right: 26px;
+  bottom: 100%;
+  margin-bottom: 10px;
+  z-index: 12;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--dark-2);
+  color: var(--surface);
+  font-size: 12px;
+  font-family: inherit;
+  white-space: nowrap;
+  box-shadow: 0 8px 20px -8px rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+
+.jump-latest:hover {
+  background: var(--ink);
+}
+
+.jump-latest[hidden] {
+  display: none;
 }
