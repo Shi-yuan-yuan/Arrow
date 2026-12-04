@@ -41,21 +41,30 @@ const minutesAgo = (m) => now() - m * 60_000;
 
 const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules"];
 
-// CodeBuddy Code 支持的模型（来自 CLI --help）；换模型是额度用完时最直接的出路。
-const MODEL_CATALOG = [
-  { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "快、省额度，日常推荐" },
-  { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", note: "更强，耗额度更快" },
+// CodeBuddy Code 真正支持的模型（逐个来自 CLI --help，不能凭印象编）。
+const CODEBUDDY_MODELS = [
+  { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "快、省额度，日常推荐", tags: ["推荐"] },
   { id: "hy3", label: "混元 3", note: "腾讯自研，通用任务" },
-  { id: "hy3-x", label: "混元 3-X", note: "混元增强版" },
   { id: "hy4-preview", label: "混元 4 预览", note: "预览版，能力更强" },
   { id: "glm-5.3-flash", label: "GLM 5.3 Flash", note: "轻量快速" },
   { id: "glm-5.3", label: "GLM 5.3", note: "综合能力均衡" },
   { id: "glm-5.2", label: "GLM 5.2", note: "上一代稳定版" },
-  { id: "kimi-k2.7", label: "Kimi K2.7", note: "长上下文见长" },
-  { id: "minimax-m2.7", label: "MiniMax M2.7", note: "通用对话与代码" },
-  { id: "minimax-m3-pay", label: "MiniMax M3（付费）", note: "需要付费额度" },
+  { id: "kimi-k3", label: "Kimi K3", note: "长上下文见长" },
+  { id: "kimi-k2.6", label: "Kimi K2.6", note: "上一代稳定版" },
+  { id: "kimi-k2.8-preview", label: "Kimi K2.8 预览", note: "预览版" },
+  { id: "gpt-6-astra", label: "GPT-6 Astra", note: "通用能力" },
+  { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", note: "代码见长" },
+  { id: "gpt-5.6-terra", label: "GPT-5.6 Terra", note: "均衡" },
+  { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", note: "轻量" },
+  { id: "gpt-5.5", label: "GPT-5.5", note: "稳定版" },
+  { id: "gpt-5.4", label: "GPT-5.4", note: "旧版" },
+  { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", note: "快速" },
+  { id: "custom-local:DeepSeek-V4.1-Flash", label: "自定义 DeepSeek V4.1 Flash", note: "本机自定义模型" },
+  { id: "custom-local:deepseek-v4-flash", label: "自定义 DeepSeek V4 Flash", note: "本机自定义模型" },
 ];
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
+// 兼容旧代码：默认按 CodeBuddy 的清单显示。
+const MODEL_CATALOG = CODEBUDDY_MODELS;
 
 function normalizeConfig(config = {}) {
   const result = {};
@@ -129,6 +138,8 @@ function seed() {
     version: 4,
     agents: defaultAgents(),
     llm: { model: DEFAULT_MODEL },
+    models: { codebuddy: DEFAULT_MODEL },
+    gateway: { token: randomUUID().replace(/-/g, "").slice(0, 24) },
     me,
     acpSessions: {},
     projects: [
@@ -236,6 +247,15 @@ function load() {
       raw.acpSessions = raw.acpSessions ?? {};
       raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
       raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
+      raw.models = raw.models && typeof raw.models === "object" ? raw.models : { codebuddy: raw.llm.model ?? DEFAULT_MODEL };
+      // 旧数据里可能存着 CLI 根本不认识的模型 ID，读入时清掉。
+      if (!CODEBUDDY_MODELS.some((model) => model.id === raw.models.codebuddy)) raw.models.codebuddy = DEFAULT_MODEL;
+      for (const agent of raw.agents) {
+        if (agent.instanceId === "codebuddy" && agent.model && !CODEBUDDY_MODELS.some((model) => model.id === agent.model)) {
+          delete agent.model;
+        }
+      }
+      raw.gateway = raw.gateway?.token ? raw.gateway : { token: randomUUID().replace(/-/g, "").slice(0, 24) };
       for (const project of raw.projects ?? []) {
         const hasConfig = Object.values(project.config ?? {}).some((list) => Array.isArray(list) && list.length);
         project.config = hasConfig ? normalizeConfig(project.config) : defaultConfig(project.id);
@@ -446,7 +466,7 @@ function scheduleRealReply(projectId, userText, assistant) {
   const instanceId = assistant.instanceId || "demo";
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
   const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
-  openAcpSession(instanceId, workspaceDir)
+  openAcpSession(instanceId, workspaceDir, agentModel(assistant))
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
@@ -655,6 +675,116 @@ function scheduleRealReply(projectId, userText, assistant) {
         });
       }
     });
+}
+
+// ---------- 对外网关：把同舟本身当成一个可被外部调用的 Agent ----------
+
+const gatewayRuns = new Map();
+
+async function runAcpOnce(instanceId, workspaceDir, prompt, onChunk) {
+  const client = await openAcpSession(instanceId, workspaceDir);
+  if (client.busy) throw new Error("这位 Agent 正在处理别的任务，稍后再试");
+  client.busy = true;
+  const chunks = [];
+  client.onText = (text) => {
+    chunks.push(text);
+    onChunk?.(text);
+  };
+  // 外部调用时界面上没有人能拍板，需要授权的动作一律拒绝，避免越权写盘。
+  client.onPermission = async () => ({ outcome: "cancelled" });
+  try {
+    const result = await client.send("session/prompt", {
+      sessionId: client.sessionId,
+      prompt: [{ type: "text", text: String(prompt) }],
+    });
+    return { text: chunks.join("").trim(), stopReason: result?.stopReason ?? "end_turn" };
+  } finally {
+    client.busy = false;
+    client.onText = null;
+    client.onPermission = null;
+  }
+}
+
+function gatewayManifest() {
+  return {
+    name: "同舟",
+    protocol: "tongzhou.gateway.v1",
+    model: db.llm?.model ?? DEFAULT_MODEL,
+    endpoints: {
+      run: "POST /api/gateway/run",
+      status: "GET /api/gateway/runs/{runId}",
+      manifest: "GET /api/gateway/manifest",
+    },
+    auth: "请求头 x-tongzhou-token",
+    body: { prompt: "要它做的事", projectId: "可选，默认第一个项目", agentId: "可选，项目内助手 id", wait: "true 时同步等结果" },
+    projects: (db.projects ?? []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      agents: (p.assistants ?? []).map((a) => ({
+        id: a.id,
+        name: a.name,
+        role: a.role,
+        instanceId: a.instanceId ?? null,
+        primary: Boolean(a.primary),
+      })),
+    })),
+  };
+}
+
+async function startGatewayRun(body) {
+  const prompt = String(body.prompt ?? "").trim();
+  if (!prompt) throw new Error("prompt 不能为空");
+  const project = body.projectId ? findProject(String(body.projectId)) : db.projects?.[0];
+  if (!project) throw new Error("还没有可用的项目，先在界面里建一个");
+  const agent =
+    (body.agentId ? (project.assistants ?? []).find((a) => a.id === String(body.agentId)) : null) ??
+    (project.assistants ?? []).find((a) => a.primary) ??
+    (project.assistants ?? [])[0] ??
+    { id: "gateway", name: "同舟", instanceId: "demo" };
+  const workspaceDir = project.parallel ? agentWorktree(project.id, agent.id) : workspaceFor(project.id);
+  const runId = uid("gw");
+
+  const record = {
+    runId,
+    status: "working",
+    output: "",
+    error: "",
+    projectId: project.id,
+    projectName: project.name,
+    agentName: agent.name,
+    startedAt: now(),
+    updatedAt: now(),
+  };
+  gatewayRuns.set(runId, record);
+
+  const task = runAcpOnce(agent.instanceId || "demo", workspaceDir, prompt, (text) => {
+    record.output = (record.output + text).slice(-20_000);
+    record.updatedAt = now();
+  })
+    .then((result) => {
+      record.status = "done";
+      record.output = result.text || record.output;
+      record.stopReason = result.stopReason;
+      record.updatedAt = now();
+      return record;
+    })
+    .catch((error) => {
+      record.status = "failed";
+      record.error = String(error?.message ?? error).slice(0, 400);
+      record.updatedAt = now();
+      return record;
+    })
+    .finally(() => {
+      // 跑完的记录下来方便排查，只留最近 100 条。
+      if (gatewayRuns.size > 100) {
+        for (const key of gatewayRuns.keys()) {
+          if (gatewayRuns.size <= 100) break;
+          gatewayRuns.delete(key);
+        }
+      }
+    });
+
+  return { record, task };
 }
 
 function applyAnswer(project, message, option) {
@@ -895,12 +1025,134 @@ function readProviderInstance(instanceId) {
       },
     };
   }
+  // Codex：走本机 codex-acp 适配器，模型在 ACP 会话里切换，不依赖 T3。
+  if (instanceId === "codex") {
+    return {
+      config: {
+        commandPath: process.execPath,
+        commandArgs: [
+          NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js"),
+          "--message-streaming",
+          "--defer-backend",
+        ],
+      },
+    };
+  }
   try {
     const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
     return settings.providerInstances?.[instanceId] ?? null;
   } catch {
     return null;
   }
+}
+
+function providerKind(instanceId, instance = null) {
+  if (instanceId === "codebuddy") return "codebuddy";
+  if (instanceId === "codex") return "codex";
+  if (instanceId === "demo") return "demo";
+  const config = instance?.config ?? readProviderInstance(instanceId)?.config ?? {};
+  const text = `${config.commandPath ?? ""} ${(config.commandArgs ?? []).join(" ")}`.toLowerCase();
+  if (text.includes("codex")) return "codex";
+  if (text.includes("codebuddy")) return "codebuddy";
+  return "other";
+}
+
+// Codex 的模型清单以本机 models.json 为准，不自己编。
+function codexModelCatalog() {
+  const file = NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codex", "models.json");
+  try {
+    const raw = JSON.parse(NodeFs.readFileSync(file, "utf8"));
+    const list = (raw.models ?? [])
+      .map((model) => ({
+        id: model.slug,
+        label: model.display_name ?? model.slug,
+        note: String(model.description ?? "").slice(0, 80),
+        context: model.context_window,
+      }))
+      .filter((model) => model.id);
+    if (list.length) return list;
+  } catch {
+    /* 没有本机清单时给一份保守的 */
+  }
+  return [
+    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", note: "代码见长" },
+    { id: "gpt-6-astra", label: "GPT-6 Astra", note: "通用能力" },
+    { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", note: "来自本机 Codex 配置" },
+  ];
+}
+
+function modelCatalogFor(instanceId) {
+  const kind = providerKind(instanceId);
+  if (kind === "codebuddy") return CODEBUDDY_MODELS;
+  if (kind === "codex") return codexModelCatalog();
+  return null;
+}
+
+function defaultModelFor(instanceId) {
+  const kind = providerKind(instanceId);
+  if (kind === "codebuddy") return db.models?.codebuddy ?? DEFAULT_MODEL;
+  if (kind === "codex") return db.models?.codex ?? codexModelCatalog()[0]?.id ?? null;
+  return db.models?.[instanceId] ?? null;
+}
+
+function agentModel(agent) {
+  if (!agent) return null;
+  const profile = agent.agentId ? db.agents?.find((item) => item.id === agent.agentId) : null;
+  return profile?.model || db.models?.[agent.instanceId] || defaultModelFor(agent.instanceId);
+}
+
+function modelLaunchArgs(instanceId, instance, model) {
+  if (!model) return [];
+  const kind = providerKind(instanceId, instance);
+  if (kind === "codebuddy") return ["--model", model];
+  const template = instance?.config?.modelArgs;
+  if (Array.isArray(template) && template.length) {
+    return template.map((part) => String(part).replaceAll("{model}", model));
+  }
+  // codex-acp 的模型通过 ACP session/set_config_option 设置，不加启动参数。
+  return [];
+}
+
+function providerLabel(instanceId) {
+  if (instanceId === "codebuddy") return "CodeBuddy Code";
+  if (instanceId === "codex") return "Codex";
+  if (instanceId === "demo") return "同舟演示助手";
+  return instanceId;
+}
+
+function knownProviderIds() {
+  const ids = new Set(["codebuddy"]);
+  if (NodeFs.existsSync(NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js"))) {
+    ids.add("codex");
+  }
+  for (const id of Object.keys(db.models ?? {})) ids.add(id);
+  try {
+    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    for (const id of Object.keys(settings.providerInstances ?? {})) if (id !== "devReplay") ids.add(id);
+  } catch {
+    /* 没有 T3 配置也能跑 */
+  }
+  return [...ids];
+}
+
+function modelSettingsPayload() {
+  return {
+    providers: knownProviderIds().map((instanceId) => ({
+      instanceId,
+      label: providerLabel(instanceId),
+      kind: providerKind(instanceId),
+      models: modelCatalogFor(instanceId) ?? [],
+      current: defaultModelFor(instanceId),
+    })),
+    agents: (db.agents ?? []).map((agent) => ({
+      id: agent.id,
+      name: agent.name,
+      instanceId: agent.instanceId,
+      providerLabel: providerLabel(agent.instanceId),
+      providerKind: providerKind(agent.instanceId),
+      model: agentModel(agent),
+    })),
+  };
 }
 
 function cleanAcpEnvironment() {
@@ -915,11 +1167,62 @@ function sessionKeyFor(instanceId, workspaceDir) {
   return `${instanceId}::${workspaceDir ?? ""}`;
 }
 
-function openAcpSession(instanceId, workspaceDir = null) {
+// ACP 原生模型控制：Codex 等适配器会在 session/new 返回 configOptions。
+function modelOptionOf(client) {
+  const options = client.configOptions;
+  if (!Array.isArray(options)) return null;
+  return options.find((option) => (option.id ?? option.configId ?? option.name) === "model") ?? null;
+}
+
+function applyModelToClient(client, model) {
+  const option = modelOptionOf(client);
+  if (option) {
+    const values = (option.options ?? []).map((item) => item.value ?? item.id);
+    if (values.length && !values.includes(model)) {
+      return Promise.reject({ code: "model_unknown", message: `这个助手不支持模型 ${model}` });
+    }
+    if (option.currentValue === model) {
+      client.model = model;
+      return Promise.resolve(true);
+    }
+    return client
+      .send("session/set_config_option", { sessionId: client.sessionId, configId: "model", value: model })
+      .then(() => {
+        option.currentValue = model;
+        client.model = model;
+        return true;
+      });
+  }
+  const legacy = client.models?.availableModels;
+  if (Array.isArray(legacy) && legacy.length) {
+    const ids = legacy.map((item) => item.modelId ?? item.id);
+    if (!ids.includes(model)) {
+      return Promise.reject({ code: "model_unknown", message: `这个助手不支持模型 ${model}` });
+    }
+    return client.send("session/set_model", { sessionId: client.sessionId, modelId: model }).then(() => {
+      client.model = model;
+      return true;
+    });
+  }
+  return Promise.resolve(false);
+}
+
+function openAcpSession(instanceId, workspaceDir = null, model = null) {
   const cacheKey = sessionKeyFor(instanceId, workspaceDir);
+  const wantedModel = model || defaultModelFor(instanceId);
   // 同一助手在不同工作区各起一个会话，worktree 并行时才不会串。
   const existing = acpSessions.get(cacheKey);
-  if (existing) return Promise.resolve(existing);
+  if (existing) {
+    if (!wantedModel || existing.model === wantedModel) return Promise.resolve(existing);
+    // Codex 的模型可以在线切换；CodeBuddy 需要重启会话才能换 --model。
+    if (providerKind(instanceId) === "codex") {
+      return applyModelToClient(existing, wantedModel).then(() => existing).catch(() => existing);
+    }
+    if (existing.busy) {
+      return Promise.reject({ code: "busy", message: "这个助手正在干活，等这一轮结束再换模型" });
+    }
+    existing.close();
+  }
 
   const instance = readProviderInstance(instanceId);
   if (!instance?.config?.commandPath) {
@@ -929,9 +1232,9 @@ function openAcpSession(instanceId, workspaceDir = null) {
   const pending = new Promise((resolve, reject) => {
     const acpCwd = workspaceDir || APP_DIR;
     const launchArgs = [...(instance.config.commandArgs ?? [])];
-    // 按当前选定的模型启动；换模型后重建会话即可生效。
-    if (instanceId === "codebuddy" && db.llm?.model && !launchArgs.includes("--model")) {
-      launchArgs.push("--model", db.llm.model);
+    // 只有通过启动参数选模型的助手才追加；Codex 走 ACP 会话配置。
+    if (wantedModel && !launchArgs.includes("--model") && !launchArgs.includes("-m")) {
+      launchArgs.push(...modelLaunchArgs(instanceId, instance, wantedModel));
     }
     const child = NodeChildProcess.spawn(
       instance.config.commandPath,
@@ -947,6 +1250,9 @@ function openAcpSession(instanceId, workspaceDir = null) {
       child,
       sessionId: null,
       workspaceDir,
+      model: wantedModel,
+      configOptions: null,
+      models: null,
       onText: null,
       onPermission: null,
       answerPermission: null,
@@ -1099,15 +1405,21 @@ function openAcpSession(instanceId, workspaceDir = null) {
           } catch {
             const fresh = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
             client.sessionId = fresh.sessionId;
+            client.configOptions = fresh.configOptions ?? null;
+            client.models = fresh.models ?? null;
             db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
             save();
           }
         } else {
           const session = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
           client.sessionId = session.sessionId;
+          client.configOptions = session.configOptions ?? null;
+          client.models = session.models ?? null;
           db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
           save();
         }
+        // Codex 这类适配器在会话里选模型；CodeBuddy 已经通过 --model 启动。
+        if (wantedModel) await applyModelToClient(client, wantedModel);
         finish(null, client);
       } catch (error) {
         finish(
@@ -1382,6 +1694,14 @@ function scanAgents() {
           message: "不用登录，先试试真助手怎么干活",
           instanceId: "demo",
         });
+        if (NodeFs.existsSync(NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js"))) {
+          merged.set("Codex", {
+            status: "configured",
+            name: "Codex",
+            message: "本机 Codex，模型按 Agent 设置切换",
+            instanceId: "codex",
+          });
+        }
         for (const item of t3ProviderInstances()) merged.set(item.name, item);
         for (const item of scanned) {
           const found = [...merged.values()].find(
@@ -1554,6 +1874,54 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 201, { message });
       }
 
+      // Agent 之间交接与互审：由用户点按发起，服务端把上下文打包给接手方。
+      if (action === "handoff" && req.method === "POST") {
+        const body = await readBody(req);
+        const mode = body.mode === "review" ? "review" : "handoff";
+        const to = project.assistants.find((a) => a.id === body.toId);
+        if (!to) return json(res, 400, { error: "先选一位接手的 Agent" });
+        const from = project.assistants.find((a) => a.id === body.fromId) ?? null;
+        const fromName = from?.name ?? (String(body.fromName ?? "").trim() || "上一位");
+        const source = body.sourceMessageId
+          ? project.messages.find((m) => m.id === body.sourceMessageId)
+          : null;
+        const note = String(body.note ?? "").trim();
+        const brief = String(source?.text ?? "").trim().slice(0, 1500);
+        const headline = mode === "review" ? `${to.name} 复核 ${fromName} 的产出` : `${fromName} 交给 ${to.name} 接着做`;
+
+        postMessage(project, {
+          channel: "collab",
+          author: "同舟",
+          role: "system",
+          kind: "text",
+          text: `${headline}${note ? `：${note}` : ""}`,
+        });
+
+        if (from) {
+          from.note = mode === "review" ? `等${to.name}复核` : `已交给${to.name}`;
+        }
+        to.note = mode === "review" ? `正在复核${fromName}` : `接手${fromName}的活`;
+
+        const prompt = mode === "review"
+          ? [
+              `${fromName} 交了一份产出，请你复核。`,
+              brief ? `产出内容：\n${brief}` : "",
+              note ? `复核重点：${note}` : "",
+              "请逐条指出问题（哪一处、为什么是问题、怎么改）；没有问题就直接说通过。不要重写整份。",
+            ].filter(Boolean).join("\n\n")
+          : [
+              `${fromName} 把这件事交给你继续。`,
+              note ? `交接说明：${note}` : "",
+              brief ? `上一位的产出：\n${brief}` : "",
+              "接着往下做，做完说清楚你改了什么、还差什么。",
+            ].filter(Boolean).join("\n\n");
+
+        save();
+        broadcast();
+        scheduleRealReply(project.id, prompt, to);
+        return json(res, 201, { ok: true, mode });
+      }
+
       if (action === "tasks" && req.method === "POST") {
         const body = await readBody(req);
         const title = String(body.title ?? "").trim();
@@ -1708,17 +2076,66 @@ const server = NodeHttp.createServer(async (req, res) => {
       return json(res, 404, { error: "没找到这件事" });
     }
 
+    // 模型跟着助手/Agent 走，不再是一个全局开关。
+    if (pathname === "/api/settings/models" && req.method === "GET") {
+      return json(res, 200, modelSettingsPayload());
+    }
+
+    if (pathname === "/api/settings/models" && req.method === "PATCH") {
+      const body = await readBody(req);
+      const agentId = String(body.agentId ?? "").trim();
+      const agent = agentId ? db.agents.find((item) => item.id === agentId) : null;
+      if (agentId && !agent) return json(res, 404, { error: "没找到这个 Agent" });
+      const instanceId = String(agent?.instanceId || body.instanceId || "").trim();
+      if (!instanceId) return json(res, 400, { error: "先选这个 Agent 连接哪个助手" });
+      const model = String(body.model ?? "").trim();
+      if (!model) return json(res, 400, { error: "先选一个模型" });
+      const catalog = modelCatalogFor(instanceId);
+      if (catalog && !catalog.some((item) => item.id === model)) {
+        return json(res, 400, { error: "这个助手不支持这个模型；请从清单里选" });
+      }
+      try {
+        if (providerKind(instanceId) === "codex") {
+          for (const [key, client] of acpSessions) {
+            if (!key.startsWith(`${instanceId}::`)) continue;
+            if (client?.busy) return json(res, 409, { error: "这个助手正在干活，等这一轮结束再换模型" });
+            if (client?.sessionId) await applyModelToClient(client, model);
+          }
+        } else {
+          for (const [key, client] of acpSessions) {
+            if (!key.startsWith(`${instanceId}::`)) continue;
+            if (client?.busy) return json(res, 409, { error: "这个助手正在干活，等这一轮结束再换模型" });
+            client?.close?.();
+            acpSessions.delete(key);
+          }
+        }
+      } catch (error) {
+        return json(res, 409, { error: error?.message ?? "换模型失败" });
+      }
+      db.models = { ...(db.models ?? {}), [instanceId]: model };
+      if (agent) agent.model = model;
+      save();
+      broadcast();
+      return json(res, 200, { ok: true, agent: agent ?? null, instanceId, model, settings: modelSettingsPayload() });
+    }
+
+    // 旧接口保留，默认改的是 CodeBuddy 的模型。
     if (pathname === "/api/settings/llm" && req.method === "GET") {
-      return json(res, 200, { models: MODEL_CATALOG, current: db.llm?.model ?? DEFAULT_MODEL });
+      return json(res, 200, { models: CODEBUDDY_MODELS, current: db.models?.codebuddy ?? DEFAULT_MODEL });
     }
 
     if (pathname === "/api/settings/llm" && req.method === "PATCH") {
       const body = await readBody(req);
       const model = String(body.model ?? "").trim();
-      if (!MODEL_CATALOG.some((m) => m.id === model)) return json(res, 400, { error: "没有这个模型" });
+      if (!CODEBUDDY_MODELS.some((m) => m.id === model)) return json(res, 400, { error: "这个助手不支持这个模型" });
+      for (const [key, client] of acpSessions) {
+        if (!key.startsWith("codebuddy::")) continue;
+        if (client?.busy) return json(res, 409, { error: "这个助手正在干活，等这一轮结束再换模型" });
+        client?.close?.();
+        acpSessions.delete(key);
+      }
+      db.models = { ...(db.models ?? {}), codebuddy: model };
       db.llm = { ...(db.llm ?? {}), model };
-      // 现有会话是用旧模型启动的，清掉让下一句用新模型重建。
-      acpSessions.clear();
       save();
       broadcast();
       return json(res, 200, { ok: true, current: model });
@@ -1733,12 +2150,17 @@ const server = NodeHttp.createServer(async (req, res) => {
       const name = String(body.name ?? "").trim();
       if (!name) return json(res, 400, { error: "给 Agent 起个名字" });
       const existing = body.id ? db.agents.find((a) => a.id === body.id) : null;
+      const instanceId = String(body.instanceId ?? "demo").trim() || "demo";
+      const model = String(
+        body.model ?? (existing?.instanceId === instanceId ? existing?.model : "") ?? "",
+      ).trim();
       const agent = {
         id: existing?.id ?? uid("ag"),
         name,
         role: String(body.role ?? "协作助手").trim() || "协作助手",
         capability: String(body.capability ?? "").trim(),
-        instanceId: String(body.instanceId ?? "demo").trim() || "demo",
+        instanceId,
+        model: model || undefined,
         color: existing?.color ?? "#1c1c20",
         primary: Boolean(body.primary),
         status: existing?.status ?? "ready",
@@ -1797,6 +2219,62 @@ const server = NodeHttp.createServer(async (req, res) => {
       save();
       broadcast();
       return json(res, 200, { ok: true });
+    }
+
+    // 对外网关：外部编排器/脚本把同舟当成一个 Agent 来调用。
+    if (pathname === "/api/gateway/manifest" && req.method === "GET") {
+      return json(res, 200, gatewayManifest());
+    }
+
+    if (pathname === "/api/gateway/token" && req.method === "GET") {
+      return json(res, 200, { token: db.gateway?.token ?? "" });
+    }
+
+    if (pathname === "/api/gateway/token" && req.method === "POST") {
+      db.gateway = { token: randomUUID().replace(/-/g, "").slice(0, 24) };
+      save();
+      return json(res, 200, { token: db.gateway.token });
+    }
+
+    if (pathname === "/api/gateway/run" && req.method === "POST") {
+      const body = await readBody(req);
+      const token = String(req.headers["x-tongzhou-token"] ?? body.token ?? "");
+      if (!token || token !== db.gateway?.token) return json(res, 401, { error: "token 不对" });
+      let started;
+      try {
+        started = await startGatewayRun(body);
+      } catch (error) {
+        return json(res, 400, { error: String(error?.message ?? error) });
+      }
+      const wantWait = body.wait === true || body.wait === 1 || body.wait === "true";
+      if (!wantWait) {
+        return json(res, 202, { runId: started.record.runId, status: "working" });
+      }
+      const limit = Math.min(Math.max(Number(body.timeout ?? 600_000) || 600_000, 5_000), 600_000);
+      const done = await Promise.race([
+        started.task,
+        new Promise((resolve) => setTimeout(() => resolve(null), limit)),
+      ]);
+      if (!done) {
+        return json(res, 202, {
+          runId: started.record.runId,
+          status: "working",
+          hint: `还在跑，用 GET /api/gateway/runs/${started.record.runId} 取结果`,
+        });
+      }
+      return json(res, done.status === "failed" ? 500 : 200, {
+        runId: done.runId,
+        status: done.status,
+        output: done.output,
+        error: done.error,
+      });
+    }
+
+    const gatewayRunMatch = pathname.match(/^\/api\/gateway\/runs\/([^/]+)$/);
+    if (gatewayRunMatch && req.method === "GET") {
+      const record = gatewayRuns.get(gatewayRunMatch[1]);
+      if (!record) return json(res, 404, { error: "没有这次调用的记录" });
+      return json(res, 200, record);
     }
 
     if (req.method === "GET") return serveStatic(pathname, res);

@@ -20,6 +20,9 @@ const state = {
   execPoll: null,
   agentSettings: null,
   editingAgentId: null,
+  targetAgent: "", // "" = 自动（主 Agent），否则是项目内助手 id
+  handoffDraft: null,
+  handoffTo: "",
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -414,7 +417,15 @@ function messageHtml(message, p) {
   else if (message.kind === "run") body = runCard(message);
   else if (message.kind === "result") body = resultCard(message);
 
-  return `<div class="msg assistant${fresh}">${assistantMeta(message, p)}${body}</div>`;
+  const others = p.assistants.filter((a) => a.name !== message.author);
+  const relay = message.kind === "result" && others.length
+    ? `<div class="relay">
+        <button class="relay-btn" data-action="handoff" data-message="${message.id}" data-from="${esc(message.author)}" data-mode="handoff">${ico("send", "ico-sm")}交给别人接着做</button>
+        <button class="relay-btn" data-action="handoff" data-message="${message.id}" data-from="${esc(message.author)}" data-mode="review">${ico("check", "ico-sm")}请人复核</button>
+      </div>`
+    : "";
+
+  return `<div class="msg assistant${fresh}">${assistantMeta(message, p)}${body}${relay}</div>`;
 }
 
 function typingHtml(p) {
@@ -485,6 +496,7 @@ function renderChat() {
   const pending = state.channel === "collab" ? openQuestions(p) : [];
   const lastIsHuman = messages.length && messages[messages.length - 1].role === "human";
   const showQuick = state.channel === "collab" && p.assistants.length && (!messages.length || lastIsHuman);
+  const dispatchTarget = p.assistants.find((a) => a.id === state.targetAgent) ?? null;
 
   el.main.innerHTML = `
     <div class="chat">
@@ -518,6 +530,7 @@ function renderChat() {
         <div class="composer">
           <textarea id="composer" rows="2" placeholder="今天帮你做些什么？@ 引用资产文件、项目待办或调用技能"></textarea>
           <div class="tools">
+            <button class="tool dispatch ${dispatchTarget ? "on" : ""}" data-action="pick-target" title="指定由谁接这句话">${ico("users", "ico-sm")}派给：${esc(dispatchTarget?.name ?? "自动")}</button>
             <button class="tool" data-action="add-file">${ico("upload", "ico-sm")}上传资料</button>
             <button class="tool" data-action="config" data-section="skills">${ico("spark", "ico-sm")}调用技能</button>
             <button class="tool ${p.askBeforeRun === false ? "" : "on"}" data-action="toggle-ask">${ico("question", "ico-sm")}跑前先问：${p.askBeforeRun === false ? "关" : "开"}</button>
@@ -921,7 +934,10 @@ async function send() {
   state.draft = "";
   state.stickBottom = true;
   try {
-    await api(`/api/projects/${p.id}/messages`, { method: "POST", body: { text, channel: state.channel } });
+    await api(`/api/projects/${p.id}/messages`, {
+      method: "POST",
+      body: { text, channel: state.channel, assistantId: state.targetAgent || undefined },
+    });
     await loadState();
     $("#composer")?.focus();
   } catch (error) {
@@ -1239,12 +1255,13 @@ async function openAgentSettings() {
 
 async function loadAgentSettings() {
   try {
-    const [config, scan, llm] = await Promise.all([
+    const [config, scan, models, gateway] = await Promise.all([
       api("/api/settings/agents"),
       api("/api/agents/scan"),
-      api("/api/settings/llm"),
+      api("/api/settings/models"),
+      api("/api/gateway/token"),
     ]);
-    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [], llm };
+    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [], models, gatewayToken: gateway.token ?? "" };
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
   } catch (error) {
@@ -1253,14 +1270,14 @@ async function loadAgentSettings() {
 }
 
 function renderAgentSettings() {
-  const { agents, scan, llm } = state.agentSettings ?? { agents: [], scan: [], llm: { models: [], current: "" } };
-  const currentModel = (llm?.models ?? []).find((m) => m.id === llm?.current);
-  const modelOptions = (llm?.models ?? [])
-    .map(
-      (m) =>
-        `<option value="${esc(m.id)}" ${llm?.current === m.id ? "selected" : ""}>${esc(m.label)} — ${esc(m.note)}</option>`,
-    )
-    .join("");
+  const settings = state.agentSettings ?? { agents: [], scan: [], models: { providers: [], agents: [] } };
+  const { agents, scan, models } = settings;
+  const modelInfo = (agent) =>
+    (models?.agents ?? []).find((item) => item.id === agent.id) ?? {
+      model: agent.model ?? "",
+      providerLabel: agent.instanceId || "未连接",
+      providerKind: "other",
+    };
   const editing = agents.find((a) => a.id === state.editingAgentId);
   const values = new Set(scan.map((item) => item.instanceId ?? item.name));
   if (editing && editing.instanceId) values.add(editing.instanceId);
@@ -1273,32 +1290,34 @@ function renderAgentSettings() {
     .join("");
 
   const rows = agents
-    .map(
-      (agent) => `
+    .map((agent) => {
+      const info = modelInfo(agent);
+      const provider = (models?.providers ?? []).find((item) => item.instanceId === agent.instanceId);
+      const modelLabel =
+        (provider?.models ?? []).find((item) => item.id === info.model)?.label || info.model || "未选模型";
+      const canPick = Boolean(provider) && provider.kind !== "demo";
+      return `
       <div class="agent-row">
         <div class="who">
           <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
           <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
+          <button class="model-pill" data-action="agent-model" data-id="${esc(agent.id)}" ${canPick ? "" : "disabled"}>
+            <span class="model-provider">${esc(info.providerLabel ?? provider?.label ?? "未连接")}</span>
+            <span class="model-name">${esc(modelLabel)}</span>
+            ${canPick ? ico("chevron", "ico-sm") : ""}
+          </button>
         </div>
         <div class="row-actions">
           ${agent.primary ? "" : `<button class="btn btn-ghost btn-sm" data-action="agent-primary" data-id="${esc(agent.id)}">设为主</button>`}
           <button class="btn btn-ghost btn-sm" data-action="agent-edit" data-id="${esc(agent.id)}">编辑</button>
           <button class="icon-btn" data-action="agent-delete" data-id="${esc(agent.id)}" title="删除" aria-label="删除">${ico("x")}</button>
         </div>
-      </div>`,
-    )
+      </div>`;
+    })
     .join("");
 
   el.modalBody.innerHTML = `
-    <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入助手」直接调用。主 Agent 会排在最前面。</p>
-    <div class="model-box">
-      <div class="model-head">
-        <span>对话模型</span>
-        <span class="model-current">${esc(currentModel?.label ?? llm?.current ?? "未设置")}</span>
-      </div>
-      <select id="llmModel">${modelOptions}</select>
-      <div class="hint">额度用完或某个模型太慢时，换一个就能接着干；下一句话自动生效，不用重启。</div>
-    </div>
+    <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入助手」直接调用。每位 Agent 的模型分开设置，换模型不会影响别人。</p>
     <div class="agent-settings-list">${rows || '<p class="modal-note">还没有配置 Agent，用下面的表单加一个。</p>'}</div>
     <div class="agent-form">
       <div class="field"><label>名字</label><input id="agName" value="${esc(editing?.name ?? "")}" placeholder="例如：小淀" autocomplete="off" /></div>
@@ -1311,21 +1330,86 @@ function renderAgentSettings() {
       </div>
       <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>
     </div>
+    <div class="gateway-box">
+      <div class="gateway-head">
+        <strong>把同舟当成一个 Agent 接入</strong>
+        <span>外部脚本或别的编排器可以直接调它干活</span>
+      </div>
+      <div class="gateway-token">
+        <code>${esc(settings.gatewayToken ?? "—")}</code>
+        <button class="btn btn-ghost btn-sm" data-action="gateway-copy">复制 token</button>
+        <button class="btn btn-ghost btn-sm" data-action="gateway-rotate">换一个</button>
+      </div>
+      <pre class="gateway-code">curl -X POST http://localhost:${location.port || 4930}/api/gateway/run \\
+  -H "content-type: application/json" \\
+  -H "x-tongzhou-token: ${esc(settings.gatewayToken ?? "TOKEN")}" \\
+  -d '{"prompt":"看一下这个项目还差什么","wait":true}'</pre>
+      <div class="hint">地址和 Agent 清单见 <code>/api/gateway/manifest</code>。外部调用遇到要授权写盘的动作会直接拒绝，不会偷偷改文件。</div>
+    </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
       <button class="btn btn-dark" data-action="agent-save">${editing ? "更新 Agent" : "保存 Agent"}</button>
     </div>`;
+}
 
-  $("#llmModel")?.addEventListener("change", async (event) => {
-    const model = event.target.value;
-    try {
-      await api("/api/settings/llm", { method: "PATCH", body: { model } });
-      toast("模型已切换，下一句就按新模型干");
-      await loadAgentSettings();
-    } catch (error) {
-      toast(error.message);
-    }
-  });
+/* ---------- 每位 Agent 自己的模型 ---------- */
+
+function openAgentModel(agentId) {
+  const agent = (state.agentSettings?.agents ?? []).find((item) => item.id === agentId);
+  if (!agent) return;
+  renderAgentModelPicker(agentId, false);
+}
+
+function renderAgentModelPicker(agentId, customMode) {
+  const settings = state.agentSettings;
+  const agent = (settings?.agents ?? []).find((item) => item.id === agentId);
+  if (!agent) return;
+  const models = settings.models ?? { providers: [], agents: [] };
+  const provider = (models.providers ?? []).find((item) => item.instanceId === agent.instanceId);
+  const info = (models.agents ?? []).find((item) => item.id === agentId);
+  const current = info?.model ?? agent.model ?? "";
+  const list = provider?.models ?? [];
+  el.modalTitle.textContent = "选择模型";
+  el.modalBody.innerHTML = `
+    <p class="modal-note">${esc(agent.name)} 连接的是 <b>${esc(provider?.label ?? agent.instanceId)}</b>。模型只对这个 Agent 生效，不会改别的 Agent。</p>
+    <div class="model-picker">
+      ${
+        list
+          .map(
+            (model) => `
+        <button class="model-row ${model.id === current ? "active" : ""}" data-action="model-choose" data-id="${esc(agentId)}" data-model="${esc(model.id)}">
+          <span class="model-mark">${esc(String(model.label || model.id).slice(0, 1))}</span>
+          <span class="model-copy"><strong>${esc(model.label)}</strong><small>${esc(model.note ?? "")}</small></span>
+          <span class="model-tags">${(model.tags ?? []).map((tag) => `<span class="model-tag">${esc(tag)}</span>`).join("")}</span>
+          ${model.id === current ? '<span class="model-check">✓</span>' : ""}
+        </button>`,
+          )
+          .join("") ||
+        `<p class="modal-note">这个助手没有公布模型清单，可以直接填模型 ID。</p>`
+      }
+      <button class="model-row custom" data-action="model-custom" data-id="${esc(agentId)}">配置自定义模型</button>
+      ${
+        customMode
+          ? `<div class="field"><label>模型 ID</label><input id="customModel" value="${esc(current)}" placeholder="例如 gpt-6-sol" autocomplete="off" /><div class="hint">填这个助手真正认识的模型 ID。</div></div>
+             <button class="btn btn-dark" data-action="model-custom-save" data-id="${esc(agentId)}">使用这个模型</button>`
+          : ""
+      }
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="settings-agents">返回 Agent 设置</button>
+      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+    </div>`;
+}
+
+async function chooseAgentModel(agentId, model) {
+  try {
+    await api("/api/settings/models", { method: "PATCH", body: { agentId, model } });
+    toast("模型已切换，只对这个 Agent 生效");
+    await loadAgentSettings();
+    renderAgentModelPicker(agentId, false);
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 async function saveAgent() {
@@ -1347,6 +1431,66 @@ async function saveAgent() {
   } catch (error) {
     toast(error.message);
   }
+}
+
+function targetAgentModal() {
+  const p = project();
+  if (!p) return toast("先选一个项目");
+  if (!p.assistants.length) return toast("项目里还没有 Agent，先接入一个");
+  const rows = [
+    `
+    <button class="pick-row ${!state.targetAgent ? "on" : ""}" data-action="set-target" data-id="" data-name="自动">
+      <span class="pick-name">自动</span>
+      <span class="pick-desc">由这个项目的主 Agent 接；没设主 Agent 时按项目默认走</span>
+    </button>`,
+    ...p.assistants.map(
+      (a) => `
+      <button class="pick-row ${state.targetAgent === a.id ? "on" : ""}" data-action="set-target" data-id="${a.id}" data-name="${esc(a.name)}">
+        ${avatar(a.name, a.color, "avatar-xs")}
+        <span class="pick-name">${esc(a.name)}${a.primary ? '<i class="primary-tag">主</i>' : ""}</span>
+        <span class="pick-desc">${esc(a.role)}${a.capability ? ` · ${esc(a.capability)}` : ""}</span>
+      </button>`,
+    ),
+  ].join("");
+  openModal("这句话派给谁", `<div class="pick-list">${rows}</div>`);
+}
+
+function handoffModal(messageId, fromName, mode) {
+  const p = project();
+  if (!p) return;
+  const isReview = mode === "review";
+  const others = p.assistants.filter((a) => a.name !== fromName);
+  if (!others.length) return toast("项目里只有这一位 Agent，先去设置里配一位");
+  state.handoffDraft = { messageId, fromName, mode };
+  state.handoffTo = "";
+  openModal(
+    isReview ? `请谁复核 ${fromName}` : `交给谁接着做`,
+    `
+    <div class="field">
+      <label>${isReview ? "复核人" : "接手人"}</label>
+      <div class="pick-list">
+        ${others
+          .map(
+            (a) => `
+          <button class="pick-row" data-action="handoff-to" data-id="${a.id}">
+            ${avatar(a.name, a.color, "avatar-xs")}
+            <span class="pick-name">${esc(a.name)}${a.primary ? '<i class="primary-tag">主</i>' : ""}</span>
+            <span class="pick-desc">${esc(a.role)}${a.capability ? ` · ${esc(a.capability)}` : ""}</span>
+          </button>`,
+          )
+          .join("")}
+      </div>
+    </div>
+    <div class="field">
+      <label>${isReview ? "重点看什么" : "补充说明"}</label>
+      <input id="handoffNote" placeholder="${isReview ? "例如：只看数据口径对不对" : "例如：接着写第三章，别改前面的"}" autocomplete="off" />
+      <div class="hint">${isReview ? "它会逐条挑问题，不会重写整份。" : "会把上一位的产出一起带过去。"}</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="handoff-go">${isReview ? "请它复核" : "交过去"}</button>
+    </div>`,
+  );
 }
 
 function addTaskModal() {
@@ -1554,6 +1698,7 @@ document.addEventListener("click", async (event) => {
 
   const projectId = target.dataset.project;
   if (projectId) {
+    if (projectId !== state.activeId) state.targetAgent = "";
     state.activeId = projectId;
     state.stickBottom = true;
     render();
@@ -1663,6 +1808,17 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "settings-agents") return openAgentSettings();
+  if (action === "agent-model") return openAgentModel(target.dataset.id);
+  if (action === "model-choose") return chooseAgentModel(target.dataset.id, target.dataset.model);
+  if (action === "model-custom") {
+    renderAgentModelPicker(target.dataset.id, true);
+    return;
+  }
+  if (action === "model-custom-save") {
+    const model = $("#customModel")?.value.trim() ?? "";
+    if (!model) return toast("先填模型 ID");
+    return chooseAgentModel(target.dataset.id, model);
+  }
   if (action === "agent-edit") {
     state.editingAgentId = target.dataset.id ?? null;
     return renderAgentSettings();
@@ -1688,10 +1844,73 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "agent-save") return saveAgent();
+  if (action === "gateway-copy") {
+    const token = state.agentSettings?.gatewayToken ?? "";
+    if (!token) return toast("还没拿到 token");
+    try {
+      await navigator.clipboard.writeText(token);
+      toast("token 已复制");
+    } catch {
+      toast(`复制失败，手动抄一下：${token}`);
+    }
+    return;
+  }
+  if (action === "gateway-rotate") {
+    try {
+      const { token } = await api("/api/gateway/token", { method: "POST", body: {} });
+      if (state.agentSettings) state.agentSettings.gatewayToken = token;
+      renderAgentSettings();
+      toast("已换新 token，旧的就失效了");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
   if (action === "manual-assistant") return manualAssistantModal();
   if (action === "add-task") return addTaskModal();
   if (action === "add-file") return addFileModal();
   if (action === "send") return send();
+  if (action === "pick-target") return targetAgentModal();
+  if (action === "set-target") {
+    state.targetAgent = target.dataset.id ?? "";
+    closeModal();
+    renderChat();
+    toast(state.targetAgent ? `这句话交给 ${target.dataset.name ?? "指定 Agent"}` : "改回自动派活");
+    return;
+  }
+  if (action === "handoff") return handoffModal(target.dataset.message, target.dataset.from, target.dataset.mode);
+  if (action === "handoff-to") {
+    state.handoffTo = target.dataset.id;
+    document
+      .querySelectorAll('[data-action="handoff-to"]')
+      .forEach((node) => node.classList.toggle("on", node.dataset.id === target.dataset.id));
+    return;
+  }
+  if (action === "handoff-go") {
+    const p = project();
+    if (!p) return;
+    const toId = state.handoffTo;
+    if (!toId) return toast("先选一位");
+    try {
+      await api(`/api/projects/${p.id}/handoff`, {
+        method: "POST",
+        body: {
+          toId,
+          fromName: state.handoffDraft?.fromName,
+          sourceMessageId: state.handoffDraft?.messageId,
+          mode: state.handoffDraft?.mode,
+          note: $("#handoffNote")?.value.trim() ?? "",
+        },
+      });
+      closeModal();
+      state.stickBottom = true;
+      await loadState();
+      toast(state.handoffDraft?.mode === "review" ? "已请它复核" : "已交接过去");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
   if (action === "create-project") return createProject();
   if (action === "logs") return toast("预览版还没有日志视图");
   if (action === "compare") return toast("预览版还没有对比视图");
