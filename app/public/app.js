@@ -1297,11 +1297,11 @@ document.addEventListener("click", async (event) => {
   if (action === "login-help") {
     openModal(
       "让它可以在这里接活",
-      `<p class="modal-note">这是一位本机助手，第一次用要在它自己的窗口里登录一次。</p>
+      `<p class="modal-note">这是一位本机助手，第一次用要在 CodeBuddy Code 命令行里登录一次。注意：桌面版或 WorkBuddy 登录不算。</p>
        <div class="guide-list">
-         <div><b>1</b><span>打开 CodeBuddy Code 的窗口</span></div>
-         <div><b>2</b><span>用微信、iOA 或 GitHub 登录一次</span></div>
-         <div><b>3</b><span>回到这里再发一句话，它就会真的开始做</span></div>
+         <div><b>1</b><span>双击工作区根目录的「登录CodeBuddyCode.cmd」</span></div>
+         <div><b>2</b><span>在打开的窗口里输入 <code>/login</code>，用微信、iOA 或 GitHub 登录</span></div>
+         <div><b>3</b><span>关掉窗口，回到这里再发一句话，它就会用真实模型回答</span></div>
        </div>`,
     );
     return;
