@@ -185,7 +185,7 @@ function settingsMarkup() {
             <p class="tz-set-label">每位 Agent 独立模型</p>
             <p class="tz-set-desc">CodeBuddy、Codex、Trae 等 Agent 各自选择模型，换一个不会影响其他 Agent。</p>
             <div id="tz-agent-list"><p class="tz-set-desc">正在读取 Agent…</p></div>
-            <button class="btn btn-dark btn-sm" data-tz-agent-settings>打开 Agent 设置</button>
+            <p class="tz-set-desc">新增 Agent 或改连接：点顶栏齿轮「Agent 设置」。把已配置的 Agent 加进项目：点项目顶栏「接入 Agent」。</p>
           </div>
         </section>
 
@@ -251,11 +251,6 @@ function ensureSettingsModal() {
     if (size) applySize(size.dataset.tzSize);
     const notify = event.target.closest("[data-tz-notify]");
     if (notify) toggleNotify(notify);
-    const agentSettings = event.target.closest("[data-tz-agent-settings]");
-    if (agentSettings) {
-      closeSettings();
-      document.querySelector('[data-action="settings-agents"]')?.click();
-    }
   });
 
   document.addEventListener("keydown", (event) => {

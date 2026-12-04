@@ -148,6 +148,21 @@ async function loadState() {
   }
 }
 
+// 成员和 Agent 可能同名（比如把同一个人既登记成成员又接成 Agent），按名字去重，成员优先。
+function uniquePeople(p) {
+  const out = [];
+  const seen = new Set();
+  for (const [list, kind] of [[p?.members ?? [], "human"], [p?.assistants ?? [], "agent"]]) {
+    for (const item of list) {
+      const name = String(item.name ?? "").trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      out.push({ ...item, kind });
+    }
+  }
+  return out;
+}
+
 function project() {
   return state.data?.projects.find((p) => p.id === state.activeId) ?? null;
 }
@@ -1100,7 +1115,7 @@ function activityHtml(p) {
   const liveCount =
     (state.data?.executions ?? []).filter((ex) => ex.projectId === p.id && (ex.status === "working" || ex.status === "waiting")).length +
     (p.tasks ?? []).filter((task) => task.state === "running").length;
-  const people = [...(p.members ?? []).map((m) => ({ ...m, kind: "human" })), ...(p.assistants ?? []).map((a) => ({ ...a, kind: "agent" }))];
+  const people = uniquePeople(p);
   const progress = people
     .map((person) => {
       const list = (p.tasks ?? []).filter((task) => task.owner === person.name);
@@ -1873,7 +1888,11 @@ async function loadAgentSettings() {
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
   } catch (error) {
-    if (!el.modal.hidden) el.modalBody.innerHTML = `<p class="modal-note">读取失败：${esc(error.message)}</p>`;
+    if (!el.modal.hidden) {
+      el.modalBody.innerHTML = `
+        <p class="modal-note">读取失败：${esc(error.message)}</p>
+        <div class="modal-actions"><button class="btn btn-ghost" data-action="settings-agents">重试</button></div>`;
+    }
   }
 }
 
@@ -2120,10 +2139,7 @@ function addTaskModal() {
 function assignTaskModal() {
   const p = project();
   if (!p) return;
-  const people = [
-    ...(p.members ?? []).map((m) => ({ name: m.name, role: m.role, kind: "human" })),
-    ...(p.assistants ?? []).map((a) => ({ name: a.name, role: a.role, kind: "agent" })),
-  ];
+  const people = uniquePeople(p);
   openModal(
     "派任务",
     `
@@ -2247,9 +2263,9 @@ const AGENT_NAMES = { buddycn: "CodeBuddy 桌面版" };
 function assistantModal() {
   const configured = [...(state.data?.agents ?? [])].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
   openModal(
-    "调用 Agent",
+    "接入 Agent",
     `
-    <p class="modal-note">这些是你在「Agent 设置」里配好的人。点「调用」就带着身份和能力进这个项目。</p>
+    <p class="modal-note">这些是你在「Agent 设置」里配好的 Agent。点「接入」就带着身份和能力进这个项目。</p>
     <div class="agent-settings-list">
       ${
         configured.length
@@ -2261,19 +2277,16 @@ function assistantModal() {
                 <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
                 <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
               </div>
-              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}">调用</button>
+              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}">接入</button>
             </div>`,
               )
               .join("")
           : '<p class="modal-note">还没有配置 Agent，先去「Agent 设置」配一个。</p>'
       }
     </div>
-    <div class="modal-actions" style="justify-content:space-between">
-      <button class="btn btn-ghost btn-sm" data-action="manual-assistant">手动添加</button>
-      <span>
-        <button class="btn btn-ghost btn-sm" data-action="settings-agents">Agent 设置</button>
-        <button class="btn btn-ghost" data-action="close-modal">关闭</button>
-      </span>
+    <div class="modal-actions">
+      <button class="btn btn-ghost btn-sm" data-action="settings-agents">Agent 设置</button>
+      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
     </div>`,
   );
 }
@@ -2299,43 +2312,6 @@ async function callAgent(agentId) {
     closeModal();
     await loadState();
     toast(result.duplicate ? `${agent.name} 已经在项目里了` : `${agent.name} 已加入项目`);
-  } catch (error) {
-    toast(error.message);
-  }
-}
-
-function manualAssistantModal() {
-  openModal(
-    "手动添加助手",
-    `
-    <div class="field">
-      <label>给它起个名字</label>
-      <input id="asName" placeholder="例如：小淀" autocomplete="off" />
-    </div>
-    <div class="field">
-      <label>它负责什么</label>
-      <input id="asRole" placeholder="例如：资料助手" autocomplete="off" />
-      <div class="hint">名字短一点好叫，比如「小淀」「小舟」。</div>
-    </div>
-    <div class="modal-actions">
-      <button class="btn btn-ghost" data-action="close-modal">取消</button>
-      <button class="btn btn-dark" data-action="create-assistant">接入</button>
-    </div>`,
-  );
-  setTimeout(() => $("#asName")?.focus(), 30);
-}
-
-async function useAgent(name, instanceId = "") {
-  const p = project();
-  if (!p) return toast("先选一个项目");
-  try {
-    await api(`/api/projects/${p.id}/assistants`, {
-      method: "POST",
-      body: { name, role: "协作助手", instanceId },
-    });
-    closeModal();
-    await loadState();
-    toast(`${name} 已加入项目`);
   } catch (error) {
     toast(error.message);
   }
@@ -2521,7 +2497,6 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
-  if (action === "manual-assistant") return manualAssistantModal();
   if (action === "add-task") return addTaskModal();
   if (action === "add-file") return addFileModal();
   if (action === "send") return send();
@@ -2667,7 +2642,6 @@ document.addEventListener("click", async (event) => {
   if (action === "stop") return messageAction("stop", target.dataset.message);
   if (action === "revert") return messageAction("revert", target.dataset.message);
   if (action === "toggle-task") return toggleTask(target.dataset.task);
-  if (action === "use-agent") return useAgent(target.dataset.name, target.dataset.id ?? "");
 
   if (action === "login-help") return openLoginModal();
   if (action === "login-start") return startLogin();
@@ -2738,23 +2712,6 @@ document.addEventListener("click", async (event) => {
       closeModal();
       state.railTab = "files";
       await loadState();
-    } catch (error) {
-      toast(error.message);
-    }
-    return;
-  }
-
-  if (action === "create-assistant") {
-    const name = $("#asName")?.value.trim();
-    const role = $("#asRole")?.value.trim() || "协作助手";
-    const p = project();
-    if (!name || !p) return toast("先起个名字");
-    try {
-      await api(`/api/projects/${p.id}/assistants`, { method: "POST", body: { name, role } });
-      closeModal();
-      state.railTab = "members";
-      await loadState();
-      toast(`${name} 已加入项目`);
     } catch (error) {
       toast(error.message);
     }

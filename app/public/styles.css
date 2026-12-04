@@ -3752,7 +3752,7 @@ html[data-theme="dark"] .member-row {
 
 .live-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
   gap: 10px;
 }
 
@@ -4024,4 +4024,60 @@ html[data-theme="dark"] .member-row {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ---------- 窄屏：顶栏与页签不换行、七个子页都能露出来 ---------- */
+
+.head-row {
+  flex-wrap: nowrap;
+}
+
+.crumb {
+  flex-wrap: nowrap;
+}
+
+.crumb .chip {
+  flex: none;
+}
+
+@media (max-width: 1240px) {
+  .view-tabs {
+    gap: 10px;
+    overflow-x: auto;
+  }
+  .view-tabs button {
+    padding: 0 8px;
+  }
+  .view-tabs button .ico {
+    display: none;
+  }
+  .crumb strong {
+    max-width: 180px;
+  }
+}
+
+@media (max-width: 1040px) {
+  .crumb .chip {
+    display: none;
+  }
+  .head-actions .btn span {
+    display: none;
+  }
+}
+
+/* 顶栏高度改为自适应：文字再长也只会撑高这一行，不会压到页签上 */
+.head-row {
+  height: auto;
+  min-height: 50px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+
+.crumb {
+  overflow: hidden;
+}
+
+.crumb strong {
+  min-width: 0;
+  flex: 0 1 auto;
 }
