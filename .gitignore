@@ -4,7 +4,12 @@ package-lock.json
 *.log
 app/data/db.json
 app/data/.edge-shot/
+app/data/workspaces/
 app/data/*.png
+app/data/*.json
+app/data/*.log
+app/data/*.pid
+data/
 
 # 探测/原型的依赖副本
 tools/codebuddy-probe/

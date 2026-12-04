@@ -38,6 +38,38 @@ const now = () => Date.now();
 const uid = (prefix) => `${prefix}_${randomUUID().slice(0, 8)}`;
 const minutesAgo = (m) => now() - m * 60_000;
 
+const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules"];
+
+function normalizeConfig(config = {}) {
+  const result = {};
+  for (const section of CONFIG_SECTIONS) result[section] = Array.isArray(config?.[section]) ? config[section] : [];
+  return result;
+}
+
+const CONFIG_TEMPLATES = {
+  p_water: {
+    instructions: [{ id: "cfg_water_i", label: "评审先认数据口径", detail: "结论前面先给数字来源", enabled: true }],
+    connectors: [{ id: "cfg_water_c", label: "项目资料库", detail: "统一放台账与访谈记录", enabled: true }],
+    experts: [{ id: "cfg_water_e", label: "水环境评审", detail: "帮你看结论是否站得住", enabled: false }],
+    skills: [
+      { id: "cfg_water_s1", label: "资料梳理", detail: "读资料、列缺口、出提纲", enabled: true },
+      { id: "cfg_water_s2", label: "图表生成", detail: "把数据拉成趋势图", enabled: true },
+    ],
+    schedules: [{ id: "cfg_water_t", label: "每周五汇总进展", detail: "自动整理本周结论和待办", enabled: true }],
+  },
+  p_platform: {
+    instructions: [{ id: "cfg_platform_i", label: "反馈只记可复现的问题", detail: "写清操作路径和截图", enabled: true }],
+    connectors: [],
+    experts: [],
+    skills: [{ id: "cfg_platform_s", label: "可用性走查", detail: "按任务流程挑卡顿点", enabled: true }],
+    schedules: [{ id: "cfg_platform_t", label: "每两天收一次反馈", detail: "把新反馈并进清单", enabled: false }],
+  },
+};
+
+function defaultConfig(projectId) {
+  return normalizeConfig(CONFIG_TEMPLATES[projectId] ?? {});
+}
+
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
@@ -51,6 +83,7 @@ function seed() {
         goal: "月底前交出一份能上评审会的调研报告",
         createdAt: minutesAgo(60 * 26),
         askBeforeRun: true,
+        config: defaultConfig("p_water"),
         members: [
           { id: "u_me", name: "我", role: "组长", color: "#1c1c20" },
           { id: "u_chen", name: "陈老师", role: "指导", color: "#6b5a45" },
@@ -116,6 +149,7 @@ function seed() {
         goal: "找 5 位同学试用，收一轮真实反馈",
         createdAt: minutesAgo(60 * 50),
         askBeforeRun: true,
+        config: defaultConfig("p_platform"),
         members: [
           { id: "u_me", name: "我", role: "发起人", color: "#1c1c20" },
           { id: "u_li", name: "李工", role: "成员", color: "#5a4b6b" },
@@ -139,10 +173,13 @@ function seed() {
 function load() {
   try {
     const raw = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
-    if (raw.version === 3) return raw;
-    if (raw.version === 2) {
+    if (raw.version === 3 || raw.version === 2) {
       raw.version = 3;
-      raw.acpSessions = {};
+      raw.acpSessions = raw.acpSessions ?? {};
+      for (const project of raw.projects ?? []) {
+        const hasConfig = Object.values(project.config ?? {}).some((list) => Array.isArray(list) && list.length);
+        project.config = hasConfig ? normalizeConfig(project.config) : defaultConfig(project.id);
+      }
       return raw;
     }
   } catch {
@@ -644,7 +681,8 @@ function cleanAcpEnvironment() {
 
 function openAcpSession(instanceId, workspaceDir = null) {
   const existing = acpSessions.get(instanceId);
-  if (existing && (!workspaceDir || existing.workspaceDir === workspaceDir)) return existing;
+  // 始终返回 Promise：会话就绪后 map 里存的是 client 对象，调用方统一 .then。
+  if (existing && (!workspaceDir || existing.workspaceDir === workspaceDir)) return Promise.resolve(existing);
 
   const instance = readProviderInstance(instanceId);
   if (!instance?.config?.commandPath) {
@@ -839,6 +877,7 @@ function openAcpSession(instanceId, workspaceDir = null) {
     })();
   });
 
+  pending.workspaceDir = workspaceDir;
   acpSessions.set(instanceId, pending);
   return pending;
 }
@@ -946,6 +985,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         goal: String(body.goal ?? "").trim() || sentence,
         createdAt: now(),
         askBeforeRun: true,
+        config: normalizeConfig(),
         members: [{ id: db.me.id, name: db.me.name, role: "发起人", color: db.me.color }],
         assistants: [],
         flow: "new",
@@ -1032,6 +1072,50 @@ const server = NodeHttp.createServer(async (req, res) => {
         if (!option) return json(res, 400, { error: "没有这个选项" });
         applyAnswer(project, message, option);
         return json(res, 200, { ok: true });
+      }
+
+      if (action === "config" && req.method === "POST") {
+        const body = await readBody(req);
+        const section = String(body.section ?? "");
+        if (!CONFIG_SECTIONS.includes(section)) return json(res, 400, { error: "没有这类配置" });
+        const label = String(body.label ?? "").trim();
+        if (!label) return json(res, 400, { error: "先写上名称" });
+        project.config = normalizeConfig(project.config);
+        const item = {
+          id: uid("cfg"),
+          label,
+          detail: String(body.detail ?? "").trim(),
+          enabled: true,
+        };
+        project.config[section].push(item);
+        save();
+        broadcast();
+        return json(res, 201, { item });
+      }
+
+      if (action === "config" && req.method === "DELETE") {
+        const body = await readBody(req);
+        const section = String(body.section ?? "");
+        if (!CONFIG_SECTIONS.includes(section)) return json(res, 400, { error: "没有这类配置" });
+        const list = project.config?.[section] ?? [];
+        const index = list.findIndex((item) => item.id === body.itemId);
+        if (index < 0) return json(res, 404, { error: "没找到这项配置" });
+        list.splice(index, 1);
+        save();
+        broadcast();
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === "config" && req.method === "PATCH") {
+        const body = await readBody(req);
+        const section = String(body.section ?? "");
+        if (!CONFIG_SECTIONS.includes(section)) return json(res, 400, { error: "没有这类配置" });
+        const item = (project.config?.[section] ?? []).find((row) => row.id === body.itemId);
+        if (!item) return json(res, 404, { error: "没找到这项配置" });
+        if (typeof body.enabled === "boolean") item.enabled = body.enabled;
+        save();
+        broadcast();
+        return json(res, 200, { item });
       }
 
       if (action === "settings" && req.method === "PATCH") {

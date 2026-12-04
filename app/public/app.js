@@ -5,7 +5,11 @@ const state = {
   data: null,
   activeId: null, // null = 首页（新建项目）
   channel: "collab",
+  view: "activity",
+  feedFilter: "related",
+  guideOpen: true,
   railTab: "steps",
+  railCollapsed: false,
   filter: "all",
   draft: "",
   homeDraft: "",
@@ -211,6 +215,13 @@ function renderSidebar() {
 
 /* ---------- 中栏：顶栏 ---------- */
 
+const VIEWS = [
+  { id: "activity", label: "动态" },
+  { id: "plan", label: "计划" },
+  { id: "tasks", label: "任务" },
+  { id: "assets", label: "资产" },
+];
+
 function renderTopbar() {
   const p = project();
   if (!p) {
@@ -221,18 +232,22 @@ function renderTopbar() {
   el.topbar.hidden = false;
   const status = projectStatus(p);
   el.topbar.innerHTML = `
-    <div class="title">
-      <h1>
-        <span class="name">${esc(p.name)}</span>
+    <div class="head-row">
+      <div class="crumb">
+        <button data-action="home">项目</button>
+        <span>/</span>
+        <strong>${esc(p.name)}</strong>
         <span class="chip ${status.cls}">${status.text}</span>
-      </h1>
-      <p class="goal">${esc(p.goal)}</p>
+      </div>
+      <div class="head-actions">
+        <button class="icon-btn" data-action="toggle-theme" title="切换深浅色" aria-label="切换深浅色">${ico("theme")}</button>
+        ${state.railCollapsed ? `<button class="icon-btn" data-action="toggle-rail" title="展开项目配置" aria-label="展开项目配置">${ico("panel")}</button>` : ""}
+        <button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请</button>
+      </div>
     </div>
-    <div class="seg">
-      <button class="${state.channel === "collab" ? "on" : ""}" data-channel="collab">${ico("chat", "ico-sm")}协作群</button>
-      <button class="${state.channel === "team" ? "on" : ""}" data-channel="team">${ico("users", "ico-sm")}团队群</button>
-    </div>
-    <button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("spark", "ico-sm")}接入助手</button>`;
+    <nav class="view-tabs">
+      ${VIEWS.map((view) => `<button class="${state.view === view.id ? "on" : ""}" data-view="${view.id}">${view.label}</button>`).join("")}
+    </nav>`;
 }
 
 /* ---------- 中栏：消息 ---------- */
@@ -427,16 +442,56 @@ function emptyChatHtml(p) {
 
 const QUICK = ["把资料过一遍", "拆一下要做的事", "先给我一个提纲"];
 
+function guideHtml() {
+  if (!state.guideOpen) {
+    return `<div class="guide-collapsed"><span>项目使用说明</span><button data-action="toggle-guide">展开</button></div>`;
+  }
+  return `
+    <div class="guide-card">
+      <div class="guide-top">
+        ${avatar("同舟", "#2f6f5e", "avatar-xs")}
+        <strong>同舟</strong>
+        <span>刚刚</span>
+        <button data-action="toggle-guide">收起</button>
+      </div>
+      <div class="guide-body">
+        <strong>欢迎来到项目工作台——这里是团队和 AI 一起做事的地方</strong>
+        <p>先认识几个常用的位置：</p>
+        <ul>
+          <li><b>动态</b>：在这里说话，助手会回在这里；要拿主意时，它会列出选项等你拍板。</li>
+          <li><b>计划</b>和<b>任务</b>：谁在做、做到哪一步，一眼能看清。</li>
+          <li><b>资产</b>：报告、表格和访谈记录都放这里，助手读得到。</li>
+          <li><b>项目配置</b>：右侧放指令、连接器、专家、技能和定时任务，随时能改。</li>
+        </ul>
+      </div>
+    </div>`;
+}
+
 function renderChat() {
   const p = project();
-  const messages = p.messages.filter((m) => m.channel === state.channel);
+  const channelMessages = p.messages.filter((m) => m.channel === state.channel);
+  const messages = state.feedFilter === "members"
+    ? channelMessages.filter((m) => m.role === "human" && m.author !== "我")
+    : channelMessages.filter((m) => m.role !== "human" || m.author === "我");
   const pending = state.channel === "collab" ? openQuestions(p) : [];
   const lastIsHuman = messages.length && messages[messages.length - 1].role === "human";
   const showQuick = state.channel === "collab" && p.assistants.length && (!messages.length || lastIsHuman);
 
   el.main.innerHTML = `
     <div class="chat">
+      <div class="feed-bar">
+        <button class="btn btn-ghost btn-sm publish" data-action="publish">${ico("plus", "ico-sm")}发布留言</button>
+        <div class="seg compact">
+          <button class="${state.channel === "collab" ? "on" : ""}" data-channel="collab">${ico("chat", "ico-sm")}协作群</button>
+          <button class="${state.channel === "team" ? "on" : ""}" data-channel="team">${ico("users", "ico-sm")}团队群</button>
+        </div>
+        <div class="feed-filters">
+          <button class="${state.feedFilter === "related" ? "on" : ""}" data-feed="related">与我相关</button>
+          <button class="${state.feedFilter === "members" ? "on" : ""}" data-feed="members">成员动态</button>
+        </div>
+      </div>
       <div class="messages" id="messages">
+        ${state.feedFilter === "related" && state.channel === "collab" ? guideHtml() : ""}
         ${messages.length ? messages.map((m) => messageHtml(m, p)).join("") : emptyChatHtml(p)}
         ${typingHtml(p)}
       </div>
@@ -452,11 +507,10 @@ function renderChat() {
             : ""
         }
         <div class="composer">
-          <textarea id="composer" rows="2" placeholder="${
-            state.channel === "collab" ? "说说要做什么，比如「把资料过一遍」" : "和同事说点什么…"
-          }"></textarea>
+          <textarea id="composer" rows="2" placeholder="今天帮你做些什么？@ 引用资产文件、项目待办或调用技能"></textarea>
           <div class="tools">
             <button class="tool" data-action="add-file">${ico("upload", "ico-sm")}上传资料</button>
+            <button class="tool" data-action="config" data-section="skills">${ico("spark", "ico-sm")}调用技能</button>
             <button class="tool ${p.askBeforeRun === false ? "" : "on"}" data-action="toggle-ask">${ico("question", "ico-sm")}跑前先问：${p.askBeforeRun === false ? "关" : "开"}</button>
             <button class="send" data-action="send" title="发送">${ico("send")}</button>
           </div>
@@ -534,6 +588,114 @@ function renderHome() {
     </div>`;
 
   bindComposer("#homeInput", "homeDraft", createProject);
+}
+
+/* ---------- 中栏：计划 / 任务 / 资产 ---------- */
+
+function pageHead(title, meta, actions = "") {
+  return `
+    <div class="page-bar">
+      <div><h2>${title}</h2><span>${meta}</span></div>
+      <div class="page-actions">${actions}</div>
+    </div>`;
+}
+
+function planHtml(p) {
+  const done = p.tasks.filter((t) => t.state === "done").length;
+  const rows = p.tasks.length
+    ? p.tasks
+        .map(
+          (task) => `
+        <div class="plan-row ${task.state}">
+          ${stepMark(task)}
+          <div class="plan-main">
+            <div class="plan-title">${esc(task.title)} <span>· ${STATE_TEXT[task.state] ?? ""}</span></div>
+            ${task.note ? `<p>${esc(task.note)}</p>` : ""}
+          </div>
+          <span class="plan-owner">${avatar(task.owner, "#3a3a40", "avatar-xs")}${esc(task.owner)}</span>
+          <button class="btn btn-ghost btn-sm" data-action="toggle-task" data-task="${task.id}">${task.state === "done" ? "改回待做" : "标完成"}</button>
+        </div>`,
+        )
+        .join("")
+    : `<div class="empty"><div class="art">${ico("task", "ico-lg")}</div><div class="big">还没有计划</div><p>在动态里说一句要做的事，助手会拆成步骤。</p></div>`;
+
+  el.main.innerHTML = `
+    <div class="view-page">
+      ${pageHead("计划", `${done}/${p.tasks.length} 完成`, `<button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加一步</button>`)}
+      <div class="plan-list">${rows}</div>
+    </div>`;
+}
+
+function tasksHtml(p) {
+  const groups = [
+    { state: "todo", label: "待做" },
+    { state: "running", label: "进行中" },
+    { state: "done", label: "已完成" },
+  ];
+  el.main.innerHTML = `
+    <div class="view-page">
+      ${pageHead("任务", `${p.tasks.length} 件事`, `<button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加任务</button>`)}
+      <div class="task-board">
+        ${groups
+          .map((group) => {
+            const list = p.tasks.filter((t) => t.state === group.state);
+            return `
+              <section class="task-col">
+                <h3>${group.label}<span>${list.length}</span></h3>
+                ${
+                  list.length
+                    ? list
+                        .map(
+                          (task) => `
+                      <article class="task-card ${task.state}">
+                        <div class="task-card-top">
+                          <strong>${esc(task.title)}</strong>
+                          <button class="btn btn-ghost btn-sm" data-action="toggle-task" data-task="${task.id}">${task.state === "done" ? "改回待做" : "标完成"}</button>
+                        </div>
+                        ${task.note ? `<p>${esc(task.note)}</p>` : ""}
+                        <footer>${avatar(task.owner, "#3a3a40", "avatar-xs")}${esc(task.owner)}<span>${timeLabel(task.at)}</span></footer>
+                      </article>`,
+                        )
+                        .join("")
+                    : `<div class="task-empty">暂无</div>`
+                }
+              </section>`;
+          })
+          .join("")}
+      </div>
+    </div>`;
+}
+
+function assetsHtml(p) {
+  const cards = p.files.length
+    ? p.files
+        .map(
+          (file) => `
+        <article class="asset-card">
+          <span class="asset-icon">${ico("file")}</span>
+          <div class="asset-copy">
+            <strong title="${esc(file.name)}">${esc(file.name)}</strong>
+            <span>${esc(file.by)} · ${timeLabel(file.at)} · ${esc(file.size)}</span>
+          </div>
+          ${ico("chevron", "ico-sm")}
+        </article>`,
+        )
+        .join("")
+    : `<div class="empty"><div class="art">${ico("folder", "ico-lg")}</div><div class="big">资产区还是空的</div><p>把报告、表格和访谈记录放进来，助手才读得到。</p></div>`;
+
+  el.main.innerHTML = `
+    <div class="view-page">
+      ${pageHead("资产", `${p.files.length} 份资料`, `<button class="btn btn-ghost btn-sm" data-action="add-file">${ico("plus", "ico-sm")}添加资料</button>`)}
+      <div class="asset-grid">${cards}</div>
+      <div class="asset-drop">${ico("upload")}<span>把文件拖到这里（预览版先登记名字）</span></div>
+    </div>`;
+}
+
+function renderView() {
+  if (state.view === "plan") planHtml(project());
+  else if (state.view === "tasks") tasksHtml(project());
+  else if (state.view === "assets") assetsHtml(project());
+  else renderChat();
 }
 
 /* ---------- 右栏 ---------- */
@@ -667,6 +829,14 @@ function renderMembers(p) {
     </div>`;
 }
 
+const CONFIG_META = {
+  instructions: { title: "指令", desc: "设定项目背景与规范，让 AI 与你高效协作", icon: "pen" },
+  connectors: { title: "连接器", desc: "连接外部服务，扩展 AI 能力", icon: "plug" },
+  experts: { title: "专家", desc: "配置项目专家，为成效提供更专业的服务", icon: "users" },
+  skills: { title: "技能", desc: "配置技能，让 AI 精准执行任务", icon: "spark" },
+  schedules: { title: "定时任务", desc: "让 AI 按计划自动执行任务", icon: "calendar" },
+};
+
 function renderRail() {
   const p = project();
   if (!p) {
@@ -675,22 +845,52 @@ function renderRail() {
         <div class="empty" style="padding-top:60px">
           <div class="art">${ico("target", "ico-lg")}</div>
           <div class="big">开工之后这里会亮起来</div>
-          <p>助手每做完一步，都会在右边留下一句结论。哪一步在做、哪一步要你拍板，一眼能看清。</p>
+          <p>进了项目之后，指令、连接器、专家、技能和定时任务都放在这里。</p>
         </div>
       </div>`;
     return;
   }
-  if (state.railTab === "files") renderFiles(p);
-  else if (state.railTab === "members") renderMembers(p);
-  else renderSteps(p);
+
+  const config = p.config ?? {};
+  const cards = Object.entries(CONFIG_META)
+    .map(([section, meta]) => {
+      const list = config[section] ?? [];
+      const active = list.filter((item) => item.enabled !== false).length;
+      return `
+        <button class="config-card" data-action="config" data-section="${section}">
+          <span class="cfg-icon">${ico(meta.icon)}</span>
+          <span class="cfg-copy"><strong>${meta.title}</strong><small>${meta.desc}</small></span>
+          <span class="cfg-count">${active ? `${active} 项` : "未配置"}</span>
+          <span class="cfg-add">${ico("plus", "ico-sm")}</span>
+        </button>`;
+    })
+    .join("");
+
+  const people = [...p.members, ...p.assistants].slice(0, 6);
+  el.rail.innerHTML = `
+    <div class="config-head">
+      <h3>项目配置</h3>
+      <button class="icon-btn" data-action="toggle-rail" title="收起项目配置" aria-label="收起项目配置">${ico("panel")}</button>
+    </div>
+    <div class="rail-body config-body">
+      ${cards}
+      <div class="rail-members">
+        <div class="rail-members-head"><span>协作成员</span><button data-action="add-assistant">接入助手</button></div>
+        <div class="member-stack">
+          ${people.map((person) => `<span title="${esc(person.name)}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`).join("")}
+          <span class="member-more">${p.members.length + p.assistants.length} 人</span>
+        </div>
+      </div>
+    </div>`;
 }
 
 /* ---------- 总渲染 ---------- */
 
 function render() {
+  document.querySelector(".app")?.classList.toggle("rail-collapsed", state.railCollapsed);
   renderSidebar();
   renderTopbar();
-  if (project()) renderChat();
+  if (project()) renderView();
   else renderHome();
   renderRail();
 }
@@ -755,6 +955,18 @@ async function messageAction(kind, messageId) {
   }
 }
 
+async function changeConfig(method, section, extra = {}) {
+  const p = project();
+  if (!p) return;
+  try {
+    await api(`/api/projects/${p.id}/config`, { method, body: { section, ...extra } });
+    await loadState();
+    configModal(section);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 async function toggleTask(taskId) {
   const task = project()?.tasks.find((t) => t.id === taskId);
   if (!task) return;
@@ -810,6 +1022,58 @@ function addFileModal() {
     </div>`,
   );
   setTimeout(() => $("#fileName")?.focus(), 30);
+}
+
+function configModal(section) {
+  const meta = CONFIG_META[section];
+  const p = project();
+  if (!meta || !p) return;
+  const items = p.config?.[section] ?? [];
+  openModal(
+    meta.title,
+    `
+    <p class="modal-note">${meta.desc}。改动会立刻存到这个项目里。</p>
+    <div class="config-list">
+      ${
+        items.length
+          ? items
+              .map(
+                (item) => `
+          <div class="config-item">
+            <button class="switch ${item.enabled !== false ? "on" : ""}" data-action="config-toggle" data-section="${section}" data-item="${item.id}" title="启用或停用">${ico("check", "ico-sm")}</button>
+            <div class="who"><strong>${esc(item.label)}</strong><span>${esc(item.detail || "暂无说明")}</span></div>
+            <button class="icon-btn" data-action="config-remove" data-section="${section}" data-item="${item.id}" title="删除">${ico("x")}</button>
+          </div>`,
+              )
+              .join("")
+          : `<p class="modal-note">这一类还没有内容，下面加一条。</p>`
+      }
+    </div>
+    <div class="config-form">
+      <input id="cfgLabel" placeholder="名称，例如：评审口径" autocomplete="off" />
+      <input id="cfgDetail" placeholder="说明，可以不填" autocomplete="off" />
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="config-add" data-section="${section}">添加</button>
+    </div>`,
+  );
+  setTimeout(() => $("#cfgLabel")?.focus(), 30);
+}
+
+function inviteModal() {
+  const p = project();
+  const link = `${location.origin}/?project=${encodeURIComponent(p?.id ?? "")}`;
+  openModal(
+    "邀请成员",
+    `
+    <p class="modal-note">把链接发给同事。预览版里大家打开的是同一个本机工作台，账号权限会在正式版接上。</p>
+    <div class="invite-link" id="inviteLink">${esc(link)}</div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+      <button class="btn btn-dark" data-action="copy-invite">复制链接</button>
+    </div>`,
+  );
 }
 
 const STATUS_MAP = {
@@ -907,7 +1171,7 @@ async function useAgent(name, instanceId = "") {
 /* ---------- 事件 ---------- */
 
 document.addEventListener("click", async (event) => {
-  const target = event.target.closest("[data-action], [data-project], [data-channel], [data-rail], [data-filter]");
+  const target = event.target.closest("[data-action], [data-project], [data-channel], [data-view], [data-feed], [data-rail], [data-filter]");
   if (!target) {
     if (event.target === el.modal) closeModal();
     return;
@@ -916,6 +1180,20 @@ document.addEventListener("click", async (event) => {
   const projectId = target.dataset.project;
   if (projectId) {
     state.activeId = projectId;
+    state.stickBottom = true;
+    render();
+    return;
+  }
+
+  if (target.dataset.view) {
+    state.view = target.dataset.view;
+    state.stickBottom = true;
+    render();
+    return;
+  }
+
+  if (target.dataset.feed) {
+    state.feedFilter = target.dataset.feed;
     state.stickBottom = true;
     render();
     return;
@@ -958,6 +1236,51 @@ document.addEventListener("click", async (event) => {
   if (action === "create-project") return createProject();
   if (action === "logs") return toast("预览版还没有日志视图");
   if (action === "compare") return toast("预览版还没有对比视图");
+
+  if (action === "publish") {
+    state.view = "activity";
+    render();
+    $("#composer")?.focus();
+    return;
+  }
+  if (action === "config") return configModal(target.dataset.section);
+  if (action === "invite") return inviteModal();
+  if (action === "toggle-rail") {
+    state.railCollapsed = !state.railCollapsed;
+    render();
+    return;
+  }
+  if (action === "toggle-guide") {
+    state.guideOpen = !state.guideOpen;
+    renderChat();
+    return;
+  }
+  if (action === "toggle-theme") {
+    const root = document.documentElement;
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
+    root.dataset.theme = next;
+    try { localStorage.setItem("tongzhou-theme", next); } catch { /* 隐私模式忽略 */ }
+    toast(next === "dark" ? "已切到深色" : "已切到浅色");
+    return;
+  }
+  if (action === "copy-invite") {
+    const link = $("#inviteLink")?.textContent ?? "";
+    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(link).catch(() => {});
+    toast("邀请链接已复制");
+    return;
+  }
+  if (action === "config-add") {
+    const label = $("#cfgLabel")?.value.trim();
+    const detail = $("#cfgDetail")?.value.trim();
+    if (!label) return toast("先写上名称");
+    return changeConfig("POST", target.dataset.section, { label, detail });
+  }
+  if (action === "config-remove") return changeConfig("DELETE", target.dataset.section, { itemId: target.dataset.item });
+  if (action === "config-toggle") {
+    const item = project()?.config?.[target.dataset.section]?.find((row) => row.id === target.dataset.item);
+    if (!item) return;
+    return changeConfig("PATCH", target.dataset.section, { itemId: item.id, enabled: item.enabled === false });
+  }
 
   if (action === "pick") {
     state.picks[target.dataset.message] = target.dataset.option;
@@ -1105,10 +1428,19 @@ function connectEvents() {
   };
 }
 
+try {
+  const savedTheme = localStorage.getItem("tongzhou-theme");
+  if (savedTheme === "dark" || savedTheme === "light") document.documentElement.dataset.theme = savedTheme;
+} catch {
+  /* 隐私模式忽略 */
+}
+
 loadState()
   .then(() => {
-    const first = state.data?.projects?.[0];
-    if (first) state.activeId = first.id;
+    const requested = new URLSearchParams(location.search).get("project");
+    const valid = state.data?.projects.some((p) => p.id === requested);
+    if (valid) state.activeId = requested;
+    else if (state.data?.projects?.[0]) state.activeId = state.data.projects[0].id;
     render();
     connectEvents();
     setInterval(() => {
