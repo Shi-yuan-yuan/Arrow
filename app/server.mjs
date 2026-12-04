@@ -1,0 +1,934 @@
+// 同舟 · 团队协作台 —— 服务端（零依赖）
+// 数据落在 data/db.json，改动通过 SSE 推给所有打开的窗口。
+
+import * as NodeHttp from "node:http";
+import * as NodeFs from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeChildProcess from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
+const DATA_DIR = NodePath.join(APP_DIR, "data");
+const DB_FILE = NodePath.join(DATA_DIR, "db.json");
+const ONECLICK_DIR = NodePath.resolve(APP_DIR, "../t3code-fork/docs/fork/config");
+const T3_SETTINGS_FILE = NodePath.join(
+  process.env.USERPROFILE || process.env.HOME || "",
+  ".t3",
+  "dev",
+  "settings.json",
+);
+const PORT = Number(process.env.PORT ?? 4930);
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+};
+
+// ---------- 数据 ----------
+
+const now = () => Date.now();
+const uid = (prefix) => `${prefix}_${randomUUID().slice(0, 8)}`;
+const minutesAgo = (m) => now() - m * 60_000;
+
+function seed() {
+  const me = { id: "u_me", name: "我", color: "#1c1c20" };
+  return {
+    version: 2,
+    me,
+    projects: [
+      {
+        id: "p_water",
+        name: "白洋淀水草治理调研",
+        goal: "月底前交出一份能上评审会的调研报告",
+        createdAt: minutesAgo(60 * 26),
+        askBeforeRun: true,
+        members: [
+          { id: "u_me", name: "我", role: "组长", color: "#1c1c20" },
+          { id: "u_chen", name: "陈老师", role: "指导", color: "#6b5a45" },
+          { id: "u_zhao", name: "小赵", role: "成员", color: "#4b5a6b" },
+        ],
+        assistants: [
+          { id: "a_dian", name: "小淀", role: "资料助手", owner: "我", color: "#1c1c20", status: "ready", note: "在整理淀区资料" },
+          { id: "a_zhou", name: "小舟", role: "写作助手", owner: "陈老师", color: "#6b5a45", status: "idle", note: "等资料齐了再动笔" },
+        ],
+        flow: "asked",
+        tasks: [
+          {
+            id: uid("t"), title: "汇总近三年淀区水质数据", owner: "小淀", state: "done", at: minutesAgo(200),
+            note: "三年数据已拉成一张趋势表，缺 2024 年 3 月和 7 月两个值，已标出待补。",
+          },
+          {
+            id: uid("t"), title: "整理 6 份现场访谈记录", owner: "小赵", state: "done", at: minutesAgo(150),
+            note: "6 份全部拆成「问题—原因—建议」。一线最集中的一条是夏季打捞人力不够。",
+          },
+          {
+            id: uid("t"), title: "确认报告评审要点", owner: "陈老师", state: "running", at: minutesAgo(80),
+            note: "已给三条要点，还差一条，等他回复。",
+          },
+          { id: uid("t"), title: "写调研提纲", owner: "小舟", state: "todo", at: minutesAgo(40), note: "" },
+        ],
+        files: [
+          { id: uid("f"), name: "淀区水质监测_2023-2025.xlsx", by: "陈老师", at: minutesAgo(240), size: "2.4 MB" },
+          { id: uid("f"), name: "现场访谈记录.docx", by: "小赵", at: minutesAgo(320), size: "860 KB" },
+        ],
+        messages: [
+          { id: uid("m"), channel: "team", author: "陈老师", role: "human", kind: "text", text: "这周先把水质数据汇总出来，报告骨架我来盯。", at: minutesAgo(210) },
+          { id: uid("m"), channel: "team", author: "小赵", role: "human", kind: "text", text: "访谈记录整理完了，放在资料区了。", at: minutesAgo(160) },
+          { id: uid("m"), channel: "collab", author: "我", role: "human", kind: "text", text: "小淀，帮我把现有资料过一遍，看看还缺什么。", at: minutesAgo(45) },
+          {
+            id: uid("m"), channel: "collab", author: "小淀", role: "assistant", kind: "text", at: minutesAgo(44),
+            meta: "看过 2 份资料",
+            text: "资料我过了一遍，结论如下：\n- **水质表**：2023—2025 三年数据都在，缺 2024 年 3 月、7 月两个值。\n- **访谈记录**：6 份齐全，已经拆成「问题—原因—建议」。\n- **还缺**：一份近岸水草分布图，没有它说不清打捞范围。",
+          },
+          {
+            id: uid("m"), channel: "collab", author: "小淀", role: "assistant", kind: "result", at: minutesAgo(40),
+            title: "整理 6 份现场访谈记录", minutes: "12 分钟",
+            text: "6 份访谈已拆成统一格式，问题、原因、建议分开列。",
+            files: ["访谈记录_拆分版.docx", "问题清单.xlsx"],
+          },
+          {
+            id: "m_demo_q", channel: "collab", author: "小淀", role: "assistant", kind: "question", at: minutesAgo(38),
+            title: "用哪份材料做底稿",
+            text: "两份材料都齐了，但底稿只能先选一份往下推。",
+            consequence: "你的选择会决定后面提纲、图表和结论的先后顺序。",
+            options: [
+              { id: "data", letter: "A", label: "用水质数据做底稿", detail: "先把三年数据拉成趋势表", recommend: true },
+              { id: "interview", letter: "B", label: "用访谈记录做底稿", detail: "先从一线说法里提炼问题" },
+              { id: "both", letter: "C", label: "两份做成对照", detail: "左边数据，右边现场说法" },
+            ],
+            reason: "推荐 A：评审最看数据口径，先把数字做扎实，后面的说法才有支撑。",
+            answer: null,
+          },
+        ],
+      },
+      {
+        id: "p_platform",
+        name: "协作平台内测",
+        goal: "找 5 位同学试用，收一轮真实反馈",
+        createdAt: minutesAgo(60 * 50),
+        askBeforeRun: true,
+        members: [
+          { id: "u_me", name: "我", role: "发起人", color: "#1c1c20" },
+          { id: "u_li", name: "李工", role: "成员", color: "#5a4b6b" },
+        ],
+        assistants: [
+          { id: "a_ce", name: "小测", role: "测试助手", owner: "我", color: "#1c1c20", status: "idle", note: "暂无任务" },
+        ],
+        flow: "new",
+        tasks: [
+          { id: uid("t"), title: "约 5 位试用同学", owner: "李工", state: "running", at: minutesAgo(600), note: "已约到 3 位，还差 2 位。" },
+        ],
+        files: [],
+        messages: [
+          { id: uid("m"), channel: "team", author: "李工", role: "human", kind: "text", text: "我先约人，约到就在群里报数。", at: minutesAgo(500) },
+        ],
+      },
+    ],
+  };
+}
+
+function load() {
+  try {
+    const raw = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
+    if (raw.version === 2) return raw;
+  } catch {
+    /* 走下面的初始化 */
+  }
+  const fresh = seed();
+  save(fresh);
+  return fresh;
+}
+
+let saveTimer = null;
+function save(next = db) {
+  NodeFs.mkdirSync(DATA_DIR, { recursive: true });
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => {
+    NodeFs.writeFileSync(DB_FILE, JSON.stringify(next, null, 2), "utf8", () => {});
+  }, 80);
+}
+
+let db = load();
+
+// ---------- 实时推送 ----------
+
+const clients = new Set();
+
+function broadcast() {
+  const payload = `data: ${JSON.stringify({ type: "state", online: clients.size, at: now() })}\n\n`;
+  for (const res of clients) res.write(payload);
+}
+
+setInterval(() => {
+  for (const res of clients) res.write(": ping\n\n");
+}, 25_000);
+
+// ---------- 工具 ----------
+
+function json(res, code, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(code, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+      if (raw.length > 1_000_000) reject(new Error("内容过大"));
+    });
+    req.on("end", () => {
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("内容格式不对"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function findProject(id) {
+  return db.projects.find((p) => p.id === id);
+}
+
+function postMessage(project, message) {
+  const full = { id: uid("m"), at: now(), ...message };
+  if (full.role === "assistant") delete project.typing;
+  project.messages.push(full);
+  if (project.messages.length > 400) project.messages.splice(0, project.messages.length - 400);
+  save();
+  broadcast();
+  return full;
+}
+
+function setTyping(project, author) {
+  project.typing = { author, until: now() + 2600 };
+  save();
+  broadcast();
+}
+
+function addTask(project, title, owner, state = "todo", note = "") {
+  const exists = project.tasks.find((t) => t.title === title);
+  if (exists) return exists;
+  const task = { id: uid("t"), title, owner, state, note, at: now() };
+  project.tasks.unshift(task);
+  return task;
+}
+
+// ---------- 演示助手 ----------
+
+const OPENERS = [
+  "收到，我记到项目里了。",
+  "这个我来接着做，有结果在这儿回你。",
+  "明白。我先把手上这步做完，再跟你对下一步。",
+  "好，我这就去办，需要你拍板的时候会来问你。",
+];
+
+const PLANS = {
+  data: {
+    runTitle: "跑「把三年水质数据拉成趋势表」",
+    lines: ["已收到你的选择；正在处理", "改 数据底稿：三年水质", "改 图表：趋势表"],
+    task: "把三年水质数据拉成趋势表",
+    result: { title: "把三年水质数据拉成趋势表", minutes: "1 分钟", text: "趋势表已生成，缺失的两个月份用浅色标出。", files: ["水质趋势表.xlsx", "缺失值说明.txt"] },
+    note: "趋势表已出，缺 2024 年 3 月、7 月两个值，已标出待补。",
+  },
+  interview: {
+    runTitle: "跑「从访谈里提炼问题」",
+    lines: ["已收到你的选择；正在处理", "改 访谈拆分：问题—原因—建议", "改 汇总：共识点"],
+    task: "从 6 份访谈里提炼问题",
+    result: { title: "从 6 份访谈里提炼问题", minutes: "1 分钟", text: "一线反映最集中的三个问题已列出，都带原话出处。", files: ["问题清单.xlsx", "原话出处.docx"] },
+    note: "三个问题已提炼：打捞人力、夏季异味、收割后处理，每个都带原话。",
+  },
+  both: {
+    runTitle: "跑「做数据与访谈的对照表」",
+    lines: ["已收到你的选择；正在处理", "改 对照表：数据 ↔ 说法", "改 标注：冲突处"],
+    task: "做数据与访谈的对照表",
+    result: { title: "做数据与访谈的对照表", minutes: "2 分钟", text: "对照表已生成，冲突的地方单独列出，共 3 处。", files: ["数据与说法对照.xlsx"] },
+    note: "对照表已出，3 处数据与说法不一致的地方已单独标出。",
+  },
+  outline: {
+    runTitle: "跑「按评审关注点列提纲」",
+    lines: ["已收到你的选择；正在处理", "改 提纲：现状—成因—办法—效果"],
+    task: "按评审关注点列报告提纲",
+    result: { title: "按评审关注点列报告提纲", minutes: "1 分钟", text: "提纲已出，四块结构，每块标了需要几张图。", files: ["调研提纲.docx"] },
+    note: "提纲四块已定：现状、成因、治理办法、预期效果，每块标了要配的图。",
+  },
+  example: {
+    runTitle: "跑「找两份同类报告并拆结构」",
+    lines: ["已收到你的选择；正在处理", "改 参考：两份同类调研", "改 标注：可借与不可借"],
+    task: "找两份同类报告并拆结构",
+    result: { title: "找两份同类报告并拆结构", minutes: "2 分钟", text: "两份参考已拆成结构表，可借的部分和不能照搬的部分分开标了。", files: ["同类报告结构对照.xlsx"] },
+    note: "两份参考已拆解：可借的是「问题—数据—办法」三段式，不能照搬的是结论口径。",
+  },
+};
+
+const ASK_QUESTION = {
+  title: "先做哪一步",
+  text: "这件事有三条路可走，先定一条，我照着往下做。",
+  consequence: "你的选择会决定后面任务和图表的顺序。",
+  options: [
+    { id: "data", letter: "A", label: "先把资料理清楚", detail: "我汇总现有材料，列一页事实清单", recommend: true },
+    { id: "outline", letter: "B", label: "先搭报告骨架", detail: "按评审关注点列提纲，再往里填" },
+    { id: "example", letter: "C", label: "先看别人怎么写的", detail: "找两份同类报告，标出可借的结构" },
+  ],
+  reason: "推荐 A：材料齐了再动笔，后面返工最少。",
+};
+
+function scheduleAssistantReply(projectId, userText) {
+  const project = findProject(projectId);
+  if (!project) return;
+  const primary = project.assistants[0];
+  if (!primary) return;
+  if (primary.instanceId) return scheduleRealReply(projectId, userText, primary);
+
+  const flow = project.flow ?? "new";
+  const shouldAsk = flow === "new" && project.askBeforeRun !== false && String(userText ?? "").length > 3;
+
+  setTyping(project, primary.name);
+
+  setTimeout(() => {
+    const live = findProject(projectId);
+    if (!live) return;
+
+    if (shouldAsk) {
+      postMessage(live, {
+        channel: "collab", author: primary.name, role: "assistant", kind: "text",
+        meta: "看过项目目标",
+        text: `我看到了。按「${live.goal}」这个目标，接下来有三条路，你定一条我就往下做。`,
+      });
+      setTyping(live, primary.name);
+      setTimeout(() => {
+        const still = findProject(projectId);
+        if (!still) return;
+        postMessage(still, {
+          channel: "collab", author: primary.name, role: "assistant", kind: "question",
+          ...ASK_QUESTION, answer: null,
+        });
+        still.flow = "asked";
+        save();
+        broadcast();
+      }, 1100);
+      return;
+    }
+
+    const text = OPENERS[Math.floor(Math.random() * OPENERS.length)];
+    postMessage(live, { channel: "collab", author: primary.name, role: "assistant", kind: "text", text });
+  }, 900 + Math.random() * 500);
+}
+
+function scheduleRealReply(projectId, userText, assistant) {
+  setTyping(findProject(projectId), assistant.name);
+
+  openAcpSession(assistant.instanceId)
+    .then(async (client) => {
+      const live = findProject(projectId);
+      if (!live) return;
+
+      let chunks = [];
+      client.onText = (text) => chunks.push(text);
+      client.onPermission = (params) =>
+        new Promise((resolve) => {
+          const options = (params.options ?? []).map((option, index) => ({
+            id: String(option.optionId ?? index),
+            letter: String.fromCharCode(65 + index),
+            label: option.name ?? option.label ?? `选项 ${index + 1}`,
+            detail: option.kind ?? "",
+          }));
+          postMessage(live, {
+            channel: "collab",
+            author: assistant.name,
+            role: "assistant",
+            kind: "question",
+            title: "需要你定一下",
+            text: params.message ?? "助手需要你确认一件事。",
+            consequence: "你的选择会直接回传给助手，后面的步骤按它继续。",
+            options,
+            reason: "",
+            answer: null,
+            acpRequestId: true,
+            instanceId: assistant.instanceId,
+          });
+          client.answerPermission = (optionId) => {
+            resolve({ outcome: "selected", optionId });
+            client.answerPermission = null;
+          };
+          setTimeout(() => {
+            if (client.answerPermission) {
+              client.answerPermission(null);
+              client.answerPermission = null;
+            }
+          }, 120_000);
+        });
+
+      chunks = [];
+      await client.send("session/prompt", {
+        sessionId: client.sessionId,
+        prompt: [{ type: "text", text: String(userText) }],
+      });
+      const after = findProject(projectId);
+      if (!after) return;
+      const text = chunks.join("").trim();
+      postMessage(after, {
+        channel: "collab",
+        author: assistant.name,
+        role: "assistant",
+        kind: "text",
+        text: text || "这一步做完了。",
+      });
+    })
+    .catch((error) => {
+      const live = findProject(projectId);
+      if (!live) return;
+      const code = error?.code ?? error;
+      if (code === "needs_login") {
+        postMessage(live, {
+          channel: "collab",
+          author: "同舟",
+          role: "system",
+          kind: "login",
+          name: assistant.name,
+          instanceId: assistant.instanceId,
+          text: `${assistant.name} 需要先登录一次，登录后才能在这里接活。`,
+        });
+      } else {
+        postMessage(live, {
+          channel: "collab",
+          author: "同舟",
+          role: "system",
+          kind: "text",
+          text: `没能启动${assistant.name}：${error?.message ?? code}`,
+        });
+      }
+    });
+}
+
+function applyAnswer(project, message, option) {
+  message.answer = { optionId: option.id, label: option.label, by: "我", at: now() };
+  if (message.acpRequestId && message.instanceId) {
+    save();
+    broadcast();
+    const client = acpSessions.get(message.instanceId);
+    if (client?.answerPermission) {
+      client.answerPermission(option.id);
+      postMessage(project, {
+        channel: "collab",
+        author: "同舟",
+        role: "system",
+        kind: "text",
+        text: `已把「${option.label}」回传给助手，它接着往下做。`,
+      });
+    }
+    return;
+  }
+  const plan = PLANS[option.id];
+  const primary = project.assistants[0];
+  project.flow = "planned";
+  save();
+  broadcast();
+  if (!plan || !primary) return;
+
+  const task = addTask(project, plan.task, primary.name, "running");
+  const run = postMessage(project, {
+    channel: "collab", author: primary.name, role: "assistant", kind: "run",
+    title: plan.runTitle, lines: plan.lines, stopped: false,
+  });
+
+  setTimeout(() => {
+    const live = findProject(project.id);
+    if (!live) return;
+    const target = live.messages.find((m) => m.id === run.id);
+    const liveTask = live.tasks.find((t) => t.id === task.id);
+    if (!target || target.stopped) return;
+
+    Object.assign(target, {
+      kind: "result",
+      title: plan.result.title,
+      minutes: plan.result.minutes,
+      text: plan.result.text,
+      files: plan.result.files,
+    });
+    delete target.lines;
+    if (liveTask) {
+      liveTask.state = "done";
+      liveTask.note = plan.note;
+    }
+    save();
+    broadcast();
+  }, 4200);
+}
+
+function stopRun(project, messageId) {
+  const message = project.messages.find((m) => m.id === messageId);
+  if (!message || message.kind !== "run") return false;
+  message.stopped = true;
+  postMessage(project, {
+    channel: "collab", author: "同舟", role: "system", kind: "text",
+    text: `已停止「${message.title}」。需要的时候再点一次就行。`,
+  });
+  return true;
+}
+
+function revertResult(project, messageId) {
+  const message = project.messages.find((m) => m.id === messageId);
+  if (!message || message.kind !== "result" || message.reverted) return false;
+  message.reverted = true;
+  postMessage(project, {
+    channel: "collab", author: "同舟", role: "system", kind: "text",
+    text: `已撤销「${message.title}」的改动，资料恢复到之前的样子。`,
+  });
+  return true;
+}
+
+// ---------- ACP 助手会话（T3 的能力，藏在同舟后台） ----------
+
+const acpSessions = new Map();
+
+function readProviderInstance(instanceId) {
+  // 演示助手：随应用自带，走真 ACP 协议，不需要登录，用来验证整条链路。
+  if (instanceId === "demo") {
+    return {
+      config: {
+        commandPath: process.execPath,
+        commandArgs: [NodePath.join(APP_DIR, "tools", "demo-agent.mjs")],
+      },
+    };
+  }
+  try {
+    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    return settings.providerInstances?.[instanceId] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function cleanAcpEnvironment() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("CODEBUDDY_") || key.startsWith("CLAUDE_")) delete env[key];
+  }
+  return env;
+}
+
+function openAcpSession(instanceId) {
+  if (acpSessions.has(instanceId)) return acpSessions.get(instanceId);
+
+  const instance = readProviderInstance(instanceId);
+  if (!instance?.config?.commandPath) {
+    return Promise.reject({ code: "not_configured", message: "这台电脑上没有这个助手的配置" });
+  }
+
+  const pending = new Promise((resolve, reject) => {
+    const child = NodeChildProcess.spawn(
+      instance.config.commandPath,
+      instance.config.commandArgs ?? [],
+      { stdio: ["pipe", "pipe", "pipe"], shell: false, env: cleanAcpEnvironment(), windowsHide: true },
+    );
+    let buffer = "";
+    let nextId = 10;
+    let settled = false;
+    const waiting = new Map();
+    const client = {
+      id: instanceId,
+      child,
+      sessionId: null,
+      onText: null,
+      onPermission: null,
+      answerPermission: null,
+      writePermission: null,
+      send(method, params) {
+        const id = nextId++;
+        return new Promise((done, fail) => {
+          waiting.set(id, { done, fail });
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+        });
+      },
+      notify(method, params) {
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+      },
+      close() {
+        if (!child.killed) child.kill();
+        acpSessions.delete(instanceId);
+      },
+    };
+
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) {
+        child.kill();
+        acpSessions.delete(instanceId);
+        reject(error);
+      } else {
+        acpSessions.set(instanceId, client);
+        resolve(client);
+      }
+    };
+
+    const timer = setTimeout(
+      () => finish({ code: "timeout", message: "助手启动超时" }, null),
+      20_000,
+    );
+
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString();
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trimStart().startsWith("{")) continue;
+        let message;
+        try {
+          message = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
+          const entry = waiting.get(message.id);
+          if (!entry) continue;
+          waiting.delete(message.id);
+          if (message.error) entry.fail(message.error);
+          else entry.done(message.result);
+          continue;
+        }
+        if (message.method === "session/update") {
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
+            client.onText?.(update.content.text);
+          }
+          continue;
+        }
+        if (message.method === "session/request_permission") {
+          const requestId = message.id;
+          // 职责分开：writePermission 只管写回协议；answerPermission 只管接用户点选。
+          // 之前两者共用一个 resolvePermission，互相覆盖，导致助手收不到回答。
+          client.writePermission = (outcome) => {
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { outcome } })}\n`,
+            );
+            client.writePermission = null;
+            client.onPermission = null;
+            client.answerPermission = null;
+          };
+          void Promise.resolve(client.onPermission?.(message.params)).then((outcome) => {
+            client.writePermission?.(outcome ?? { outcome: "cancelled" });
+          });
+        }
+      }
+    });
+    child.stderr.on("data", () => {});
+    child.on("error", (error) => finish({ code: "spawn", message: error.message }, null));
+    child.on("exit", (code, signal) => {
+      for (const entry of waiting.values()) {
+        entry.fail({ code: "exited", message: `助手退出（${code ?? signal}）` });
+      }
+      waiting.clear();
+      acpSessions.delete(instanceId);
+      if (!settled) finish({ code: "exited", message: `助手退出（${code ?? signal}）` }, null);
+    });
+
+    (async () => {
+      try {
+        await client.send("initialize", { protocolVersion: 1, clientCapabilities: {} });
+        client.notify("notifications/initialized", {});
+        const session = await client.send("session/new", { cwd: APP_DIR, mcpServers: [] });
+        client.sessionId = session.sessionId;
+        finish(null, client);
+      } catch (error) {
+        finish(
+          {
+            code: error?.code === -32000 ? "needs_login" : "session",
+            message: error?.message ?? "助手会话创建失败",
+          },
+          null,
+        );
+      }
+    })();
+  });
+
+  acpSessions.set(instanceId, pending);
+  return pending;
+}
+
+// ---------- 助手体检 ----------
+
+function t3ProviderInstances() {
+  try {
+    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    return Object.entries(settings.providerInstances ?? {})
+      .filter(([id]) => id !== "devReplay")
+      .map(([id, instance]) => ({
+        status: "configured",
+        name: instance.displayName ?? id,
+        message: "T3 Code 里已配好",
+        instanceId: id,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function scanAgents() {
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      process.execPath,
+      ["oneclick.mjs", "scan"],
+      { cwd: ONECLICK_DIR, timeout: 20_000, windowsHide: true },
+      (error, stdout, stderr) => {
+        const raw = `${stdout ?? ""}\n${stderr ?? ""}`;
+        if (error && !stdout) return resolve({ ok: false, items: [], raw });
+        const scanned = raw
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const parts = line.split(/\s{2,}/);
+            return { status: parts[0] ?? "unknown", name: parts[1] ?? line, message: parts.slice(2).join("  ") };
+          })
+          .filter((item) => item.name);
+        // 演示助手排在最前：不登录就能走完真协议链路，方便第一次上手。
+        const merged = new Map();
+        merged.set("同舟演示助手", {
+          status: "configured",
+          name: "同舟演示助手",
+          message: "不用登录，先试试真助手怎么干活",
+          instanceId: "demo",
+        });
+        for (const item of t3ProviderInstances()) merged.set(item.name, item);
+        for (const item of scanned) {
+          const found = [...merged.values()].find(
+            (current) => current.name === item.name || current.instanceId === item.name,
+          );
+          if (found) {
+            if (item.status === "configured") {
+              merged.set(found.name, { ...found, ...item, instanceId: found.instanceId });
+            }
+            continue;
+          }
+          merged.set(item.name, item);
+        }
+        resolve({ ok: true, items: [...merged.values()], raw });
+      },
+    );
+  });
+}
+
+// ---------- 路由 ----------
+
+const server = NodeHttp.createServer(async (req, res) => {
+  const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
+  const pathname = decodeURIComponent(url.pathname);
+
+  try {
+    if (pathname === "/api/state" && req.method === "GET") {
+      const at = now();
+      const projects = db.projects.map((p) => (p.typing && p.typing.until > at ? p : { ...p, typing: undefined }));
+      return json(res, 200, { projects, me: db.me, online: Math.max(clients.size, 1) });
+    }
+
+    if (pathname === "/api/events" && req.method === "GET") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+      });
+      res.write(`data: ${JSON.stringify({ type: "hello", online: clients.size + 1 })}\n\n`);
+      clients.add(res);
+      broadcast();
+      req.on("close", () => {
+        clients.delete(res);
+        broadcast();
+      });
+      return;
+    }
+
+    if (pathname === "/api/projects" && req.method === "POST") {
+      const body = await readBody(req);
+      const sentence = String(body.sentence ?? body.name ?? "").trim();
+      if (!sentence) return json(res, 400, { error: "先写一句你想做的事" });
+      const name = String(body.name ?? "").trim() || sentence.slice(0, 14);
+      const project = {
+        id: uid("p"),
+        name,
+        goal: String(body.goal ?? "").trim() || sentence,
+        createdAt: now(),
+        askBeforeRun: true,
+        members: [{ id: db.me.id, name: db.me.name, role: "发起人", color: db.me.color }],
+        assistants: [],
+        flow: "new",
+        tasks: [],
+        files: [],
+        messages: [
+          {
+            id: uid("m"), channel: "team", author: "同舟", role: "system", kind: "text", at: now(),
+            text: "项目建好了。接入一位助手，就能把这句话交给它去做。",
+          },
+        ],
+      };
+      db.projects.unshift(project);
+      save();
+      broadcast();
+      return json(res, 201, { project });
+    }
+
+    const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+))?$/);
+    if (rest) {
+      const project = findProject(rest[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const action = rest[2];
+
+      if (!action && req.method === "GET") return json(res, 200, { project });
+
+      if (action === "messages" && req.method === "POST") {
+        const body = await readBody(req);
+        const text = String(body.text ?? "").trim();
+        if (!text) return json(res, 400, { error: "说点什么再发" });
+        const channel = body.channel === "team" ? "team" : "collab";
+        const message = postMessage(project, { channel, author: body.author ?? "我", role: "human", kind: "text", text });
+        if (channel === "collab") scheduleAssistantReply(project.id, text);
+        return json(res, 201, { message });
+      }
+
+      if (action === "tasks" && req.method === "POST") {
+        const body = await readBody(req);
+        const title = String(body.title ?? "").trim();
+        if (!title) return json(res, 400, { error: "写一句要做的事" });
+        const task = addTask(project, title, String(body.owner ?? "我"), "todo");
+        save();
+        broadcast();
+        return json(res, 201, { task });
+      }
+
+      if (action === "files" && req.method === "POST") {
+        const body = await readBody(req);
+        const name = String(body.name ?? "").trim();
+        if (!name) return json(res, 400, { error: "写上资料名" });
+        const file = { id: uid("f"), name, by: "我", at: now(), size: String(body.size ?? "本地文件") };
+        project.files.unshift(file);
+        save();
+        broadcast();
+        return json(res, 201, { file });
+      }
+
+      if (action === "assistants" && req.method === "POST") {
+        const body = await readBody(req);
+        const name = String(body.name ?? "").trim();
+        if (!name) return json(res, 400, { error: "先给助手起个名字" });
+        const assistant = {
+          id: uid("a"),
+          name,
+          role: String(body.role ?? "协作助手"),
+          owner: "我",
+          color: "#1c1c20",
+          status: "ready",
+          note: "刚接入，还没有任务",
+          instanceId: String(body.instanceId ?? "").trim() || undefined,
+        };
+        project.assistants.push(assistant);
+        save();
+        broadcast();
+        return json(res, 201, { assistant });
+      }
+
+      if (action === "answers" && req.method === "POST") {
+        const body = await readBody(req);
+        const message = project.messages.find((m) => m.id === body.messageId);
+        if (!message || message.kind !== "question") return json(res, 404, { error: "没找到这个问题" });
+        if (message.answer) return json(res, 409, { error: "这个问题已经回答过了" });
+        const option = (message.options ?? []).find((o) => o.id === body.optionId);
+        if (!option) return json(res, 400, { error: "没有这个选项" });
+        applyAnswer(project, message, option);
+        return json(res, 200, { ok: true });
+      }
+
+      if (action === "settings" && req.method === "PATCH") {
+        const body = await readBody(req);
+        if (typeof body.askBeforeRun === "boolean") project.askBeforeRun = body.askBeforeRun;
+        save();
+        broadcast();
+        return json(res, 200, { ok: true });
+      }
+    }
+
+    const messageMatch = pathname.match(/^\/api\/projects\/([^/]+)\/messages\/([^/]+)\/(stop|revert)$/);
+    if (messageMatch && req.method === "POST") {
+      const project = findProject(messageMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const ok =
+        messageMatch[3] === "stop" ? stopRun(project, messageMatch[2]) : revertResult(project, messageMatch[2]);
+      if (!ok) return json(res, 400, { error: "这一步现在不能这样改" });
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
+    }
+
+    const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+    if (taskMatch && req.method === "PATCH") {
+      const body = await readBody(req);
+      for (const project of db.projects) {
+        const task = project.tasks.find((t) => t.id === taskMatch[1]);
+        if (!task) continue;
+        if (typeof body.done === "boolean") task.state = body.done ? "done" : "todo";
+        if (typeof body.owner === "string" && body.owner.trim()) task.owner = body.owner.trim();
+        save();
+        broadcast();
+        return json(res, 200, { task });
+      }
+      return json(res, 404, { error: "没找到这件事" });
+    }
+
+    if (pathname === "/api/agents/scan" && req.method === "GET") {
+      const result = await scanAgents();
+      return json(res, 200, result);
+    }
+
+    if (pathname === "/api/reset" && req.method === "POST") {
+      db = seed();
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
+    }
+
+    if (req.method === "GET") return serveStatic(pathname, res);
+    return json(res, 404, { error: "没有这个地址" });
+  } catch (error) {
+    return json(res, 500, { error: error?.message ?? "服务器出了点问题" });
+  }
+});
+
+function serveStatic(pathname, res) {
+  const relative = pathname === "/" ? "/index.html" : pathname;
+  const filePath = NodePath.join(PUBLIC_DIR, NodePath.normalize(relative).replace(/^([/\\])+/, ""));
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403).end("Forbidden");
+    return;
+  }
+  NodeFs.readFile(filePath, (error, data) => {
+    if (error) {
+      res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("页面不存在");
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": MIME[NodePath.extname(filePath)] ?? "application/octet-stream",
+      "Cache-Control": "no-store",
+    });
+    res.end(data);
+  });
+}
+
+server.listen(PORT, () => {
+  console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
+  console.log(`数据文件: ${DB_FILE}`);
+  if (process.argv.includes("--open") && process.platform === "win32") {
+    NodeChildProcess.exec(`start "" "http://localhost:${PORT}"`, { shell: "cmd.exe" });
+  }
+});

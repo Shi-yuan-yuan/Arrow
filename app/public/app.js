@@ -1,0 +1,1114 @@
+// 同舟 · 团队协作台 —— 前端
+// 状态来自 /api/state，服务端改动通过 SSE 推过来，多个窗口自动同步。
+
+const state = {
+  data: null,
+  activeId: null, // null = 首页（新建项目）
+  channel: "collab",
+  railTab: "steps",
+  filter: "all",
+  draft: "",
+  homeDraft: "",
+  picks: {},
+  stickBottom: true,
+  seen: new Set(),
+};
+
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const el = {
+  sidebar: $("#sidebar"),
+  topbar: $("#topbar"),
+  main: $("#stage"),
+  rail: $("#rail"),
+  modal: $("#modal"),
+  modalTitle: $("#modalTitle"),
+  modalBody: $("#modalBody"),
+  toast: $("#toast"),
+};
+
+/* ---------- 工具 ---------- */
+
+function esc(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch]));
+}
+
+const ico = (name, cls = "") => `<svg class="ico ${cls}" aria-hidden="true"><use href="#i-${name}"></use></svg>`;
+
+function initial(name) {
+  const text = String(name ?? "").trim();
+  if (!text) return "?";
+  return text.length <= 2 ? text : text.slice(0, 1);
+}
+
+function avatar(name, color = "#1c1c20", cls = "") {
+  return `<span class="avatar ${cls}" style="background:${color}">${esc(initial(name))}</span>`;
+}
+
+function timeLabel(ts) {
+  const date = new Date(ts);
+  const today = new Date();
+  const sameDay = date.toDateString() === today.toDateString();
+  const hh = String(date.getHours()).padStart(2, "0");
+  const mm = String(date.getMinutes()).padStart(2, "0");
+  if (sameDay) return `${hh}:${mm}`;
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${hh}:${mm}`;
+}
+
+function toast(text) {
+  el.toast.textContent = text;
+  el.toast.hidden = false;
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => (el.toast.hidden = true), 2400);
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload.error || "操作没成功");
+  return payload;
+}
+
+// 轻量正文：支持 **加粗**、段落和 - 列表混排
+function prose(text) {
+  const bold = (line) => esc(line).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+  const lines = String(text ?? '').split('\n');
+  let html = '';
+  let para = [];
+  let bullets = [];
+  const flushPara = () => {
+    if (!para.length) return;
+    html += '<p>' + para.map(bold).join('<br />') + '</p>';
+    para = [];
+  };
+  const flushBullets = () => {
+    if (!bullets.length) return;
+    html += '<ul>' + bullets.map((item) => '<li>' + bold(item) + '</li>').join('') + '</ul>';
+    bullets = [];
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) {
+      flushPara();
+      flushBullets();
+      continue;
+    }
+    if (/^[-·]\s*/.test(line)) {
+      flushPara();
+      bullets.push(line.replace(/^[-·]\s*/, ''));
+    } else {
+      flushBullets();
+      para.push(line);
+    }
+  }
+  flushPara();
+  flushBullets();
+  return html;
+}
+
+/* ---------- 数据 ---------- */
+
+async function loadState() {
+  const active = document.activeElement?.id;
+  const typing = active === "composer" || active === "homeInput";
+  const data = await api("/api/state");
+  state.data = data;
+  if (state.activeId && !data.projects.some((p) => p.id === state.activeId)) state.activeId = null;
+  render();
+  if (typing) {
+    const box = active === "homeInput" ? $("#homeInput") : $("#composer");
+    if (box) {
+      box.focus();
+      box.setSelectionRange(box.value.length, box.value.length);
+    }
+  }
+}
+
+function project() {
+  return state.data?.projects.find((p) => p.id === state.activeId) ?? null;
+}
+
+function openQuestions(p) {
+  return (p?.messages ?? []).filter((m) => m.kind === "question" && !m.answer);
+}
+
+function projectStatus(p) {
+  const pending = openQuestions(p).length;
+  if (pending) return { text: "等你选", cls: "amber" };
+  if (p.tasks.some((t) => t.state === "running")) return { text: "进行中", cls: "" };
+  if (p.tasks.length && p.tasks.every((t) => t.state === "done")) return { text: "已完成", cls: "green" };
+  return { text: p.assistants.length ? "待开工" : "没有助手", cls: "" };
+}
+
+/* ---------- 左栏 ---------- */
+
+function renderSidebar() {
+  const projects = state.data?.projects ?? [];
+  const pendingTotal = projects.reduce((sum, p) => sum + openQuestions(p).length, 0);
+  const list = state.filter === "pending" ? projects.filter((p) => openQuestions(p).length) : projects;
+
+  el.sidebar.innerHTML = `
+    <div class="brand">
+      <div class="brand-mark">舟</div>
+      <strong>同舟</strong>
+      <span>团队协作台</span>
+    </div>
+
+    <button class="btn btn-dark btn-block" data-action="home">${ico("plus")}新建项目</button>
+
+    <div class="side-nav">
+      <button class="nav-item ${state.filter === "pending" ? "on" : ""}" data-filter="pending">
+        ${ico("question")}需要你处理${pendingTotal ? `<span class="count">${pendingTotal}</span>` : ""}
+      </button>
+      <button class="nav-item ${state.filter === "all" ? "on" : ""}" data-filter="all">${ico("folder")}全部项目</button>
+    </div>
+
+    <div class="side-section"><span>${state.filter === "pending" ? "等你处理的" : "最近"}</span><span>${list.length}</span></div>
+
+    <div class="side-list">
+      ${
+        list.length
+          ? list
+              .map((p) => {
+                const status = projectStatus(p);
+                const latest = p.messages[p.messages.length - 1];
+                return `
+                  <button class="proj ${p.id === state.activeId ? "on" : ""}" data-project="${p.id}">
+                    <div class="row">
+                      <span class="name">${esc(p.name)}</span>
+                      <span class="time">${latest ? timeLabel(latest.at) : ""}</span>
+                    </div>
+                    <div class="sub">
+                      <span class="chip ${status.cls}">${status.text}</span>
+                      <span>${p.tasks.filter((t) => t.state === "done").length}/${p.tasks.length} 步</span>
+                    </div>
+                  </button>`;
+              })
+              .join("")
+          : `<div class="empty" style="padding:20px 8px"><p>没有要你处理的事。</p></div>`
+      }
+    </div>
+
+    <div class="side-foot">
+      ${avatar(state.data?.me?.name ?? "我", "#1c1c20")}
+      <div class="me">
+        <strong>${esc(state.data?.me?.name ?? "我")}</strong>
+        <span>${state.data?.online ?? 1} 人在线</span>
+      </div>
+      <button class="icon-btn" data-action="reset" title="恢复示例数据">${ico("refresh")}</button>
+    </div>`;
+}
+
+/* ---------- 中栏：顶栏 ---------- */
+
+function renderTopbar() {
+  const p = project();
+  if (!p) {
+    el.topbar.hidden = true;
+    el.topbar.innerHTML = "";
+    return;
+  }
+  el.topbar.hidden = false;
+  const status = projectStatus(p);
+  el.topbar.innerHTML = `
+    <div class="title">
+      <h1>
+        <span class="name">${esc(p.name)}</span>
+        <span class="chip ${status.cls}">${status.text}</span>
+      </h1>
+      <p class="goal">${esc(p.goal)}</p>
+    </div>
+    <div class="seg">
+      <button class="${state.channel === "collab" ? "on" : ""}" data-channel="collab">${ico("chat", "ico-sm")}协作群</button>
+      <button class="${state.channel === "team" ? "on" : ""}" data-channel="team">${ico("users", "ico-sm")}团队群</button>
+    </div>
+    <button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("spark", "ico-sm")}接入助手</button>`;
+}
+
+/* ---------- 中栏：消息 ---------- */
+
+function assistantMeta(message, p) {
+  const assistant = p.assistants.find((a) => a.name === message.author);
+  return `
+    <div class="a-meta">
+      ${avatar(message.author, assistant?.color ?? "#1c1c20", "avatar-xs")}
+      <strong>${esc(message.author)}</strong>
+      <span class="role">${esc(assistant?.role ?? "助手")}</span>
+      ${message.meta ? `<span class="sep">·</span><span>${esc(message.meta)}</span>` : ""}
+      <span class="sep">·</span><span>${timeLabel(message.at)}</span>
+    </div>`;
+}
+
+function loginCard(message) {
+  return `
+    <div class="card ask">
+      <div class="card-head">
+        <span class="pill-amber"><i></i>要先登录</span>
+        <span class="ask-title">${esc(message.name ?? "助手")}</span>
+      </div>
+      <p class="ask-text">${esc(message.text)}</p>
+      <p class="ask-cons">登录一次就行，之后都在这里直接干活。</p>
+      <button class="btn btn-dark" data-action="login-help" data-id="${esc(message.instanceId ?? "")}">看登录方式</button>
+    </div>`;
+}
+
+function askCard(message) {
+  const answered = Boolean(message.answer);
+  const picked = state.picks[message.id] ?? message.options?.find((o) => o.recommend)?.id ?? null;
+  const pickedOption = (message.options ?? []).find((o) => o.id === picked);
+
+  const options = (message.options ?? [])
+    .map(
+      (option) => `
+      <button class="opt ${option.id === picked ? "picked" : ""}" data-action="pick" data-message="${message.id}" data-option="${option.id}" ${answered ? "disabled" : ""}>
+        <span class="radio"></span>
+        <span class="letter">${esc(option.letter ?? "")}</span>
+        <span class="label">${esc(option.label)}</span>
+        <span class="detail">${option.detail ? "（" + esc(option.detail) + "）" : ""}</span>
+        ${option.recommend ? '<span class="rec">推荐</span>' : ""}
+      </button>`,
+    )
+    .join("");
+
+  return `
+    <div class="card ask ${answered ? "done" : ""}">
+      <div class="card-head">
+        ${
+          answered
+            ? '<span class="chip green">已拍板</span>'
+            : '<span class="pill-amber"><i></i>需要你拍板</span>'
+        }
+        <span class="ask-title">${esc(message.title ?? "")}</span>
+      </div>
+      <p class="ask-text">${esc(message.text)}</p>
+      ${message.consequence ? `<p class="ask-cons">${esc(message.consequence)}</p>` : ""}
+      ${answered ? "" : `<div class="opts">${options}</div>`}
+      ${answered ? "" : message.reason ? `<p class="reason">分析理由：${esc(message.reason.replace(/^推荐\s*[A-Z]：/, ""))}</p>` : ""}
+      ${
+        answered
+          ? `<div class="picked-line">${ico("check", "ico-sm")}你选了「<b>${esc(message.answer.label)}</b>」，后面的步骤都按它做。</div>`
+          : `
+            <p class="decide">按 ${esc(pickedOption?.letter ?? "它")} 定下来（之后每一步都按它做）</p>
+            <button class="btn btn-dark" data-action="confirm" data-message="${message.id}" data-option="${picked ?? ""}">就按这个</button>
+            <p class="hint">也可以直接在下面回一句，比如「选 B」。</p>`
+      }
+    </div>`;
+}
+
+function runCard(message) {
+  const lines = (message.lines ?? [])
+    .map((line) => {
+      const space = line.indexOf(" ");
+      if (space > 0 && line.slice(0, space).length <= 3) {
+        return `<span><b>${esc(line.slice(0, space))}</b>${esc(line.slice(space + 1))}</span>`;
+      }
+      return `<span>${esc(line)}</span>`;
+    })
+    .join("");
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="spinner"></span>
+        <span>${esc(message.title)}</span>
+        <span class="meta">· 进行中</span>
+      </div>
+      <div class="card-lines">${lines}</div>
+      <div class="card-actions">
+        <button class="btn btn-ghost btn-sm" data-action="logs">看日志</button>
+        <button class="btn btn-ghost btn-sm" data-action="stop" data-message="${message.id}">停止运行</button>
+      </div>
+    </div>`;
+}
+
+function resultCard(message) {
+  const files = (message.files ?? [])
+    .map((name) => `<span class="file-chip">${ico("file", "ico-sm")}${esc(name)}</span>`)
+    .join("");
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <span class="check-dot">${ico("check")}</span>
+        <span>${esc(message.title)}</span>
+        <span class="meta">· ${message.reverted ? "已撤销" : "完成"} · ${esc(message.minutes ?? "")}</span>
+      </div>
+      <div class="card-body">${esc(message.text)}</div>
+      ${files ? `<div class="file-chips">${files}</div>` : ""}
+      ${
+        message.reverted
+          ? ""
+          : `<div class="card-actions">
+              <button class="btn btn-ghost btn-sm" data-action="compare">看对比</button>
+              <button class="btn btn-ghost btn-sm" data-action="revert" data-message="${message.id}">撤销</button>
+            </div>`
+      }
+    </div>`;
+}
+
+function messageHtml(message, p) {
+  const fresh = state.seen.has(message.id) ? "" : " fresh";
+  state.seen.add(message.id);
+
+  if (message.kind === "login") {
+    return `<div class="msg assistant${fresh}">${loginCard(message)}</div>`;
+  }
+
+  if (message.role === "system") {
+    return `<div class="msg system${fresh}">${esc(message.text)}</div>`;
+  }
+
+  if (message.role === "human") {
+    if (message.author === "我") {
+      return `<div class="msg own${fresh}"><span class="time">${timeLabel(message.at)}</span><div class="bubble">${esc(message.text)}</div></div>`;
+    }
+    const member = p.members.find((m) => m.name === message.author);
+    return `
+      <div class="msg other${fresh}">
+        <div class="who">${avatar(message.author, member?.color ?? "#5b5b63", "avatar-xs")}<strong>${esc(message.author)}</strong><span>${timeLabel(message.at)}</span></div>
+        <div class="bubble">${esc(message.text)}</div>
+      </div>`;
+  }
+
+  let body = `<div class="prose">${prose(message.text)}</div>`;
+  if (message.kind === "question") body = askCard(message);
+  else if (message.kind === "run") body = runCard(message);
+  else if (message.kind === "result") body = resultCard(message);
+
+  return `<div class="msg assistant${fresh}">${assistantMeta(message, p)}${body}</div>`;
+}
+
+function typingHtml(p) {
+  if (!p.typing || state.channel !== "collab") return "";
+  const assistant = p.assistants.find((a) => a.name === p.typing.author);
+  return `
+    <div class="msg assistant">
+      <div class="a-meta">
+        ${avatar(p.typing.author, assistant?.color ?? "#1c1c20", "avatar-xs")}
+        <strong>${esc(p.typing.author)}</strong>
+        <span class="sep">·</span><span>正在想…</span>
+      </div>
+      <div class="typing"><i></i><i></i><i></i></div>
+    </div>`;
+}
+
+function emptyChatHtml(p) {
+  if (!p.assistants.length) {
+    return `
+      <div class="empty">
+        <div class="art">${ico("spark", "ico-lg")}</div>
+        <div class="big">先接一位助手</div>
+        <p>接进来之后，把要做的事说一句，它会一步步做给你看。</p>
+      </div>`;
+  }
+  return `
+    <div class="empty">
+      <div class="art">${ico("pen", "ico-lg")}</div>
+      <div class="big">这里还很安静</div>
+      <p>说一句就行，比如「把资料过一遍」。它会在这一页回你，遇到要拿主意的事会列选项。</p>
+    </div>`;
+}
+
+const QUICK = ["把资料过一遍", "拆一下要做的事", "先给我一个提纲"];
+
+function renderChat() {
+  const p = project();
+  const messages = p.messages.filter((m) => m.channel === state.channel);
+  const pending = state.channel === "collab" ? openQuestions(p) : [];
+  const lastIsHuman = messages.length && messages[messages.length - 1].role === "human";
+  const showQuick = state.channel === "collab" && p.assistants.length && (!messages.length || lastIsHuman);
+
+  el.main.innerHTML = `
+    <div class="chat">
+      <div class="messages" id="messages">
+        ${messages.length ? messages.map((m) => messageHtml(m, p)).join("") : emptyChatHtml(p)}
+        ${typingHtml(p)}
+      </div>
+      <div class="composer-wrap">
+        ${
+          pending.length
+            ? `<div class="wait-chip"><button data-action="goto-question" data-message="${pending[0].id}">${ico("question", "ico-sm")}${pending.length} 件等你：上去点「就按这个」↓</button></div>`
+            : ""
+        }
+        ${
+          showQuick
+            ? `<div class="quick">${QUICK.map((text) => `<button data-action="quick" data-text="${esc(text)}">${esc(text)}</button>`).join("")}</div>`
+            : ""
+        }
+        <div class="composer">
+          <textarea id="composer" rows="2" placeholder="${
+            state.channel === "collab" ? "说说要做什么，比如「把资料过一遍」" : "和同事说点什么…"
+          }"></textarea>
+          <div class="tools">
+            <button class="tool" data-action="add-file">${ico("upload", "ico-sm")}上传资料</button>
+            <button class="tool ${p.askBeforeRun === false ? "" : "on"}" data-action="toggle-ask">${ico("question", "ico-sm")}跑前先问：${p.askBeforeRun === false ? "关" : "开"}</button>
+            <button class="send" data-action="send" title="发送">${ico("send")}</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  bindComposer("#composer", "draft", send);
+  settleMessages();
+}
+
+function bindComposer(selector, draftKey, onSend) {
+  const box = $(selector);
+  if (!box) return;
+  box.value = state[draftKey];
+  autoGrow(box);
+  const sendBtn = box.parentElement.querySelector(".send");
+  const sync = () => {
+    state[draftKey] = box.value;
+    autoGrow(box);
+    sendBtn?.classList.toggle("ready", box.value.trim().length > 0);
+  };
+  sync();
+  box.addEventListener("input", sync);
+  box.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      onSend();
+    }
+  });
+}
+
+function autoGrow(box) {
+  box.style.height = "auto";
+  box.style.height = `${Math.min(box.scrollHeight, 120)}px`;
+}
+
+function settleMessages() {
+  const list = $("#messages");
+  if (!list) return;
+  list.classList.remove("short");
+  if (list.scrollHeight <= list.clientHeight + 2) list.classList.add("short");
+  if (state.stickBottom) list.scrollTop = list.scrollHeight;
+  list.addEventListener("scroll", () => {
+    state.stickBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+  });
+}
+
+/* ---------- 中栏：首页 ---------- */
+
+const SCENES = [
+  { label: "调研报告", hint: "帮我把资料理清楚，月底前交一份调研报告" },
+  { label: "竞赛材料", hint: "帮我按评审要点列一份提纲，再配图" },
+  { label: "数据分析", hint: "帮我把这批数据做成能看的结论" },
+  { label: "课程作业", hint: "帮我查资料、列结构、写初稿" },
+  { label: "团队内测", hint: "找 5 位同学试用，收一轮真实反馈" },
+];
+
+function renderHome() {
+  el.main.innerHTML = `
+    <div class="home">
+      <h2>想做哪件事？</h2>
+      <p class="sub">写一句话就能开始；资料可以直接拖进来，助手会一步步做给你看。</p>
+      <div class="composer">
+        <textarea id="homeInput" rows="3" placeholder="例如：帮我把白洋淀的水质资料理清楚，月底前交一份报告"></textarea>
+        <div class="tools">
+          <button class="tool" data-action="add-file">${ico("upload", "ico-sm")}上传资料</button>
+          <button class="send" data-action="create-project" title="开始">${ico("send")}</button>
+        </div>
+      </div>
+      <div class="scenes">
+        ${SCENES.map((scene) => `<button class="scene" data-action="scene" data-text="${esc(scene.hint)}">${esc(scene.label)}</button>`).join("")}
+      </div>
+      <p class="fine">选一个场景也行，不选也能直接说。<br />建好之后，助手、步骤和资料都放在右边，随时能看它做到哪了。</p>
+    </div>`;
+
+  bindComposer("#homeInput", "homeDraft", createProject);
+}
+
+/* ---------- 右栏 ---------- */
+
+function stepMark(task) {
+  if (task.state === "done") return `<span class="mark"><span class="check-dot">${ico("check")}</span></span>`;
+  if (task.state === "running") return `<span class="mark"><span class="spinner"></span></span>`;
+  return `<span class="mark"><span class="todo"></span></span>`;
+}
+
+const STATE_TEXT = { done: "已完成", running: "进行中", todo: "待做" };
+
+function renderSteps(p) {
+  const done = p.tasks.filter((t) => t.state === "done").length;
+  const running = p.tasks.filter((t) => t.state === "running").length;
+
+  const steps = p.tasks.length
+    ? p.tasks
+        .map(
+          (task) => `
+        <div class="step ${task.state}">
+          ${stepMark(task)}
+          <div class="txt">
+            <div class="head" data-action="toggle-task" data-task="${task.id}">
+              <span>${esc(task.title)}</span>
+              <span class="state">· ${STATE_TEXT[task.state] ?? ""}</span>
+              ${ico("chevron")}
+            </div>
+            ${task.note ? `<div class="note">${esc(task.note)}</div>` : ""}
+            <div class="owner">${esc(task.owner)}</div>
+          </div>
+        </div>`,
+        )
+        .join("")
+    : `<div class="empty"><div class="art">${ico("task", "ico-lg")}</div><div class="big">还没有步骤</div><p>在群里说一句要做的事，助手会自己拆成步骤。</p></div>`;
+
+  el.rail.innerHTML = `
+    <div class="rail-tabs">
+      <button class="on" data-rail="steps">步骤</button>
+      <button data-rail="files">资料</button>
+      <button data-rail="members">成员</button>
+    </div>
+    <div class="rail-body">
+      <div class="rail-h">
+        <h3>步骤</h3>
+        <span>${done}/${p.tasks.length} 完成</span>
+        <button class="btn btn-ghost btn-sm" data-action="add-task">${ico("plus", "ico-sm")}加一步</button>
+      </div>
+      ${
+        running
+          ? `<div class="running-banner"><span class="spinner"></span><span>有 ${running} 个步骤正在进行</span></div>`
+          : ""
+      }
+      ${steps}
+    </div>`;
+}
+
+function renderFiles(p) {
+  const rows = p.files.length
+    ? p.files
+        .map(
+          (file) => `
+        <div class="file-row">
+          <span class="fi">${ico("file")}</span>
+          <div class="who">
+            <strong title="${esc(file.name)}">${esc(file.name)}</strong>
+            <span>${esc(file.by)} · ${timeLabel(file.at)} · ${esc(file.size)}</span>
+          </div>
+        </div>`,
+        )
+        .join("")
+    : `<div class="empty"><div class="art">${ico("folder", "ico-lg")}</div><div class="big">资料区是空的</div><p>把报告、表格、访谈记录放进来，助手才有东西可看。</p></div>`;
+
+  el.rail.innerHTML = `
+    <div class="rail-tabs">
+      <button data-rail="steps">步骤</button>
+      <button class="on" data-rail="files">资料</button>
+      <button data-rail="members">成员</button>
+    </div>
+    <div class="rail-body">
+      <div class="rail-h">
+        <h3>资料</h3>
+        <span>${p.files.length} 份</span>
+        <button class="btn btn-ghost btn-sm" data-action="add-file">${ico("plus", "ico-sm")}添加</button>
+      </div>
+      ${rows}
+      <div class="dropzone">${ico("upload")}<span>把文件拖到这里，助手读得到里面的内容（预览版先登记名字）</span></div>
+    </div>`;
+}
+
+function renderMembers(p) {
+  const humans = p.members
+    .map(
+      (m) => `
+      <div class="member-row">
+        ${avatar(m.name, m.color)}
+        <div class="who"><strong>${esc(m.name)}</strong><span>${esc(m.role)}</span></div>
+        <span class="chip">人</span>
+      </div>`,
+    )
+    .join("");
+
+  const bots = p.assistants
+    .map(
+      (a) => `
+      <div class="assistant-row">
+        ${avatar(a.name, a.color)}
+        <div class="who">
+          <strong>${esc(a.name)}</strong><em>${esc(a.role)}</em>
+          <span>${esc(a.note ?? "")} · 由 ${esc(a.owner)} 的账号运行</span>
+        </div>
+        <i class="live ${a.status === "ready" ? "on" : ""}"></i>
+      </div>`,
+    )
+    .join("");
+
+  el.rail.innerHTML = `
+    <div class="rail-tabs">
+      <button data-rail="steps">步骤</button>
+      <button data-rail="files">资料</button>
+      <button class="on" data-rail="members">成员</button>
+    </div>
+    <div class="rail-body">
+      <div class="rail-h">
+        <h3>成员</h3>
+        <span>${p.members.length} 人 · ${p.assistants.length} 位助手</span>
+        <button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
+      </div>
+      ${humans}
+      ${bots || `<div class="empty" style="padding:24px 8px"><div class="big">还没有助手</div><p>接一位进来，它就能在协作群里接活。</p></div>`}
+    </div>`;
+}
+
+function renderRail() {
+  const p = project();
+  if (!p) {
+    el.rail.innerHTML = `
+      <div class="rail-body">
+        <div class="empty" style="padding-top:60px">
+          <div class="art">${ico("target", "ico-lg")}</div>
+          <div class="big">开工之后这里会亮起来</div>
+          <p>助手每做完一步，都会在右边留下一句结论。哪一步在做、哪一步要你拍板，一眼能看清。</p>
+        </div>
+      </div>`;
+    return;
+  }
+  if (state.railTab === "files") renderFiles(p);
+  else if (state.railTab === "members") renderMembers(p);
+  else renderSteps(p);
+}
+
+/* ---------- 总渲染 ---------- */
+
+function render() {
+  renderSidebar();
+  renderTopbar();
+  if (project()) renderChat();
+  else renderHome();
+  renderRail();
+}
+
+/* ---------- 交互 ---------- */
+
+async function send() {
+  const p = project();
+  const box = $("#composer");
+  if (!p || !box) return;
+  const text = box.value.trim();
+  if (!text) return;
+  state.draft = "";
+  state.stickBottom = true;
+  try {
+    await api(`/api/projects/${p.id}/messages`, { method: "POST", body: { text, channel: state.channel } });
+    await loadState();
+    $("#composer")?.focus();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function createProject() {
+  const box = $("#homeInput");
+  const sentence = box?.value.trim() ?? "";
+  if (!sentence) return toast("先写一句你想做的事");
+  try {
+    const { project: created } = await api("/api/projects", { method: "POST", body: { sentence } });
+    state.homeDraft = "";
+    state.activeId = created.id;
+    state.channel = "collab";
+    state.stickBottom = true;
+    await loadState();
+    toast("项目建好了");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function answer(messageId, optionId) {
+  const p = project();
+  if (!p || !optionId) return toast("先点一个选项");
+  state.stickBottom = true;
+  try {
+    await api(`/api/projects/${p.id}/answers`, { method: "POST", body: { messageId, optionId } });
+    delete state.picks[messageId];
+    await loadState();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function messageAction(kind, messageId) {
+  const p = project();
+  if (!p) return;
+  try {
+    await api(`/api/projects/${p.id}/messages/${messageId}/${kind}`, { method: "POST", body: {} });
+    await loadState();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function toggleTask(taskId) {
+  const task = project()?.tasks.find((t) => t.id === taskId);
+  if (!task) return;
+  try {
+    await api(`/api/tasks/${taskId}`, { method: "PATCH", body: { done: task.state !== "done" } });
+    await loadState();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+/* ---------- 弹窗 ---------- */
+
+function openModal(title, html) {
+  el.modalTitle.textContent = title;
+  el.modalBody.innerHTML = html;
+  el.modal.hidden = false;
+}
+
+function closeModal() {
+  el.modal.hidden = true;
+  el.modalBody.innerHTML = "";
+}
+
+function addTaskModal() {
+  openModal(
+    "加一步",
+    `
+    <div class="field">
+      <label>这一步要做什么</label>
+      <input id="taskTitle" placeholder="例如：整理访谈记录" autocomplete="off" />
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="create-task">加上</button>
+    </div>`,
+  );
+  setTimeout(() => $("#taskTitle")?.focus(), 30);
+}
+
+function addFileModal() {
+  openModal(
+    "添加资料",
+    `
+    <div class="field">
+      <label>资料名</label>
+      <input id="fileName" placeholder="例如：淀区水质监测_2025.xlsx" autocomplete="off" />
+      <div class="hint">预览版先登记名字；正式版可以直接把文件拖进来。</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="create-file">放进去</button>
+    </div>`,
+  );
+  setTimeout(() => $("#fileName")?.focus(), 30);
+}
+
+const STATUS_MAP = {
+  configured: { text: "可以直接用", tone: "ok", can: true, desc: "已经在这台电脑上，接进来就能干活" },
+  needs_login: { text: "要先去登录", tone: "warn", can: false, desc: "用之前得在它自己的窗口里登录一次" },
+  needs_license: { text: "要单位授权", tone: "warn", can: false, desc: "需要你们单位开通授权" },
+  needs_install: { text: "还没装", tone: "", can: false, desc: "还没装，接的时候会帮你装上" },
+  not_acp: { text: "这个版本不行", tone: "", can: false, desc: "它只能自己开窗口，没法在这里接" },
+  not_found: { text: "这台电脑没有", tone: "", can: false, desc: "这台电脑上没找到它" },
+  unknown: { text: "待确认", tone: "", can: false, desc: "暂时看不出能不能用" },
+};
+
+const AGENT_NAMES = { buddycn: "CodeBuddy 桌面版" };
+
+function assistantModal() {
+  openModal(
+    "接入助手",
+    `
+    <div id="scanBox"><p class="modal-note">正在看看这台电脑上有哪些助手…</p></div>
+    <div class="modal-note">预览版里，接入后先以演示身份出现在项目里，真正的对话连接在下一步接上。</div>
+    <div class="modal-actions" style="justify-content:space-between;margin-top:14px">
+      <button class="btn btn-ghost btn-sm" data-action="manual-assistant">手动添加</button>
+      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+    </div>`,
+  );
+
+  api("/api/agents/scan")
+    .then((result) => {
+      const box = $("#scanBox");
+      if (!box) return;
+      const items = result.items ?? [];
+      box.innerHTML = items.length
+        ? items
+            .map((item) => {
+              const meta = STATUS_MAP[item.status] ?? STATUS_MAP.unknown;
+              return `
+                <div class="agent-row">
+                  <div class="who">
+                    <strong>${esc(AGENT_NAMES[item.name] ?? item.name)}<span class="badge ${meta.tone}">${meta.text}</span></strong>
+                    <span>${esc(meta.desc)}</span>
+                  </div>
+                  ${
+                    meta.can
+                      ? `<button class="btn btn-ghost btn-sm" data-action="use-agent" data-name="${esc(item.name)}" data-id="${esc(item.instanceId ?? "")}">接入</button>`
+                      : ""
+                  }
+                </div>`;
+            })
+            .join("")
+        : `<p class="modal-note">没有扫到可用的助手，可以点下面的「手动添加」。</p>`;
+    })
+    .catch(() => {
+      const box = $("#scanBox");
+      if (box) box.innerHTML = `<p class="modal-note">这次没扫成功，可以先手动添加。</p>`;
+    });
+}
+
+function manualAssistantModal() {
+  openModal(
+    "手动添加助手",
+    `
+    <div class="field">
+      <label>给它起个名字</label>
+      <input id="asName" placeholder="例如：小淀" autocomplete="off" />
+    </div>
+    <div class="field">
+      <label>它负责什么</label>
+      <input id="asRole" placeholder="例如：资料助手" autocomplete="off" />
+      <div class="hint">名字短一点好叫，比如「小淀」「小舟」。</div>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="create-assistant">接入</button>
+    </div>`,
+  );
+  setTimeout(() => $("#asName")?.focus(), 30);
+}
+
+async function useAgent(name, instanceId = "") {
+  const p = project();
+  if (!p) return toast("先选一个项目");
+  try {
+    await api(`/api/projects/${p.id}/assistants`, {
+      method: "POST",
+      body: { name, role: "协作助手", instanceId },
+    });
+    closeModal();
+    await loadState();
+    toast(`${name} 已加入项目`);
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+/* ---------- 事件 ---------- */
+
+document.addEventListener("click", async (event) => {
+  const target = event.target.closest("[data-action], [data-project], [data-channel], [data-rail], [data-filter]");
+  if (!target) {
+    if (event.target === el.modal) closeModal();
+    return;
+  }
+
+  const projectId = target.dataset.project;
+  if (projectId) {
+    state.activeId = projectId;
+    state.stickBottom = true;
+    render();
+    return;
+  }
+
+  if (target.dataset.channel) {
+    state.channel = target.dataset.channel;
+    state.stickBottom = true;
+    render();
+    return;
+  }
+
+  if (target.dataset.rail) {
+    state.railTab = target.dataset.rail;
+    renderRail();
+    return;
+  }
+
+  if (target.dataset.filter) {
+    state.filter = target.dataset.filter;
+    renderSidebar();
+    return;
+  }
+
+  const action = target.dataset.action;
+  if (!action) return;
+
+  if (action === "home") {
+    state.activeId = null;
+    state.filter = "all";
+    render();
+    return;
+  }
+  if (action === "close-modal") return closeModal();
+  if (action === "add-assistant") return assistantModal();
+  if (action === "manual-assistant") return manualAssistantModal();
+  if (action === "add-task") return addTaskModal();
+  if (action === "add-file") return addFileModal();
+  if (action === "send") return send();
+  if (action === "create-project") return createProject();
+  if (action === "logs") return toast("预览版还没有日志视图");
+  if (action === "compare") return toast("预览版还没有对比视图");
+
+  if (action === "pick") {
+    state.picks[target.dataset.message] = target.dataset.option;
+    render();
+    return;
+  }
+
+  if (action === "confirm") return answer(target.dataset.message, target.dataset.option);
+  if (action === "stop") return messageAction("stop", target.dataset.message);
+  if (action === "revert") return messageAction("revert", target.dataset.message);
+  if (action === "toggle-task") return toggleTask(target.dataset.task);
+  if (action === "use-agent") return useAgent(target.dataset.name, target.dataset.id ?? "");
+
+  if (action === "login-help") {
+    openModal(
+      "让它可以在这里接活",
+      `<p class="modal-note">这是一位本机助手，第一次用要在它自己的窗口里登录一次。</p>
+       <div class="guide-list">
+         <div><b>1</b><span>打开 CodeBuddy Code 的窗口</span></div>
+         <div><b>2</b><span>用微信、iOA 或 GitHub 登录一次</span></div>
+         <div><b>3</b><span>回到这里再发一句话，它就会真的开始做</span></div>
+       </div>`,
+    );
+    return;
+  }
+
+  if (action === "quick" || action === "scene") {
+    const text = target.dataset.text ?? "";
+    if (action === "scene") {
+      state.homeDraft = text;
+      renderHome();
+      $("#homeInput")?.focus();
+      return;
+    }
+    state.draft = text;
+    return send();
+  }
+
+  if (action === "goto-question") {
+    const node = document.querySelector(`[data-action="pick"][data-message="${target.dataset.message}"]`);
+    node?.closest(".card")?.scrollIntoView({ block: "center", behavior: "smooth" });
+    return;
+  }
+
+  if (action === "toggle-ask") {
+    const p = project();
+    if (!p) return;
+    try {
+      await api(`/api/projects/${p.id}/settings`, { method: "PATCH", body: { askBeforeRun: p.askBeforeRun === false } });
+      await loadState();
+      toast(p.askBeforeRun === false ? "已打开：助手会先问你" : "已关闭：助手自己往下做");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
+  if (action === "create-task") {
+    const title = $("#taskTitle")?.value.trim();
+    const p = project();
+    if (!title || !p) return toast("写上这一步要做什么");
+    try {
+      await api(`/api/projects/${p.id}/tasks`, { method: "POST", body: { title } });
+      closeModal();
+      state.railTab = "steps";
+      await loadState();
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
+  if (action === "create-file") {
+    const name = $("#fileName")?.value.trim();
+    const p = project();
+    if (!name || !p) return toast("写上资料名");
+    try {
+      await api(`/api/projects/${p.id}/files`, { method: "POST", body: { name } });
+      closeModal();
+      state.railTab = "files";
+      await loadState();
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
+  if (action === "create-assistant") {
+    const name = $("#asName")?.value.trim();
+    const role = $("#asRole")?.value.trim() || "协作助手";
+    const p = project();
+    if (!name || !p) return toast("先起个名字");
+    try {
+      await api(`/api/projects/${p.id}/assistants`, { method: "POST", body: { name, role } });
+      closeModal();
+      state.railTab = "members";
+      await loadState();
+      toast(`${name} 已加入项目`);
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
+  if (action === "reset") {
+    try {
+      await api("/api/reset", { method: "POST", body: {} });
+      state.activeId = null;
+      state.picks = {};
+      state.seen = new Set();
+      await loadState();
+      toast("已恢复示例数据");
+    } catch (error) {
+      toast(error.message);
+    }
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !el.modal.hidden) closeModal();
+});
+
+window.addEventListener("resize", () => {
+  const list = $("#messages");
+  if (!list) return;
+  list.classList.remove("short");
+  if (list.scrollHeight <= list.clientHeight + 2) list.classList.add("short");
+});
+
+/* ---------- 实时 ---------- */
+
+function connectEvents() {
+  const source = new EventSource("/api/events");
+  source.onmessage = (event) => {
+    try {
+      const payload = JSON.parse(event.data);
+      if (payload.type === "state") loadState().catch(() => {});
+    } catch {
+      /* 忽略脏消息 */
+    }
+  };
+  source.onerror = () => {
+    source.close();
+    setTimeout(connectEvents, 3000);
+  };
+}
+
+loadState()
+  .then(() => {
+    const first = state.data?.projects?.[0];
+    if (first) state.activeId = first.id;
+    render();
+    connectEvents();
+    setInterval(() => {
+      if (!document.hidden) loadState().catch(() => {});
+    }, 15_000);
+  })
+  .catch(() => {
+    el.main.innerHTML = `<div class="empty"><div class="big">连不上服务</div><p>确认服务已经启动，然后刷新这一页。</p></div>`;
+  });
