@@ -653,6 +653,76 @@ html[data-theme="dark"] .tz-form-status.bad {
   margin: 8px 0;
 }
 
+/* 主机模式 */
+.tz-host-badge {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--faint);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.tz-host-badge[data-mode="cloud"] {
+  border-color: rgba(47, 111, 94, 0.5);
+  color: #2f6f5e;
+}
+
+.tz-host-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+  margin: 12px 0 4px;
+}
+
+.tz-host-grid div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tz-host-grid span {
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.tz-host-grid strong {
+  overflow: hidden;
+  font-size: 12.5px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tz-host-option {
+  margin: 10px 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.tz-host-option strong {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 12.5px;
+}
+
+.tz-host-option p {
+  margin: 0;
+  color: var(--faint);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+@media (max-width: 720px) {
+  .tz-host-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .tz-path-row code {
   flex: 1;
   min-width: 0;

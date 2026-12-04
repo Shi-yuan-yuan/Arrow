@@ -27,6 +27,7 @@ const state = {
   handoffTo: "",
   annOpen: false, // 公告编辑器默认收起，点「发布公告」才展开
   identityOpen: false, // 侧栏底部的身份卡
+  events: null, // EventSource 实例，重新登录时先关掉旧的
   seenSent: 0, // 上次上报「看过了」的时间，避免反复请求
 };
 
@@ -141,6 +142,7 @@ async function loadState() {
   state.data = data;
   if (state.activeId && !data.projects.some((p) => p.id === state.activeId)) state.activeId = null;
   render();
+  syncAuthGate();
   // 局域网里没认过身份的访问，先请他用配对码加入，不要默认成「我」。
   if (data.needsJoin && $("#joinGate")?.hidden) openJoinGate(joinCodeFromUrl());
   if (typing) {
@@ -273,7 +275,8 @@ function identityPopHtml() {
       <div class="ip-line">${esc(net.machine ?? "本机")} · 端口 ${esc(net.port ?? "")}</div>
       ${urls.length ? urls.map((u) => `<div class="ip-line mono">${esc(u)}</div>`).join("") : `<div class="ip-line">只在本机可访问</div>`}
       <div class="ip-actions">
-        <button class="btn btn-ghost btn-sm" data-action="invite">邀请同事</button>
+        ${state.data?.host?.pairing === false ? "" : `<button class="btn btn-ghost btn-sm" data-action="invite">邀请同事</button>`}
+        ${state.data?.auth?.account ? `<button class="btn btn-ghost btn-sm" data-action="logout">退出登录</button>` : ""}
         <button class="btn btn-ghost btn-sm" data-action="identity-close">收起</button>
       </div>
     </div>`;
@@ -333,7 +336,7 @@ function renderTopbar() {
         <button class="icon-btn" data-action="toggle-theme" title="切换深浅色" aria-label="切换深浅色">${ico("theme")}</button>
         ${state.railCollapsed ? `<button class="icon-btn" data-action="toggle-rail" title="展开项目配置" aria-label="展开项目配置">${ico("panel")}</button>` : ""}
         <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button>
-        <button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请成员</button>
+        ${state.data?.host?.pairing === false ? "" : `<button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请成员</button>`}
       </div>
     </div>
     <nav class="view-tabs">
@@ -2727,6 +2730,19 @@ document.addEventListener("click", async (event) => {
     closeJoinGate();
     return;
   }
+  if (action === "login-switch") {
+    setAuthMode(authMode === "login" ? "register" : "login");
+    return;
+  }
+  if (action === "logout") {
+    try {
+      await api("/api/auth/logout", { method: "POST", body: {} });
+    } catch {
+      /* 没登录也当退出成功 */
+    }
+    location.reload();
+    return;
+  }
   if (action === "identity") {
     state.identityOpen = !state.identityOpen;
     renderSidebar();
@@ -2864,7 +2880,9 @@ window.addEventListener("resize", () => {
 /* ---------- 实时 ---------- */
 
 function connectEvents() {
+  state.events?.close?.();
   const source = new EventSource("/api/events");
+  state.events = source;
   source.onmessage = (event) => {
     try {
       const payload = JSON.parse(event.data);
@@ -2880,7 +2898,9 @@ function connectEvents() {
   };
   source.onerror = () => {
     source.close();
-    setTimeout(connectEvents, 3000);
+    if (state.events === source) state.events = null;
+    // 没登录时别反复重连，登录成功后 connectEvents 会重新建立。
+    if (!state.data?.needsLogin) setTimeout(connectEvents, 3000);
   };
 }
 
@@ -2922,6 +2942,58 @@ $("#joinForm")?.addEventListener("submit", async (event) => {
   } catch (err) {
     error.textContent = err.message;
     error.hidden = false;
+  } finally {
+    if (button) button.disabled = false;
+  }
+});
+
+/* ---------- 登录 / 注册 ---------- */
+
+let authMode = "login";
+
+function syncAuthGate() {
+  const gate = $("#loginGate");
+  if (!gate) return;
+  const needs = Boolean(state.data?.needsLogin);
+  gate.hidden = !needs;
+  if (needs) setTimeout(() => $("#loginEmail")?.focus(), 60);
+}
+
+function setAuthMode(mode) {
+  authMode = mode === "register" ? "register" : "login";
+  const register = authMode === "register";
+  if ($("#loginTitle")) $("#loginTitle").textContent = register ? "注册账号" : "登录协作台";
+  if ($("#loginNameField")) $("#loginNameField").hidden = !register;
+  if ($("#loginPassword")) $("#loginPassword").autocomplete = register ? "new-password" : "current-password";
+  if ($("#loginSubmit")) $("#loginSubmit").textContent = register ? "注册并进入" : "登录";
+  const switcher = $('[data-action="login-switch"]');
+  if (switcher) switcher.textContent = register ? "已有账号？去登录" : "还没有账号？注册一个";
+  if ($("#loginErr")) $("#loginErr").hidden = true;
+}
+
+$("#loginForm")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const error = $("#loginErr");
+  const button = $("#loginSubmit");
+  if (error) error.hidden = true;
+  if (button) button.disabled = true;
+  try {
+    const body = {
+      email: $("#loginEmail").value.trim(),
+      password: $("#loginPassword").value,
+      ...(authMode === "register" ? { name: $("#loginName").value.trim() } : {}),
+    };
+    await api(authMode === "register" ? "/api/auth/register" : "/api/auth/login", { method: "POST", body });
+    if ($("#loginGate")) $("#loginGate").hidden = true;
+    await loadState();
+    render();
+    connectEvents();
+    toast(`欢迎，${state.data?.me?.name ?? ""}`);
+  } catch (err) {
+    if (error) {
+      error.textContent = err.message;
+      error.hidden = false;
+    }
   } finally {
     if (button) button.disabled = false;
   }

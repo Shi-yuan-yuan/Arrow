@@ -178,6 +178,7 @@ function settingsMarkup() {
           <button data-tz-tab="models">模型</button>
           <button data-tz-tab="agent">Agent</button>
           <button data-tz-tab="storage">存储</button>
+          <button data-tz-tab="host">主机</button>
           <button data-tz-tab="notify">通知</button>
           <button data-tz-tab="about">关于</button>
         </nav>
@@ -254,6 +255,7 @@ function settingsMarkup() {
                 <label><input type="checkbox" data-tz-adv="protocol" />自定义协议</label>
                 <label><input type="checkbox" data-tz-adv="responses" />OpenAI Responses API</label>
               </div>
+              <p class="tz-set-desc">工具调用可列目录、读文件、写文件（限定项目工作目录）；思考模式按 reasoning_effort 传；图片输入和自定义协议暂时只做记录。</p>
               <div class="tz-form-grid">
                 <label class="tz-form-field">输入上限
                   <select data-tz-model-field="inputLimit">
@@ -317,6 +319,41 @@ function settingsMarkup() {
               <button class="btn btn-dark btn-sm" data-tz-workspace-save>更改</button>
             </div>
             <div class="tz-form-status" id="tz-storage-status" hidden></div>
+          </div>
+        </section>
+
+        <section class="tz-set-pane" data-tz-pane="host" hidden>
+          <div class="tz-set-section">
+            <p class="tz-set-label">当前主机</p>
+            <div class="tz-row">
+              <div class="tz-row-copy">
+                <strong id="tz-host-mode">读取中…</strong>
+                <small id="tz-host-detail">正在检查运行模式</small>
+              </div>
+              <span class="tz-host-badge" id="tz-host-badge">—</span>
+            </div>
+            <div class="tz-host-grid">
+              <div><span>数据存放</span><strong id="tz-host-storage">—</strong></div>
+              <div><span>登录要求</span><strong id="tz-host-auth">—</strong></div>
+              <div><span>配对码</span><strong id="tz-host-pairing">—</strong></div>
+              <div><span>访问地址</span><strong id="tz-host-origin" class="mono">—</strong></div>
+            </div>
+            <div class="tz-path-row" id="tz-host-lan-row" hidden>
+              <code id="tz-host-lan">—</code>
+            </div>
+            <div class="tz-form-status" id="tz-host-status" hidden></div>
+          </div>
+          <div class="tz-set-section">
+            <p class="tz-set-label">两种主机</p>
+            <div class="tz-host-option">
+              <strong>本机 / 局域网主机</strong>
+              <p>服务跑在自己的电脑上，数据也在本机；同一局域网的人用配对码加入，不用注册账号。适合自己用或小团队现场协作。</p>
+            </div>
+            <div class="tz-host-option">
+              <strong>云端主机</strong>
+              <p>服务跑在云服务器，数据存云数据库；任何人用账号登录，关掉电脑也能访问。需要配置数据库与账号体系。</p>
+            </div>
+            <p class="tz-set-desc">切换方式：设置环境变量 <code>HOST_MODE=local</code> 或 <code>HOST_MODE=cloud</code> 后重启服务。云端模式还需 <code>SUPABASE_URL</code> 与 <code>SUPABASE_SERVICE_KEY</code>；本机模式不需要数据库，配对码只在本地生效。</p>
           </div>
         </section>
 
@@ -542,6 +579,47 @@ async function loadStorage() {
   }
 }
 
+async function loadHost() {
+  const mode = settingsEl?.querySelector("#tz-host-mode");
+  if (!mode) return;
+  try {
+    const data = await apiJson("/api/host");
+    const cloud = data.mode === "cloud";
+    mode.textContent = cloud ? "云端主机" : "本机 / 局域网主机";
+    const badge = settingsEl.querySelector("#tz-host-badge");
+    if (badge) {
+      badge.textContent = cloud ? "cloud" : "local";
+      badge.dataset.mode = data.mode;
+    }
+    settingsEl.querySelector("#tz-host-detail").textContent = cloud
+      ? "别人用账号登录访问，关掉这台电脑也能用"
+      : "只在这台电脑或同一局域网内可用，用配对码加入";
+    settingsEl.querySelector("#tz-host-storage").textContent = data.storage === "supabase" ? "云端 Postgres" : "本地 db.json";
+    settingsEl.querySelector("#tz-host-auth").textContent = data.authRequired ? "必须登录" : "可不登录";
+    settingsEl.querySelector("#tz-host-pairing").textContent = data.pairing ? "启用" : "停用";
+    settingsEl.querySelector("#tz-host-origin").textContent = data.origin || "—";
+    const lan = settingsEl.querySelector("#tz-host-lan");
+    const lanRow = settingsEl.querySelector("#tz-host-lan-row");
+    if (lan && lanRow) {
+      const urls = data.lanUrls ?? [];
+      lanRow.hidden = !urls.length;
+      lan.textContent = urls.join("   ");
+    }
+    const status = settingsEl.querySelector("#tz-host-status");
+    if (status) {
+      const missingDb = cloud && data.storage === "file";
+      status.hidden = !missingDb;
+      status.className = "tz-form-status bad";
+      status.textContent = missingDb
+        ? "云端模式但还没配数据库：账号和数据在重启后会丢，请配置 SUPABASE_URL 与 SUPABASE_SERVICE_KEY。"
+        : "";
+    }
+  } catch (error) {
+    mode.textContent = "读取失败";
+    settingsEl.querySelector("#tz-host-detail").textContent = error.message;
+  }
+}
+
 async function openStorageDir(which) {
   try {
     await apiJson("/api/settings/storage/open", { method: "POST", body: JSON.stringify({ which }) });
@@ -653,6 +731,7 @@ function switchTab(id) {
   if (id === "agent") loadAgents();
   if (id === "models") loadCustomModels();
   if (id === "storage") loadStorage();
+  if (id === "host") loadHost();
 }
 
 async function loadAgents() {

@@ -10,6 +10,11 @@
   --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
 }
 
+/* .join-field 自己声明了 display，会盖掉 [hidden]，登录时“名字”一栏就藏不住 */
+.join-card [hidden] {
+  display: none !important;
+}
+
 /* 小字也要过 4.5:1；浅色主题原来的 faint 太淡了。 */
 html[data-theme="light"] {
   --muted: #6f6f77;

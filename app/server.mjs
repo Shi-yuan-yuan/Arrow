@@ -7,13 +7,15 @@ import * as NodeNet from "node:net";
 import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire as NodeCreateRequire } from "node:module";
+import { createStore } from "./storage.mjs";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
-const DATA_DIR = NodePath.join(APP_DIR, "data");
+// 部署到只读运行环境时用 DATA_DIR 指到临时目录；本地不设就还是 app/data。
+const DATA_DIR = process.env.DATA_DIR ? NodePath.resolve(process.env.DATA_DIR) : NodePath.join(APP_DIR, "data");
 const WORKSPACE_DIR = NodePath.join(DATA_DIR, "workspaces");
 const DB_FILE = process.env.DB_FILE ? NodePath.resolve(process.env.DB_FILE) : NodePath.join(DATA_DIR, "db.json");
 const ONECLICK_DIR = NodePath.resolve(APP_DIR, "../t3code-fork/docs/fork/config");
@@ -24,6 +26,17 @@ const T3_SETTINGS_FILE = NodePath.join(
   "settings.json",
 );
 const PORT = Number(process.env.PORT ?? 4930);
+// 主机模式：local = 自己电脑/局域网当主机（配对码加入，免登录）；
+// cloud = 云服务器（账号登录，数据走云端存储）。不显式指定时按环境自动判断。
+const CLOUD_STORAGE = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY);
+const HOST_MODE =
+  (process.env.HOST_MODE ?? "").toLowerCase() === "cloud" ||
+  (!process.env.HOST_MODE && (process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true" || CLOUD_STORAGE))
+    ? "cloud"
+    : "local";
+// 产品模式：必须登录才能调 API；本地/演示默认关闭，保持原来的免登录体验。
+const AUTH_REQUIRED =
+  HOST_MODE === "cloud" || process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true";
 // 默认监听全部网卡：同一个工作区可被局域网里的其他机器打开（跨机协同）。
 const HOST = process.env.HOST ?? "0.0.0.0";
 const MACHINE = (process.env.TZ_MACHINE ?? NodeOs.hostname() ?? "本机").slice(0, 24);
@@ -168,6 +181,7 @@ function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
     version: 6,
+    accounts: [],
     agents: defaultAgents(),
     llm: { model: DEFAULT_MODEL },
     models: { codebuddy: DEFAULT_MODEL },
@@ -313,9 +327,9 @@ function seed() {
   };
 }
 
-function load() {
+function migrateDb(raw) {
   try {
-    const raw = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
+    if (!raw || typeof raw !== "object") return null;
     if (raw.version === 3 || raw.version === 2) {
       raw.version = 4;
       raw.agents = defaultAgents();
@@ -399,29 +413,59 @@ function load() {
       raw.version = 6;
     }
     if (raw.version === 6) {
+      raw.accounts = Array.isArray(raw.accounts) ? raw.accounts : [];
       raw.net = raw.net?.code ? raw.net : { code: pairCode(), machine: MACHINE, at: Date.now() };
       raw.people = Array.isArray(raw.people) && raw.people.length ? raw.people : [{ ...raw.me, at: Date.now(), machine: MACHINE }];
       return raw;
     }
   } catch {
-    /* 走下面的初始化 */
+    return null;
   }
-  const fresh = seed();
-  fresh.acpSessions = {};
-  save(fresh);
-  return fresh;
+  return null;
 }
+
+const store = createStore({ dbFile: DB_FILE });
+let db = null;
 
 let saveTimer = null;
 function save(next = db) {
-  NodeFs.mkdirSync(DATA_DIR, { recursive: true });
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    NodeFs.writeFileSync(DB_FILE, JSON.stringify(next, null, 2), "utf8", () => {});
+    store.save(next).catch((error) => console.error("保存状态失败：", error?.message ?? error));
   }, 80);
 }
 
-let db = load();
+async function bootstrap() {
+  let raw = null;
+  try {
+    raw = await store.load();
+  } catch (error) {
+    // 云端读失败时直接退出，避免用空数据覆盖线上状态。
+    if (store.mode !== "file") throw error;
+    console.error("读取状态失败：", error?.message ?? error);
+  }
+  db = migrateDb(raw);
+  if (!db) {
+    db = seed();
+    db.acpSessions = {};
+    await store.save(db);
+  }
+  if (store.mode !== "file") console.log(`状态存储: ${store.mode}`);
+  server.listen(PORT, HOST, () => {
+    console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
+    const urls = lanUrls();
+    if (urls.length) {
+      console.log(`同一局域网的其他机器可打开: ${urls.join("  ")}`);
+      console.log(`配对码: ${db.net?.code ?? "—"}`);
+    }
+    console.log(`数据文件: ${DB_FILE}`);
+    // 开机顺手扫一遍，用户打开 Agent 设置时就不用等子进程。
+    scanAgents(true).catch(() => {});
+    if (process.argv.includes("--open") && process.platform === "win32") {
+      NodeChildProcess.exec(`start "" "http://localhost:${PORT}"`, { shell: "cmd.exe" });
+    }
+  });
+}
 
 // ---------- 身份与跨机 ----------
 
@@ -458,9 +502,87 @@ function lanUrls() {
   return out;
 }
 
-// 谁来访问就算谁：带 cookie 的按 cookie；本机第一次来的先当成「我」；
+// ---------- 账号与会话 ----------
+
+function authSecret() {
+  if (!db.authSecret) {
+    db.authSecret = randomBytes(24).toString("hex");
+    save();
+  }
+  return db.authSecret;
+}
+
+function accountCookieValue(account) {
+  const payload = Buffer.from(
+    JSON.stringify({ id: account.id, exp: Date.now() + 30 * 24 * 60 * 60_000 }),
+  ).toString("base64url");
+  const signature = createHmac("sha256", authSecret()).update(payload).digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+function accountFromCookie(req) {
+  const raw = readCookies(req).tz_auth;
+  if (!raw) return null;
+  const [payload, signature] = raw.split(".");
+  if (!payload || !signature) return null;
+  const expected = createHmac("sha256", authSecret()).update(payload).digest("base64url");
+  const given = Buffer.from(signature);
+  const want = Buffer.from(expected);
+  if (given.length !== want.length || !timingSafeEqual(given, want)) return null;
+  let data = null;
+  try {
+    data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!data?.id || !data?.exp || Date.now() > data.exp) return null;
+  return (db.accounts ?? []).find((item) => item.id === data.id) ?? null;
+}
+
+function accountView(account) {
+  if (!account) return null;
+  return {
+    id: account.id,
+    email: account.email,
+    name: account.name,
+    color: account.color ?? "#1c1c20",
+    createdAt: account.createdAt,
+  };
+}
+
+function setAuthCookie(res, account) {
+  const secure = process.env.COOKIE_SECURE === "1" ? "; Secure" : "";
+  res.setHeader(
+    "Set-Cookie",
+    `tz_auth=${encodeURIComponent(accountCookieValue(account))}; Path=/; Max-Age=${30 * 24 * 3600}; HttpOnly; SameSite=Lax${secure}`,
+  );
+}
+
+function clearAuthCookie(res) {
+  res.setHeader("Set-Cookie", "tz_auth=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax");
+}
+
+function hashPassword(password) {
+  const salt = randomBytes(16).toString("hex");
+  const hash = scryptSync(String(password), salt, 64).toString("hex");
+  return `scrypt$${salt}$${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const [scheme, salt, hash] = String(stored ?? "").split("$");
+  if (scheme !== "scrypt" || !salt || !hash) return false;
+  const actual = scryptSync(String(password), salt, 64);
+  const expected = Buffer.from(hash, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+// 谁来访问就算谁：登录账号优先；带 cookie 的按 cookie；本机第一次来的先当成「我」；
 // 局域网里没认过身份的，只能算访客，得先用配对码加入。
 function personOf(req) {
+  const account = accountFromCookie(req);
+  if (account) {
+    return { id: account.id, name: account.name, color: account.color ?? "#1c1c20", account: true };
+  }
   const id = readCookies(req).tz_pid;
   const found = (db.people ?? []).find((p) => p.id === id);
   if (found) return found;
@@ -1240,38 +1362,194 @@ function scheduleCodexReply(projectId, userText, assistant) {
 
 const customRuns = new Map();
 
-async function customChat(provider, model, messages, controller) {
-  const endpoint = chatEndpoint(provider.baseUrl);
-  if (!endpoint) throw new Error("还没填接口地址");
-  const timer = setTimeout(() => controller.abort(), 120_000);
-  try {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}),
+// 自定义模型能用的工具：只在自己的项目工作目录里读读写写，够它把活干完，又不会碰到别处。
+const CUSTOM_TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "list_files",
+      description: "列出项目工作目录里的文件，可传子目录",
+      parameters: { type: "object", properties: { subdir: { type: "string", description: "相对子目录，留空为根目录" } } },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "read_file",
+      description: "读取项目工作目录里的文本文件",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "write_file",
+      description: "把内容写入项目工作目录里的文件（覆盖原文件）",
+      parameters: {
+        type: "object",
+        properties: { path: { type: "string" }, content: { type: "string" } },
+        required: ["path", "content"],
       },
-      body: JSON.stringify({
-        model: model || provider.model,
-        messages,
+    },
+  },
+];
+
+function responsesEndpoint(baseUrl) {
+  const url = String(baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!url) return "";
+  if (/\/responses$/i.test(url)) return url;
+  if (/\/chat\/completions$/i.test(url)) return url.replace(/\/chat\/completions$/i, "/responses");
+  return `${url}/responses`;
+}
+
+async function postJson(url, headers, body, controller) {
+  if (!url) throw new Error("还没填接口地址");
+  const response = await fetch(url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+    signal: controller.signal,
+  });
+  const raw = await response.text();
+  let data = null;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    /* 非 JSON 响应 */
+  }
+  if (!response.ok) {
+    throw new Error(data?.error?.message ?? data?.message ?? raw.slice(0, 300) ?? `HTTP ${response.status}`);
+  }
+  return data;
+}
+
+function extractResponsesText(data) {
+  if (typeof data?.output_text === "string" && data.output_text.trim()) return data.output_text.trim();
+  const parts = [];
+  for (const item of data?.output ?? []) {
+    if (item?.type && item.type !== "message") continue;
+    for (const part of item?.content ?? []) if (part?.text) parts.push(part.text);
+  }
+  return parts.join("\n").trim();
+}
+
+// 输入上限：按 2 个字符≈1 token 粗算，从旧到新裁，至少留最后一条。
+function trimToInputLimit(messages, inputLimit) {
+  const limit = Number(inputLimit) || 0;
+  if (!limit) return messages;
+  let budget = limit * 2;
+  const kept = [];
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const size = String(messages[index].content ?? "").length;
+    if (kept.length && budget - size < 0) break;
+    budget -= size;
+    kept.unshift(messages[index]);
+  }
+  return kept;
+}
+
+function resolveInWorkspace(workspace, relativePath) {
+  if (!workspace) throw new Error("这个项目还没有工作目录");
+  const root = NodePath.resolve(workspace);
+  const target = NodePath.resolve(root, String(relativePath ?? ""));
+  if (target !== root && !target.startsWith(root + NodePath.sep)) throw new Error("路径不在项目工作目录里");
+  return target;
+}
+
+function runCustomTool(call, options = {}) {
+  const name = String(call?.function?.name ?? "");
+  let args = {};
+  try {
+    args = JSON.parse(call?.function?.arguments ?? "{}");
+  } catch {
+    /* 模型给了坏参数就按空对象处理 */
+  }
+  try {
+    if (name === "list_files") {
+      const dir = resolveInWorkspace(options.workspace, args.subdir ?? "");
+      if (!NodeFs.existsSync(dir)) return "（工作目录还没建，写文件时会自动创建）";
+      const entries = NodeFs.readdirSync(dir, { withFileTypes: true })
+        .slice(0, 80)
+        .map((entry) => `${entry.isDirectory() ? "[目录] " : ""}${entry.name}`);
+      options.onActivity?.(`列目录 ${NodePath.relative(options.workspace, dir) || "."}`);
+      return entries.join("\n") || "（空目录）";
+    }
+    if (name === "read_file") {
+      const file = resolveInWorkspace(options.workspace, args.path ?? "");
+      if (!NodeFs.existsSync(file)) return `文件不存在：${args.path ?? ""}`;
+      const stat = NodeFs.statSync(file);
+      if (stat.size > 200_000) return `文件太大（${Math.round(stat.size / 1024)} KB），先别整份读`;
+      const content = NodeFs.readFileSync(file, "utf8");
+      options.onActivity?.(`读文件 ${NodePath.basename(file)}`);
+      return content.length > 20_000 ? `${content.slice(0, 20_000)}\n…（后面还有内容，已截断）` : content;
+    }
+    if (name === "write_file") {
+      const file = resolveInWorkspace(options.workspace, args.path ?? "");
+      const content = String(args.content ?? "");
+      NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
+      NodeFs.writeFileSync(file, content);
+      const base = NodePath.basename(file);
+      const project = options.projectId ? findProject(options.projectId) : null;
+      if (project && base && !project.files.some((item) => item.name === base)) {
+        project.files.unshift({
+          id: uid("f"), name: base, by: options.agentName ?? "助手", at: now(),
+          size: content.length > 1024 ? `${Math.round(content.length / 1024)} KB` : `${content.length} B`,
+        });
+      }
+      options.onActivity?.(`写文件 ${base}`);
+      return `已写入 ${base}（${content.length} 字符）`;
+    }
+    return `没有这个工具：${name}`;
+  } catch (error) {
+    return `工具执行失败：${error?.message ?? error}`;
+  }
+}
+
+async function customChat(provider, model, messages, controller, options = {}) {
+  const advanced = provider?.advanced ?? {};
+  const endpoint = chatEndpoint(provider.baseUrl);
+  if (!endpoint && !advanced.responses) throw new Error("还没填接口地址");
+  const modelId = model || provider.model;
+  const maxTokens = Math.min(Number(provider.outputLimit) || 2048, 4096);
+  const headers = {
+    "content-type": "application/json",
+    ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}),
+  };
+  const timer = setTimeout(() => controller.abort(), 180_000);
+  try {
+    let convo = trimToInputLimit(messages, provider.inputLimit);
+    let lastText = "";
+    const rounds = advanced.tools && !advanced.responses ? 4 : 1;
+    for (let round = 0; round < rounds; round += 1) {
+      if (advanced.responses) {
+        const data = await postJson(responsesEndpoint(provider.baseUrl), headers, {
+          model: modelId,
+          input: convo.map((item) => ({ role: item.role, content: item.content })),
+          max_output_tokens: maxTokens,
+          ...(advanced.thinking ? { reasoning: { effort: "medium" } } : {}),
+        }, controller);
+        return extractResponsesText(data);
+      }
+      const data = await postJson(endpoint, headers, {
+        model: modelId,
+        messages: convo,
         temperature: 0.4,
-        max_tokens: Math.min(Number(provider.outputLimit) || 2048, 4096),
+        max_tokens: maxTokens,
         stream: false,
-      }),
-      signal: controller.signal,
-    });
-    const raw = await response.text();
-    let data = null;
-    try {
-      data = JSON.parse(raw);
-    } catch {
-      /* 非 JSON 响应 */
+        ...(advanced.thinking ? { reasoning_effort: "medium" } : {}),
+        ...(advanced.tools ? { tools: CUSTOM_TOOLS, tool_choice: "auto" } : {}),
+      }, controller);
+      const message = data?.choices?.[0]?.message ?? {};
+      lastText = String(message.content ?? "").trim();
+      const calls = Array.isArray(message.tool_calls) ? message.tool_calls.slice(0, 4) : [];
+      if (!advanced.tools || !calls.length) return lastText;
+      convo = [
+        ...convo,
+        { role: "assistant", content: message.content ?? "", tool_calls: calls },
+        ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: runCustomTool(call, options) })),
+      ];
     }
-    if (!response.ok) {
-      throw new Error(data?.error?.message ?? data?.message ?? raw.slice(0, 300) ?? `HTTP ${response.status}`);
-    }
-    const text = data?.choices?.[0]?.message?.content ?? data?.output_text ?? data?.content ?? "";
-    return String(text ?? "").trim();
+    return lastText || "工具调用了几轮还没收敛，先停在这里。";
   } finally {
     clearTimeout(timer);
   }
@@ -1329,7 +1607,19 @@ function scheduleCustomReply(projectId, userText, assistant) {
     { role: "user", content: String(userText) },
   ];
 
-  customChat(provider, model, messages, controller)
+  customChat(provider, model, messages, controller, {
+    workspace: workspaceDir,
+    projectId,
+    agentName: assistant.name,
+    onActivity: (title) => {
+      const ex = executions.get(run.id);
+      if (!ex || ex.status !== "working") return;
+      ex.step = title;
+      ex.activities = [...(ex.activities ?? []), { kind: "tool", title, at: now() }].slice(-40);
+      ex.updatedAt = now();
+      broadcast();
+    },
+  })
     .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null))
     .catch((error) => {
       const stopped = customRuns.get(run.id)?.stopped;
@@ -2642,12 +2932,68 @@ function runScan() {
 const server = NodeHttp.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
   const pathname = decodeURIComponent(url.pathname);
+  const account = accountFromCookie(req);
+  const openApi =
+    pathname.startsWith("/api/auth/") ||
+    pathname === "/api/state" ||
+    pathname === "/api/host" ||
+    pathname === "/api/net" ||
+    pathname === "/api/session/join";
+  if (AUTH_REQUIRED && pathname.startsWith("/api/") && !openApi && !account) {
+    return json(res, 401, { error: "请先登录" });
+  }
 
   try {
+    if (pathname === "/api/auth/register" && req.method === "POST") {
+      const body = await readBody(req);
+      const email = String(body.email ?? "").trim().toLowerCase();
+      const password = String(body.password ?? "");
+      const name = String(body.name ?? "").trim().slice(0, 12) || email.split("@")[0];
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return json(res, 400, { error: "邮箱格式不对" });
+      if (password.length < 6) return json(res, 400, { error: "密码至少 6 位" });
+      if (!name) return json(res, 400, { error: "给自己起个名字" });
+      if ((db.accounts ?? []).some((item) => item.email === email)) {
+        return json(res, 409, { error: "这个邮箱已经注册了，直接登录" });
+      }
+      const created = {
+        id: uid("acc"),
+        email,
+        name,
+        color: "#1c1c20",
+        passHash: hashPassword(password),
+        createdAt: now(),
+      };
+      db.accounts = [...(db.accounts ?? []), created];
+      save();
+      setAuthCookie(res, created);
+      return json(res, 200, { ok: true, account: accountView(created) });
+    }
+
+    if (pathname === "/api/auth/login" && req.method === "POST") {
+      const body = await readBody(req);
+      const email = String(body.email ?? "").trim().toLowerCase();
+      const password = String(body.password ?? "");
+      const found = (db.accounts ?? []).find((item) => item.email === email);
+      if (!found || !verifyPassword(password, found.passHash)) {
+        return json(res, 401, { error: "邮箱或密码不对" });
+      }
+      setAuthCookie(res, found);
+      return json(res, 200, { ok: true, account: accountView(found) });
+    }
+
+    if (pathname === "/api/auth/logout" && req.method === "POST") {
+      clearAuthCookie(res);
+      return json(res, 200, { ok: true });
+    }
+
+    if (pathname === "/api/auth/me" && req.method === "GET") {
+      return json(res, 200, { ok: true, account: accountView(accountFromCookie(req)) });
+    }
+
     if (pathname === "/api/state" && req.method === "GET") {
       const at = now();
       const me = personOf(req);
-      if (!me.guest) setPersonCookie(res, me.id);
+      if (!me.guest && !me.account) setPersonCookie(res, me.id);
       const projects = db.projects.map((p) => {
         const live = p.typing && p.typing.until > at ? p : { ...p, typing: undefined };
         return { ...live, isAdmin: isAdmin(p, me.name), mentionUnread: mentionUnread(p, me.name) };
@@ -2660,13 +3006,31 @@ const server = NodeHttp.createServer(async (req, res) => {
         projects,
         agents: db.agents,
         me,
-        needsJoin: Boolean(me.guest),
+        needsJoin: Boolean(me.guest) && HOST_MODE === "local",
+        needsLogin: AUTH_REQUIRED && !account,
+        auth: { required: AUTH_REQUIRED, account: accountView(account) },
+        host: { mode: HOST_MODE, storage: store.mode, pairing: HOST_MODE === "local" },
         online: Math.max(live.length, 1),
         devices: live,
         net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: lanUrls(), port: PORT },
         mentionUnread: projects.reduce((sum, p) => sum + (p.mentionUnread ?? 0), 0),
         executions: executionList,
         teamAssistant: { ...TEAM_ASSISTANT, platform: true },
+      });
+    }
+
+    if (pathname === "/api/host" && req.method === "GET") {
+      const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim() || (req.socket.encrypted ? "https" : "http");
+      const host = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? `localhost:${PORT}`);
+      return json(res, 200, {
+        mode: HOST_MODE,
+        storage: store.mode,
+        authRequired: AUTH_REQUIRED,
+        pairing: HOST_MODE === "local",
+        port: PORT,
+        machine: db.net?.machine ?? MACHINE,
+        lanUrls: lanUrls(),
+        origin: `${proto}://${host}`,
       });
     }
 
@@ -2683,6 +3047,7 @@ const server = NodeHttp.createServer(async (req, res) => {
 
     // 换一台机器打开：凭配对码认人，认过之后靠 cookie 记住。
     if (pathname === "/api/session/join" && req.method === "POST") {
+      if (HOST_MODE === "cloud") return json(res, 403, { error: "云端主机请用账号登录加入" });
       const body = await readBody(req);
       const code = String(body.code ?? "").trim().toUpperCase();
       const name = String(body.name ?? "").trim();
@@ -3612,17 +3977,7 @@ function serveStatic(pathname, res) {
   });
 }
 
-server.listen(PORT, HOST, () => {
-  console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
-  const urls = lanUrls();
-  if (urls.length) {
-    console.log(`同一局域网的其他机器可打开: ${urls.join("  ")}`);
-    console.log(`配对码: ${db.net?.code ?? "—"}`);
-  }
-  console.log(`数据文件: ${DB_FILE}`);
-  // 开机顺手扫一遍，用户打开 Agent 设置时就不用等子进程。
-  scanAgents(true).catch(() => {});
-  if (process.argv.includes("--open") && process.platform === "win32") {
-    NodeChildProcess.exec(`start "" "http://localhost:${PORT}"`, { shell: "cmd.exe" });
-  }
+bootstrap().catch((error) => {
+  console.error("启动失败：", error?.stack ?? error);
+  process.exit(1);
 });

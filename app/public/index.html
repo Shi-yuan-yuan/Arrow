@@ -81,6 +81,29 @@
       </form>
     </div>
 
+    <div class="join-gate" id="loginGate" hidden>
+      <form class="join-card" id="loginForm" autocomplete="on">
+        <div class="join-mark">同舟</div>
+        <h1 id="loginTitle">登录协作台</h1>
+        <p class="join-note">用邮箱和密码进来；第一次来的会自动建账号。</p>
+        <label class="join-field">
+          <span>邮箱</span>
+          <input id="loginEmail" type="email" autocomplete="email" spellcheck="false" required />
+        </label>
+        <label class="join-field">
+          <span>密码</span>
+          <input id="loginPassword" type="password" autocomplete="current-password" minlength="6" required />
+        </label>
+        <label class="join-field" id="loginNameField" hidden>
+          <span>你的名字</span>
+          <input id="loginName" maxlength="12" autocomplete="nickname" placeholder="比如 陈老师" />
+        </label>
+        <p class="join-err" id="loginErr" hidden></p>
+        <button class="btn btn-dark btn-block" type="submit" id="loginSubmit">登录</button>
+        <button class="join-skip" type="button" data-action="login-switch">还没有账号？注册一个</button>
+      </form>
+    </div>
+
     <div class="toast" id="toast" hidden></div>
 
     <script src="/app.js" type="module"></script>
