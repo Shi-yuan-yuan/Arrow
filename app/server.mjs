@@ -459,7 +459,72 @@ function scheduleAssistantReply(projectId, userText) {
   }, 900 + Math.random() * 500);
 }
 
-function scheduleRealReply(projectId, userText, assistant) {
+// ---------- @ 提及与主 Agent 派发 ----------
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 只认带 @ 前缀的真实 Agent 名字；名字后面必须是空白、标点或结尾，避免「@小淀子」误命中「小淀」。
+function parseMentions(text, assistants = []) {
+  const source = String(text ?? "");
+  const hits = [];
+  for (const assistant of assistants) {
+    const name = String(assistant.name ?? "").trim();
+    if (!name) continue;
+    const pattern = new RegExp(`@${escapeRegExp(name)}(?![\\w\\u4e00-\\u9fa5])`, "i");
+    const match = pattern.exec(source);
+    if (match) hits.push({ assistant, index: match.index });
+  }
+  // 兜底：用户习惯说「@主Agent」，这不是真实名字，但意图明确指向主 Agent。
+  const primary = assistants.find((a) => a.primary);
+  if (primary && !hits.some((hit) => hit.assistant.id === primary.id)) {
+    if (/@(主\s?Agent|主)(?![\w\u4e00-\u9fa5])/i.test(source)) hits.unshift({ assistant: primary, index: -1 });
+  }
+  return hits.sort((a, b) => a.index - b.index).map((hit) => hit.assistant);
+}
+
+// 主 Agent 用这个格式交派发计划；解析不出来就按普通回复处理。
+function extractDispatch(text) {
+  const match = String(text ?? "").match(/<dispatch>([\s\S]*?)<\/dispatch>/i);
+  if (!match) return null;
+  try {
+    const parsed = JSON.parse(match[1].trim());
+    if (!Array.isArray(parsed)) return null;
+    const tasks = parsed
+      .map((item) => ({
+        agent: String(item?.agent ?? "").trim(),
+        task: String(item?.task ?? "").trim(),
+      }))
+      .filter((item) => item.agent && item.task);
+    if (!tasks.length) return null;
+    return { tasks, cleaned: String(text).replace(match[0], "").trim() };
+  } catch {
+    return null;
+  }
+}
+
+function dispatchPrompt(userText, primary, others) {
+  const roster = others
+    .map((agent) => `- ${agent.name}：${agent.role}${agent.capability ? `，能${agent.capability}` : ""}`)
+    .join("\n");
+  return [
+    "用户这句话点了你的名，你是主 Agent，需要你来分派。",
+    `原话：「${userText}」`,
+    "",
+    "现在可以派给：",
+    roster || "（项目里暂时没有别的 Agent，你自己做完就行）",
+    "",
+    "把这件事拆成 1-3 条彼此独立、能同时做的子任务，每条指定一个 Agent。",
+    "只输出下面这个格式，不要写别的：",
+    "<dispatch>",
+    '[{"agent":"Codex","task":"具体要它做什么"}]',
+    "</dispatch>",
+    "如果你自己就能做完、不需要分派，就照常回答，不要输出 dispatch 块。",
+  ].join("\n");
+}
+
+function scheduleRealReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
   const instanceId = assistant.instanceId || "demo";
   // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
@@ -490,6 +555,8 @@ function scheduleRealReply(projectId, userText, assistant) {
         instanceId,
         sessionKey: sessionKeyFor(instanceId, workspaceDir),
         worktree: workspaceDir,
+        dispatchedBy: options.dispatchedBy ?? null,
+        viaMention: Boolean(options.viaMention),
       });
 
       executions.set(run.id, {
@@ -540,6 +607,7 @@ function scheduleRealReply(projectId, userText, assistant) {
             runId: run.id,
             instanceId,
             sessionKey: sessionKeyFor(instanceId, workspaceDir),
+            dispatchedBy: options.dispatchedBy ?? null,
           });
           client.activeQuestionId = question.id;
           const ex = executions.get(run.id);
@@ -642,14 +710,54 @@ function scheduleRealReply(projectId, userText, assistant) {
         return;
       }
 
+      const plan = options.expectDispatch ? extractDispatch(text) : null;
       Object.assign(target, {
         kind: "result",
         title: `${assistant.name}处理完了`,
         minutes: "刚刚",
-        text: text || "这一步做完了。",
+        text: plan ? plan.cleaned || `已拆成 ${plan.tasks.length} 条派下去，下面各自开工。` : text || "这一步做完了。",
         files: [],
+        dispatchedBy: options.dispatchedBy ?? null,
       });
       delete target.lines;
+
+      if (plan) {
+        const deliveries = [];
+        for (const item of plan.tasks) {
+          const to =
+            after.assistants.find((a) => a.name === item.agent) ??
+            after.assistants.find((a) => a.name.toLowerCase().includes(item.agent.toLowerCase()));
+          if (!to || to.id === assistant.id) continue;
+          deliveries.push({ to, task: item.task });
+        }
+        if (deliveries.length) {
+          postMessage(after, {
+            channel: "collab",
+            author: "同舟",
+            role: "system",
+            kind: "text",
+            text: `${assistant.name} 把这件事拆成 ${deliveries.length} 条派下去了：${deliveries
+              .map((delivery) => `${delivery.to.name} → ${delivery.task.slice(0, 40)}`)
+              .join("；")}`,
+          });
+          // 子任务并行跑，各自用自己那个 Agent 的会话。
+          for (const delivery of deliveries) {
+            scheduleRealReply(after.id, delivery.task, delivery.to, {
+              dispatchedBy: assistant.name,
+              parentRunId: run.id,
+            });
+          }
+        } else {
+          postMessage(after, {
+            channel: "collab",
+            author: "同舟",
+            role: "system",
+            kind: "text",
+            text: `${assistant.name} 给的派发名单里没有能接的 Agent，这次没派出去。`,
+          });
+        }
+      }
+
       save();
       broadcast();
     })
@@ -2057,13 +2165,49 @@ const server = NodeHttp.createServer(async (req, res) => {
         const text = String(body.text ?? "").trim();
         if (!text) return json(res, 400, { error: "说点什么再发" });
         const channel = body.channel === "team" ? "team" : "collab";
-        const message = postMessage(project, { channel, author: body.author ?? "我", role: "human", kind: "text", text });
+        const assistants = project.assistants ?? [];
+        const mentions = channel === "collab" ? parseMentions(text, assistants) : [];
+        const primary = assistants.find((a) => a.primary) ?? null;
+        const mentionsPrimary = Boolean(primary && mentions.some((a) => a.id === primary.id));
+        const message = postMessage(project, {
+          channel,
+          author: body.author ?? "我",
+          role: "human",
+          kind: "text",
+          text,
+          mentions: mentions.map((a) => ({ id: a.id, name: a.name })),
+        });
+
         if (channel === "collab") {
-          const target = body.assistantId ? project.assistants.find((a) => a.id === body.assistantId) : null;
-          if (target) scheduleRealReply(project.id, text, target);
-          else scheduleAssistantReply(project.id, text);
+          if (mentionsPrimary && primary) {
+            const others = assistants.filter((a) => a.id !== primary.id);
+            if (!others.length) {
+              // 项目里只有主 Agent 一位，没人可派，自己做完就行。
+              scheduleRealReply(project.id, text, primary, { viaMention: true });
+            } else {
+              scheduleRealReply(project.id, dispatchPrompt(text, primary, others), primary, {
+                viaMention: true,
+                expectDispatch: true,
+              });
+            }
+          } else if (mentions.length === 1) {
+            scheduleRealReply(project.id, text, mentions[0], { viaMention: true });
+          } else if (mentions.length > 1) {
+            postMessage(project, {
+              channel: "collab",
+              author: "同舟",
+              role: "system",
+              kind: "text",
+              text: `这条同时派给了 ${mentions.map((a) => a.name).join("、")}，各自做各自那份。`,
+            });
+            for (const target of mentions) scheduleRealReply(project.id, text, target, { viaMention: true });
+          } else {
+            const target = body.assistantId ? assistants.find((a) => a.id === body.assistantId) : null;
+            if (target) scheduleRealReply(project.id, text, target);
+            else scheduleAssistantReply(project.id, text);
+          }
         }
-        return json(res, 201, { message });
+        return json(res, 201, { message, mentions: message.mentions });
       }
 
       // Agent 之间交接与互审：由用户点按发起，服务端把上下文打包给接手方。

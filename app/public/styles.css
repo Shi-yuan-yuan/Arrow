@@ -3092,3 +3092,98 @@ html[data-theme="dark"] .member-row {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 11px;
 }
+
+/* ---------- @ 提及补全（popover：紧贴输入框上方，不遮住输入框） ---------- */
+
+.composer {
+  position: relative;
+}
+
+.mention-pop {
+  position: absolute;
+  left: 6px;
+  bottom: calc(100% + 8px);
+  z-index: 40;
+  display: none;
+  width: min(320px, calc(100% - 12px));
+  padding: 5px;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow-lg);
+}
+
+.mention-pop.open {
+  display: block;
+  animation: mention-in 0.12s ease-out;
+}
+
+@keyframes mention-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.mention-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.mention-item.on {
+  background: var(--soft);
+}
+
+.mention-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.mention-role {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.mention-hint {
+  margin-top: 4px;
+  padding: 5px 8px 3px;
+  border-top: 1px solid var(--line);
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.at-chip {
+  padding: 1px 4px;
+  border-radius: 6px;
+  background: var(--soft);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.relay-tag {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border: 1px solid var(--amber-line);
+  border-radius: 999px;
+  background: var(--amber-soft);
+  color: var(--amber);
+  font-size: 11px;
+}

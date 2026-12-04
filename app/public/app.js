@@ -263,6 +263,10 @@ function renderTopbar() {
 
 /* ---------- 中栏：消息 ---------- */
 
+function formatMentions(text) {
+  return esc(text).replace(/@([^\s@，。；：、,.!?]{1,20})/g, '<span class="at-chip">@$1</span>');
+}
+
 function assistantMeta(message, p) {
   const assistant = p.assistants.find((a) => a.name === message.author);
   return `
@@ -271,6 +275,7 @@ function assistantMeta(message, p) {
       <strong>${esc(message.author)}</strong>
       <span class="role">${esc(assistant?.role ?? "助手")}</span>
       ${message.meta ? `<span class="sep">·</span><span>${esc(message.meta)}</span>` : ""}
+      ${message.dispatchedBy ? `<span class="relay-tag">${esc(message.dispatchedBy)} 派发</span>` : ""}
       <span class="sep">·</span><span>${timeLabel(message.at)}</span>
     </div>`;
 }
@@ -402,13 +407,13 @@ function messageHtml(message, p) {
 
   if (message.role === "human") {
     if (message.author === "我") {
-      return `<div class="msg own${fresh}"><span class="time">${timeLabel(message.at)}</span><div class="bubble">${esc(message.text)}</div></div>`;
+      return `<div class="msg own${fresh}"><span class="time">${timeLabel(message.at)}</span><div class="bubble">${formatMentions(message.text)}</div></div>`;
     }
     const member = p.members.find((m) => m.name === message.author);
     return `
       <div class="msg other${fresh}">
         <div class="who">${avatar(message.author, member?.color ?? "#5b5b63", "avatar-xs")}<strong>${esc(message.author)}</strong><span>${timeLabel(message.at)}</span></div>
-        <div class="bubble">${esc(message.text)}</div>
+        <div class="bubble">${formatMentions(message.text)}</div>
       </div>`;
   }
 
@@ -556,8 +561,127 @@ function bindComposer(selector, draftKey, onSend) {
     sendBtn?.classList.toggle("ready", box.value.trim().length > 0);
   };
   sync();
-  box.addEventListener("input", sync);
+
+  // @ 补全：输入 @ 后弹出 Agent 候选，锚在输入框上方，点外部/Esc 关闭。
+  const wrap = box.closest(".composer");
+  let menu = wrap?.querySelector(".mention-pop") ?? null;
+  if (wrap && !menu) {
+    menu = document.createElement("div");
+    menu.className = "mention-pop";
+    menu.setAttribute("role", "listbox");
+    menu.setAttribute("aria-label", "选择要 @ 的 Agent");
+    wrap.appendChild(menu);
+  }
+  let ctx = null;
+  let items = [];
+  let cursor = 0;
+
+  const closeMenu = () => {
+    if (!menu) return;
+    menu.classList.remove("open");
+    menu.innerHTML = "";
+    items = [];
+    cursor = 0;
+    ctx = null;
+  };
+
+  const paintMenu = () => {
+    if (!menu) return;
+    menu.innerHTML =
+      items
+        .map(
+          (agent, index) => `
+        <button class="mention-item ${index === cursor ? "on" : ""}" role="option" aria-selected="${index === cursor}" data-mention="${agent.id}">
+          ${avatar(agent.name, agent.color, "avatar-xs")}
+          <span class="mention-name">${esc(agent.name)}${agent.primary ? '<i class="primary-tag">主</i>' : ""}</span>
+          <span class="mention-role">${esc(agent.role)}</span>
+        </button>`,
+        )
+        .join("") + `<div class="mention-hint">↑↓ 选，Enter 确认，Esc 关掉</div>`;
+    menu.classList.add("open");
+  };
+
+  const refreshMenu = () => {
+    if (!menu) return;
+    const p = project();
+    if (state.channel !== "collab" || !p?.assistants?.length) return closeMenu();
+    const pos = box.selectionStart ?? 0;
+    const before = box.value.slice(0, pos);
+    // @ 前面必须是行首或空白，避免把邮箱当成提及。
+    const match = before.match(/(^|[\s\n])@([^\s@]{0,16})$/);
+    if (!match) return closeMenu();
+    ctx = { start: pos - match[2].length - 1, end: pos };
+    const query = match[2].toLowerCase();
+    items = p.assistants.filter((a) => a.name.toLowerCase().includes(query)).slice(0, 6);
+    if (!items.length) return closeMenu();
+    cursor = 0;
+    paintMenu();
+  };
+
+  const applyMention = (agent) => {
+    if (!agent || !ctx) return;
+    const before = box.value.slice(0, ctx.start);
+    const after = box.value.slice(ctx.end);
+    box.value = `${before}@${agent.name} ${after}`;
+    const caret = before.length + agent.name.length + 2;
+    closeMenu();
+    sync();
+    box.focus();
+    box.setSelectionRange(caret, caret);
+  };
+
+  menu?.addEventListener("mousedown", (event) => {
+    // 用 mousedown + preventDefault，避免输入框先失焦把菜单关掉。
+    event.preventDefault();
+    const btn = event.target.closest("[data-mention]");
+    if (!btn) return;
+    applyMention(items.find((a) => a.id === btn.dataset.mention));
+  });
+
+  menu?.addEventListener("mousemove", (event) => {
+    const btn = event.target.closest("[data-mention]");
+    if (!btn) return;
+    const next = items.findIndex((a) => a.id === btn.dataset.mention);
+    if (next >= 0 && next !== cursor) {
+      cursor = next;
+      paintMenu();
+    }
+  });
+
+  box.addEventListener("input", () => {
+    sync();
+    if (!box.dataset.composing) refreshMenu();
+  });
+  box.addEventListener("compositionstart", () => {
+    box.dataset.composing = "1";
+  });
+  box.addEventListener("compositionend", () => {
+    delete box.dataset.composing;
+    sync();
+    refreshMenu();
+  });
+  box.addEventListener("click", refreshMenu);
+  box.addEventListener("blur", () => setTimeout(closeMenu, 150));
+
   box.addEventListener("keydown", (event) => {
+    if (menu?.classList.contains("open") && items.length) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        cursor = (cursor + (event.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+        paintMenu();
+        return;
+      }
+      if (event.key === "Enter" || event.key === "Tab") {
+        event.preventDefault();
+        applyMention(items[cursor]);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeMenu();
+        return;
+      }
+    }
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       onSend();
