@@ -2149,6 +2149,12 @@ button {
   margin-left: 4px;
 }
 
+/* 远端 Agent 掉线：留着位置，只把颜色收掉。 */
+.member-stack .is-offline {
+  opacity: 0.42;
+  filter: grayscale(1);
+}
+
 .config-list {
   display: grid;
   gap: 7px;

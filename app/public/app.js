@@ -1526,7 +1526,14 @@ function renderRail() {
       <div class="rail-members">
         <div class="rail-members-head"><span>协作成员</span><button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入 Agent</button></div>
         <div class="member-stack">
-          ${people.map((person) => `<span title="${esc(person.name)}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`).join("")}
+          ${people
+            .map((person) => {
+              // 远端 Agent 掉线只置灰，不从名单里消失：知道它属于谁，也知道它现在不在。
+              const offline = person.transport === "remote" && person.online === false;
+              const title = offline ? `${person.name}（离线，跑在 ${person.owner ?? "别人"} 的电脑上）` : person.name;
+              return `<span title="${esc(title)}" class="${offline ? "is-offline" : ""}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`;
+            })
+            .join("")}
           <span class="member-more">${p.members.length + p.assistants.length} 人</span>
         </div>
       </div>

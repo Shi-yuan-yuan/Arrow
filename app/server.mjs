@@ -10,6 +10,7 @@ import * as NodeChildProcess from "node:child_process";
 import { randomUUID, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { createRequire as NodeCreateRequire } from "node:module";
+import { mountRemoteAgents } from "./remote-agents.mjs";
 import { createStore } from "./storage.mjs";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
@@ -905,6 +906,8 @@ function dispatchPrompt(userText, primary, others) {
 
 function scheduleRealReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
+  // 远端 Agent：活投给它的连接，不在这台机器上起进程。
+  if (assistant.transport === "remote") return scheduleRemoteReply(projectId, userText, assistant, options);
   const instanceId = assistant.instanceId || "demo";
   // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
   if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant);
@@ -3983,6 +3986,137 @@ const server = NodeHttp.createServer(async (req, res) => {
     return json(res, 500, { error: error?.message ?? "服务器出了点问题" });
   }
 });
+
+// ---------- 远端 Agent（别人的电脑上的 Agent 连进来） ----------
+
+const remoteTasks = new Map();
+
+const remoteHub = mountRemoteAgents(server, {
+  authorize: (token) => ({ ok: Boolean(token) && token === db.gateway?.token }),
+  onOnline: (link) => {
+    for (const project of db.projects ?? []) {
+      if (link.projects.length && !link.projects.includes(project.id)) continue;
+      project.assistants = Array.isArray(project.assistants) ? project.assistants : [];
+      const existing = project.assistants.find((a) => a.transport === "remote" && a.remoteId === link.agentId);
+      if (existing) {
+        existing.online = true;
+        existing.name = link.name;
+        existing.owner = link.owner || existing.owner;
+        continue;
+      }
+      project.assistants.push({
+        id: `r_${link.agentId}`.slice(0, 40),
+        name: link.name,
+        role: "远端 Agent",
+        owner: link.owner || "同事",
+        color: "#4b5a6b",
+        status: "ready",
+        note: "跑在别人的电脑上",
+        transport: "remote",
+        remoteId: link.agentId,
+        online: true,
+      });
+    }
+    save();
+    broadcast();
+  },
+  onOffline: ({ agentId }) => {
+    for (const project of db.projects ?? []) {
+      for (const assistant of project.assistants ?? []) {
+        if (assistant.transport === "remote" && assistant.remoteId === agentId) assistant.online = false;
+      }
+    }
+    save();
+    broadcast();
+  },
+  onMessage: (message, link) => {
+    const entry = remoteTasks.get(message.taskId);
+    if (!entry) return;
+    const project = findProject(entry.projectId);
+    if (!project) return;
+
+    if (message.type === "message.delta") {
+      entry.text += String(message.text ?? "");
+      return;
+    }
+    if (message.type === "task.done") {
+      remoteTasks.delete(message.taskId);
+      delete project.typing;
+      postMessage(project, {
+        channel: entry.channel,
+        author: link.name,
+        role: "assistant",
+        kind: "text",
+        text: entry.text || String(message.summary ?? "（没有回话）"),
+        viaRemote: true,
+      });
+      return;
+    }
+    if (message.type === "task.error") {
+      remoteTasks.delete(message.taskId);
+      delete project.typing;
+      postMessage(project, {
+        channel: entry.channel,
+        author: "同舟",
+        role: "system",
+        kind: "text",
+        text: `${link.name} 那边出错了：${message.message ?? message.code ?? "未知原因"}`,
+      });
+    }
+  },
+});
+
+// 远端 Agent 领活：投递出去，等它流式回话；超时就把话说清楚，别一直转圈。
+function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
+  const project = findProject(projectId);
+  if (!project) return;
+  const channel = options.channel === "team" ? "team" : "collab";
+  const online = remoteHub.list().find((item) => item.agentId === assistant.remoteId && item.online);
+  if (!online) {
+    postMessage(project, {
+      channel,
+      author: "同舟",
+      role: "system",
+      kind: "text",
+      text: `${assistant.name} 现在不在线（它跑在 ${assistant.owner || "别人"} 的电脑上），等它连上来再叫它。`,
+    });
+    return;
+  }
+
+  setTyping(project, assistant.name);
+  const taskId = uid("rt");
+  remoteTasks.set(taskId, { projectId, channel, text: "", agentId: assistant.remoteId });
+  const sent = remoteHub.assign(assistant.remoteId, {
+    taskId,
+    projectId,
+    channel,
+    text: userText,
+    context: (project.messages ?? []).slice(-6).map((m) => ({ author: m.author, text: String(m.text ?? "").slice(0, 300) })),
+    permissions: { canWrite: false },
+  });
+  if (!sent) {
+    remoteTasks.delete(taskId);
+    delete project.typing;
+    save();
+    broadcast();
+    return;
+  }
+
+  setTimeout(() => {
+    if (!remoteTasks.has(taskId)) return;
+    remoteTasks.delete(taskId);
+    const live = findProject(projectId);
+    if (!live) return;
+    delete live.typing;
+    postMessage(live, {
+      channel,
+      author: "同舟",
+      role: "system",
+      kind: "text",
+      text: `${assistant.name} 三分钟没有回话，可能卡住了。可以再叫一次，或让它重连。`,
+    });
+  }, 180_000);
+}
 
 function serveStatic(pathname, res) {
   const relative = pathname === "/" ? "/index.html" : pathname;

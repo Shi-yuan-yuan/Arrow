@@ -1,7 +1,7 @@
 # Agent 接入协议 v0.1（BYOA · 反向接入）
 
 > 目标：别人电脑上的 Agent 注册进同舟，出现在 Agent 名单里，能被 `@`、能当主 Agent、能在会话里回话。
-> 状态：**契约草案，未实现**（截至 2026-12-04 23:10，`server.mjs` 里没有任何 `upgrade` / WebSocket 处理）
+> 状态：**v0.1 已实现**（2026-12-04 23:35）——`app/remote-agents.mjs` 已挂进 `server.mjs`，支持 hello／心跳／派活／流式回话／交卷／离线提示。
 > 前置：账号体系（或用「归属人名字 + 项目成员」做临时替身）
 
 ---
@@ -79,14 +79,14 @@ Agent 进程  ──(wss://host/agent/ws?token=...)──▶  同舟服务
 
 ---
 
-## 六、实现落点（等 `server.mjs` 那版提交后再动）
+## 六、实现落点
 
-| 步骤 | 文件 | 说明 |
+| 步骤 | 文件 | 状态 |
 | --- | --- | --- |
-| 1 | `app/remote-agents.mjs`（新增） | 连接层：升级、鉴权、心跳、投递、超时。导出一个 `mountRemoteAgents()` |
-| 2 | `app/server.mjs`（约 5 行） | 挂载 + `assistants` 增加 `transport:"remote"`、`online` 字段 |
-| 3 | `app/tools/remote-agent.mjs`（新增） | 模拟「别人电脑上的 Agent」，用来验证链路 |
-| 4 | `app/public/app.js`（小改） | 名单里显示在线/离线小圆点 |
+| 1 | `app/remote-agents.mjs` | ✅ 已实现：WS 升级、token 鉴权、心跳、投递、超时 |
+| 2 | `app/server.mjs` | ✅ 已挂载：上线写入 `assistants`（`transport:"remote"`），离线置 `online:false` |
+| 3 | `app/tools/remote-agent.mjs` | ✅ 已实现：模拟远端 Agent，可跑通全链路 |
+| 4 | `app/public/app.js` | ⬜ 待做：名单里显示在线/离线小圆点（目前靠 `online` 字段，界面还没画） |
 
 第 1、3 步是新增文件，**不碰热点文件**，可以并行做。
 
