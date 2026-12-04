@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire as NodeCreateRequire } from "node:module";
 import { mountRemoteAgents } from "./remote-agents.mjs";
 import { createStore } from "./storage.mjs";
+import { createBlobs } from "./blob-storage.mjs";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
@@ -436,6 +437,8 @@ function migrateDb(raw) {
 }
 
 const store = createStore({ dbFile: DB_FILE });
+// 资料文件放哪儿：默认本地工作区，配了云存储就跟着走。
+const blobs = createBlobs({ root: WORKSPACE_DIR });
 let db = null;
 
 let saveTimer = null;
@@ -2060,7 +2063,7 @@ function readRawBody(req, limit = 50 * 1024 * 1024) {
 }
 
 // Agent 产物/改动统一走这里登记，自动建文件夹。
-function addAssetRecord(project, { name, by, size, folder = "未分类", path = "" }) {
+function addAssetRecord(project, { name, by, size, folder = "未分类", path = "", key = "", storage = "" }) {
   if (!project || !name) return null;
   project.files = Array.isArray(project.files) ? project.files : [];
   project.assetFolders = Array.isArray(project.assetFolders) && project.assetFolders.length
@@ -2079,6 +2082,7 @@ function addAssetRecord(project, { name, by, size, folder = "未分类", path = 
     at: now(),
     size,
     ...(path ? { path } : {}),
+    ...(key ? { key, storage } : {}),
   };
   project.files.unshift(file);
   if (!project.assetFolders.includes(targetFolder)) project.assetFolders.push(targetFolder);
@@ -3140,6 +3144,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       return json(res, 200, {
         mode: HOST_MODE,
         storage: store.mode,
+        blobs: blobs.mode,
         authRequired: AUTH_REQUIRED,
         pairing: HOST_MODE === "local",
         port: PORT,
@@ -3326,6 +3331,16 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (!project) return json(res, 404, { error: "没有这个项目" });
       const file = (project.files ?? []).find((item) => item.id === fileDownload[2]);
       if (!file) return json(res, 404, { error: "没有这份资料" });
+      if (file.key && file.storage && file.storage !== "local") {
+        const got = await blobs.open(file.key);
+        if (!got) return json(res, 404, { error: "文件已经不在了" });
+        res.writeHead(200, {
+          "Content-Type": file.mime || got.contentType || "application/octet-stream",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+          "Cache-Control": "no-store",
+        });
+        return got.stream.pipe(res);
+      }
       if (!file.path) return json(res, 404, { error: "这是示例资料，没有真实文件" });
       const root = NodePath.resolve(workspaceFor(project.id));
       const target = NodePath.resolve(root, file.path);
@@ -3583,25 +3598,48 @@ const server = NodeHttp.createServer(async (req, res) => {
         }
         const buffer = await readRawBody(req);
         if (!buffer.length) return json(res, 400, { error: "文件是空的" });
-        const dir = projectAssetDir(project.id, folder);
         const ext = NodePath.extname(name);
         const base = NodePath.basename(name, ext);
         let filename = name;
-        let index = 1;
-        while (NodeFs.existsSync(NodePath.join(dir, filename))) {
-          filename = `${base} (${index})${ext}`;
-          index += 1;
+        let file = null;
+
+        if (blobs.mode === "local") {
+          const dir = projectAssetDir(project.id, folder);
+          let index = 1;
+          while (NodeFs.existsSync(NodePath.join(dir, filename))) {
+            filename = `${base} (${index})${ext}`;
+            index += 1;
+          }
+          const target = NodePath.join(dir, filename);
+          NodeFs.writeFileSync(target, buffer);
+          file = addAssetRecord(project, {
+            name: filename,
+            folder,
+            by: me.name,
+            size: humanSize(buffer.length),
+            path: NodePath.relative(workspaceFor(project.id), target).split(NodePath.sep).join("/"),
+          });
+        } else {
+          // 云端存储：key 里带时间戳，避免同名覆盖；显示名还是用户给的名字。
+          const objectKey = `${project.id}/assets/${folder}/${base}-${Date.now().toString(36)}${ext}`;
+          try {
+            const stored = await blobs.put(objectKey, buffer, req.headers["content-type"]);
+            file = addAssetRecord(project, {
+              name,
+              folder,
+              by: me.name,
+              size: humanSize(buffer.length),
+              key: stored.key,
+              storage: blobs.mode,
+            });
+          } catch (error) {
+            return json(res, 502, { error: String(error?.message ?? "上传失败").slice(0, 200) });
+          }
         }
-        const target = NodePath.join(dir, filename);
-        NodeFs.writeFileSync(target, buffer);
-        const file = addAssetRecord(project, {
-          name: filename,
-          folder,
-          by: me.name,
-          size: humanSize(buffer.length),
-          path: NodePath.relative(workspaceFor(project.id), target).split(NodePath.sep).join("/"),
-        });
-        if (file) file.bytes = buffer.length;
+        if (file) {
+          file.bytes = buffer.length;
+          file.mime = String(req.headers["content-type"] ?? "");
+        }
         save();
         broadcast();
         return json(res, 201, { file });
@@ -3618,6 +3656,33 @@ const server = NodeHttp.createServer(async (req, res) => {
         save();
         broadcast();
         return json(res, 201, { name });
+      }
+
+      if (action === "files" && rest[3] && req.method === "DELETE") {
+        const index = (project.files ?? []).findIndex((item) => item.id === rest[3]);
+        if (index < 0) return json(res, 404, { error: "没有这份资料" });
+        const [file] = project.files.splice(index, 1);
+        if (file.key && file.storage && file.storage !== "local") {
+          try {
+            await blobs.remove(file.key);
+          } catch {
+            /* 删不掉就先留着，下次清理 */
+          }
+        }
+        if (file.path) {
+          const root = NodePath.resolve(workspaceFor(project.id));
+          const target = NodePath.resolve(root, file.path);
+          if (target.startsWith(root + NodePath.sep)) {
+            try {
+              NodeFs.rmSync(target, { force: true });
+            } catch {
+              /* 文件可能已经被手动删了 */
+            }
+          }
+        }
+        save();
+        broadcast();
+        return json(res, 200, { ok: true });
       }
 
       if (action === "files" && req.method === "POST") {

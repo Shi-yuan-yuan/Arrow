@@ -56,6 +56,22 @@ node tools/remote-agent.mjs \
 - 远端 Agent 只拿到服务端投给它的上下文，**不能直接读这台机器的磁盘**；
 - 协议细节见根目录 `Agent接入协议_v0.1.md`。
 
+### 资料文件存哪儿
+
+默认落在项目工作区 `data/workspaces/<项目>/assets/<文件夹>/`，跟助手读写的目录在一起。上了云、磁盘不保险时，换成对象存储：
+
+```bash
+set BLOB_PROVIDER=supabase
+set SUPABASE_URL=https://你的项目.supabase.co
+set SUPABASE_SERVICE_KEY=你的 service key
+set SUPABASE_BUCKET=tongzhou
+```
+
+- 桶请设为**私有**：浏览器永远不直接碰存储，下载统一走 `/api/projects/<项目>/files/<文件>/download`，由服务端带 service key 去取；
+- 云端模式下文件名会加时间戳后缀（避免同名覆盖），显示名仍是用户起的名字；
+- `S3` / `OSS` 需要请求签名（SigV4），位置留了但还没接；目前支持 `local` 与 `supabase`。
+- 本地自测可以起 `node tools/mock-storage.mjs` 当假存储，不用真开一个 Supabase。
+
 ---
 
 ## 界面三栏
