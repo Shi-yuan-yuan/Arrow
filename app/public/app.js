@@ -26,6 +26,8 @@ const state = {
   handoffDraft: null,
   handoffTo: "",
   annOpen: false, // 公告编辑器默认收起，点「发布公告」才展开
+  identityOpen: false, // 侧栏底部的身份卡
+  seenSent: 0, // 上次上报「看过了」的时间，避免反复请求
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -139,6 +141,8 @@ async function loadState() {
   state.data = data;
   if (state.activeId && !data.projects.some((p) => p.id === state.activeId)) state.activeId = null;
   render();
+  // 局域网里没认过身份的访问，先请他用配对码加入，不要默认成「我」。
+  if (data.needsJoin && $("#joinGate")?.hidden) openJoinGate(joinCodeFromUrl());
   if (typing) {
     const box = active === "homeInput" ? $("#homeInput") : $("#composer");
     if (box) {
@@ -229,12 +233,49 @@ function renderSidebar() {
     </div>
 
     <div class="side-foot">
-      ${avatar(state.data?.me?.name ?? "我", "#1c1c20")}
-      <div class="me">
-        <strong>${esc(state.data?.me?.name ?? "我")}</strong>
-        <span>${state.data?.online ?? 1} 人在线</span>
-      </div>
+      <button class="me-card" data-action="identity" aria-expanded="${state.identityOpen ? "true" : "false"}" title="看看谁连在这台工作区上">
+        ${avatar(state.data?.me?.name ?? "我", "#1c1c20")}
+        <span class="me">
+          <strong>${esc(state.data?.me?.name ?? "我")}</strong>
+          <span>${state.data?.online ?? 1} 人在线 · ${esc(state.data?.net?.machine ?? "本机")}</span>
+        </span>
+      </button>
       <button class="icon-btn" data-action="reset" title="恢复示例数据">${ico("refresh")}</button>
+      ${identityPopHtml()}
+    </div>`;
+}
+
+// 身份卡：贴着左下角弹出来，点别处就收起来。
+function identityPopHtml() {
+  if (!state.identityOpen) return "";
+  const devices = state.data?.devices ?? [];
+  const net = state.data?.net ?? {};
+  const me = state.data?.me?.name ?? "我";
+  const rows = devices.length
+    ? devices
+        .map(
+          (d) => `
+        <div class="ip-dev">
+          <span class="ip-dot on"></span>
+          <span class="ip-name">${esc(d.name)}${d.name === me && me !== "我" ? '<em>（我）</em>' : ""}</span>
+          <span class="ip-meta">${esc(d.machine || "本机")} · ${esc(d.ip || "局域网")}</span>
+        </div>`,
+        )
+        .join("")
+    : `<div class="ip-empty">还没有其他设备连上来</div>`;
+  const urls = net.urls ?? [];
+  return `
+    <div class="identity-pop" id="identityPop" role="dialog" aria-label="身份与在线设备">
+      <div class="ip-head"><strong>${esc(me)}</strong><span class="chip ok">在线</span></div>
+      <div class="ip-sec">在线设备</div>
+      <div class="ip-list">${rows}</div>
+      <div class="ip-sec">这台工作区</div>
+      <div class="ip-line">${esc(net.machine ?? "本机")} · 端口 ${esc(net.port ?? "")}</div>
+      ${urls.length ? urls.map((u) => `<div class="ip-line mono">${esc(u)}</div>`).join("") : `<div class="ip-line">只在本机可访问</div>`}
+      <div class="ip-actions">
+        <button class="btn btn-ghost btn-sm" data-action="invite">邀请同事</button>
+        <button class="btn btn-ghost btn-sm" data-action="identity-close">收起</button>
+      </div>
     </div>`;
 }
 
@@ -278,7 +319,7 @@ function renderTopbar() {
   }
   el.topbar.hidden = false;
   const status = projectStatus(p);
-  const relatedCount = myTasks(p).length + myPlan(p).length;
+  const relatedCount = myTasks(p).length + myPlan(p).length + (p.mentionUnread ?? 0);
   el.topbar.innerHTML = `
     <div class="head-row">
       <div class="crumb">
@@ -1289,7 +1330,10 @@ function renderView() {
   else if (state.view === "team") renderTeam();
   else if (state.view === "plan") planHtml(p);
   else if (state.view === "tasks") tasksHtml(p);
-  else if (state.view === "related") relatedHtml(p);
+  else if (state.view === "related") {
+    relatedHtml(p);
+    markMentionsSeen();
+  }
   else if (state.view === "assets") assetsHtml(p);
   else activityHtml(p);
 }
@@ -1878,15 +1922,22 @@ async function openAgentSettings() {
 
 async function loadAgentSettings() {
   try {
-    const [config, scan, models, gateway] = await Promise.all([
+    const [config, models, gateway] = await Promise.all([
       api("/api/settings/agents"),
-      api("/api/agents/scan"),
       api("/api/settings/models"),
       api("/api/gateway/token"),
     ]);
-    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [], models, gatewayToken: gateway.token ?? "" };
+    state.agentSettings = { agents: config.agents ?? [], scan: state.agentSettings?.scan ?? [], models, gatewayToken: gateway.token ?? "" };
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
+    // 扫本机助手要几秒，不挡着设置页先出来；扫完再补一次列表。
+    api("/api/agents/scan")
+      .then((scan) => {
+        if (!state.agentSettings) return;
+        state.agentSettings.scan = scan.items ?? [];
+        if (!state.editingAgentId && !el.modal.hidden && el.modalTitle.textContent === "Agent 设置") renderAgentSettings();
+      })
+      .catch(() => {});
   } catch (error) {
     if (!el.modal.hidden) {
       el.modalBody.innerHTML = `
@@ -1915,6 +1966,16 @@ function renderAgentSettings() {
       return `<option value="${esc(value)}" ${editing?.instanceId === value ? "selected" : ""}>${esc(label)}</option>`;
     })
     .join("");
+
+  const modelOptionsFor = (instanceId, selected = "") => {
+    const provider = (models?.providers ?? []).find((item) => item.instanceId === instanceId);
+    const list = provider?.models ?? [];
+    const current = selected || provider?.current || list[0]?.id || "";
+    if (!list.length) return '<option value="">跟随默认</option>';
+    return list
+      .map((model) => `<option value="${esc(model.id)}" ${model.id === current ? "selected" : ""}>${esc(model.label ?? model.id)}</option>`)
+      .join("");
+  };
 
   const rows = agents
     .map((agent) => {
@@ -1955,6 +2016,11 @@ function renderAgentSettings() {
         <select id="agInstance">${options}</select>
         <div class="hint">这里选的是真正干活的助手；身份和能力由上面两项决定。</div>
       </div>
+      <div class="field">
+        <label>调用模型</label>
+        <select id="agModel">${modelOptionsFor(editing?.instanceId ?? scan[0]?.instanceId ?? "demo", editing ? modelInfo(editing).model : "")}</select>
+        <div class="hint">只对这个 Agent 生效；换模型不会影响其他 Agent。</div>
+      </div>
       <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>
     </div>
     <div class="gateway-box">
@@ -1977,6 +2043,12 @@ function renderAgentSettings() {
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
       <button class="btn btn-dark" data-action="agent-save">${editing ? "更新 Agent" : "保存 Agent"}</button>
     </div>`;
+
+  const instanceSelect = $("#agInstance");
+  instanceSelect?.addEventListener("change", () => {
+    const modelSelect = $("#agModel");
+    if (modelSelect) modelSelect.innerHTML = modelOptionsFor(instanceSelect.value);
+  });
 }
 
 /* ---------- 每位 Agent 自己的模型 ---------- */
@@ -2046,6 +2118,7 @@ async function saveAgent() {
     role: $("#agRole")?.value.trim() ?? "协作助手",
     capability: $("#agCapability")?.value.trim() ?? "",
     instanceId: $("#agInstance")?.value ?? "demo",
+    model: $("#agModel")?.value ?? "",
     primary: Boolean($("#agPrimary")?.checked),
   };
   if (!body.name) return toast("给 Agent 起个名字");
@@ -2234,16 +2307,27 @@ function configModal(section) {
 }
 
 function inviteModal() {
-  const p = project();
-  const link = `${location.origin}/?project=${encodeURIComponent(p?.id ?? "")}`;
+  const net = state.data?.net ?? {};
+  const code = String(net.code ?? "");
+  const urls = net.urls ?? [];
+  const links = urls.map((url) => `${url}/?join=${encodeURIComponent(code)}&project=${encodeURIComponent(project()?.id ?? "")}`);
   openModal(
-    "邀请成员",
+    "邀请同事加入",
     `
-    <p class="modal-note">把链接发给同事。预览版里大家打开的是同一个本机工作台，账号权限会在正式版接上。</p>
-    <div class="invite-link" id="inviteLink">${esc(link)}</div>
+    <p class="modal-note">同一局域网里的另一台机器打开下面的地址，填配对码和名字，就接到同一个工作区。谁说的话、谁被 @、公告谁看过，都按人分开记。</p>
+    <div class="invite-grid">
+      <div><span class="invite-label">配对码</span><div class="invite-code" id="inviteCode">${esc(code || "—")}</div></div>
+      <div><span class="invite-label">这台机器</span><div class="invite-line">${esc(net.machine ?? "本机")} · 端口 ${esc(net.port ?? "")}</div></div>
+    </div>
+    ${
+      links.length
+        ? links.map((link) => `<span class="invite-label">在另一台机器打开</span><div class="invite-link" id="inviteLink">${esc(link)}</div>`).join("")
+        : `<div class="invite-empty">没找到局域网地址。先确认两台机器连的是同一个网络，或直接用上面的配对码手动加入。</div>`
+    }
     <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="rotate-code">换一个配对码</button>
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
-      <button class="btn btn-dark" data-action="copy-invite">复制链接</button>
+      <button class="btn btn-dark" data-action="copy-invite">复制邀请</button>
     </div>`,
   );
 }
@@ -2320,6 +2404,11 @@ async function callAgent(agentId) {
 /* ---------- 事件 ---------- */
 
 document.addEventListener("click", async (event) => {
+  // 身份卡：点卡片外面就收起（和 @ 补全浮层一个规矩）。
+  if (state.identityOpen && !event.target.closest("#identityPop, [data-action=\"identity\"]")) {
+    state.identityOpen = false;
+    renderSidebar();
+  }
   const target = event.target.closest("[data-action], [data-project], [data-view], [data-rail], [data-filter]");
   if (!target) {
     if (event.target === el.modal) closeModal();
@@ -2594,7 +2683,11 @@ document.addEventListener("click", async (event) => {
     return send();
   }
   if (action === "config") return configModal(target.dataset.section);
-  if (action === "invite") return inviteModal();
+  if (action === "invite") {
+    state.identityOpen = false;
+    renderSidebar();
+    return inviteModal();
+  }
   if (action === "toggle-rail") {
     state.railCollapsed = !state.railCollapsed;
     render();
@@ -2614,9 +2707,34 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "copy-invite") {
-    const link = $("#inviteLink")?.textContent ?? "";
+    const link = $("#inviteLink")?.textContent || $("#inviteCode")?.textContent || "";
     if (navigator.clipboard?.writeText) navigator.clipboard.writeText(link).catch(() => {});
-    toast("邀请链接已复制");
+    toast("邀请信息已复制");
+    return;
+  }
+  if (action === "rotate-code") {
+    try {
+      await api("/api/net/code", { method: "POST", body: {} });
+      await loadState();
+      inviteModal();
+      toast("配对码已换新，旧的用不了了");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "join-cancel") {
+    closeJoinGate();
+    return;
+  }
+  if (action === "identity") {
+    state.identityOpen = !state.identityOpen;
+    renderSidebar();
+    return;
+  }
+  if (action === "identity-close") {
+    state.identityOpen = false;
+    renderSidebar();
     return;
   }
   if (action === "config-add") {
@@ -2751,6 +2869,11 @@ function connectEvents() {
     try {
       const payload = JSON.parse(event.data);
       if (payload.type === "state") loadState().catch(() => {});
+      if (payload.type === "notify" && payload.kind === "mention") {
+        const where = payload.channel === "team" ? "团队群" : "协作群";
+        toast(`${payload.author} 在${where} @ 了你`);
+        loadState().catch(() => {});
+      }
     } catch {
       /* 忽略脏消息 */
     }
@@ -2759,6 +2882,63 @@ function connectEvents() {
     source.close();
     setTimeout(connectEvents, 3000);
   };
+}
+
+/* ---------- 加入协作台 ---------- */
+
+function joinCodeFromUrl() {
+  return new URLSearchParams(location.search).get("join") ?? "";
+}
+
+function openJoinGate(code) {
+  const gate = $("#joinGate");
+  if (!gate) return;
+  gate.hidden = false;
+  if (code) $("#joinCode").value = code.toUpperCase();
+  setTimeout(() => ($(code ? "#joinName" : "#joinCode") ?? $("#joinCode"))?.focus(), 60);
+}
+
+function closeJoinGate() {
+  const gate = $("#joinGate");
+  if (gate) gate.hidden = true;
+  history.replaceState(null, "", location.pathname);
+}
+
+$("#joinForm")?.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const code = $("#joinCode").value.trim();
+  const name = $("#joinName").value.trim();
+  const projectId = new URLSearchParams(location.search).get("project") ?? "";
+  const error = $("#joinErr");
+  error.hidden = true;
+  const button = $("#joinSubmit");
+  if (button) button.disabled = true;
+  try {
+    await api("/api/session/join", { method: "POST", body: { code, name, projectId } });
+    closeJoinGate();
+    if (projectId) state.activeId = projectId;
+    await loadState();
+    toast(`已以「${name}」加入`);
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  } finally {
+    if (button) button.disabled = false;
+  }
+});
+
+// 进「与我相关」就算看过这些 @，角标随即清零。
+async function markMentionsSeen() {
+  const p = project();
+  if (!p || !(p.mentionUnread > 0)) return;
+  if (Date.now() - state.seenSent < 800) return;
+  state.seenSent = Date.now();
+  try {
+    await api("/api/mentions/seen", { method: "POST", body: { projectId: p.id } });
+    await loadState();
+  } catch {
+    /* 下次再试 */
+  }
 }
 
 try {
@@ -2776,6 +2956,7 @@ loadState()
     else if (state.data?.projects?.[0]) state.activeId = state.data.projects[0].id;
     render();
     connectEvents();
+    if (joinCodeFromUrl()) openJoinGate(joinCodeFromUrl());
     setInterval(() => {
       if (!document.hidden) loadState().catch(() => {});
     }, 15_000);

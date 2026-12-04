@@ -62,6 +62,25 @@
       </div>
     </div>
 
+    <div class="join-gate" id="joinGate" hidden>
+      <form class="join-card" id="joinForm" autocomplete="off">
+        <div class="join-mark">同舟</div>
+        <h1>加入协作台</h1>
+        <p class="join-note">填组长给你的配对码，再写上你的名字。进来以后看到的是同一个工作区，谁在做什么都能对上。</p>
+        <label class="join-field">
+          <span>配对码</span>
+          <input id="joinCode" maxlength="8" placeholder="6 位码" autocomplete="off" spellcheck="false" />
+        </label>
+        <label class="join-field">
+          <span>你的名字</span>
+          <input id="joinName" maxlength="12" placeholder="比如 陈老师" autocomplete="off" />
+        </label>
+        <p class="join-err" id="joinErr" hidden></p>
+        <button class="btn btn-dark btn-block" type="submit" id="joinSubmit">进入协作台</button>
+        <button class="join-skip" type="button" data-action="join-cancel">先自己看看</button>
+      </form>
+    </div>
+
     <div class="toast" id="toast" hidden></div>
 
     <script src="/app.js" type="module"></script>

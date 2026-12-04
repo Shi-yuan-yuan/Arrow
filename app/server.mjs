@@ -3,6 +3,8 @@
 
 import * as NodeHttp from "node:http";
 import * as NodeFs from "node:fs";
+import * as NodeNet from "node:net";
+import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -22,6 +24,9 @@ const T3_SETTINGS_FILE = NodePath.join(
   "settings.json",
 );
 const PORT = Number(process.env.PORT ?? 4930);
+// 默认监听全部网卡：同一个工作区可被局域网里的其他机器打开（跨机协同）。
+const HOST = process.env.HOST ?? "0.0.0.0";
+const MACHINE = (process.env.TZ_MACHINE ?? NodeOs.hostname() ?? "本机").slice(0, 24);
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -149,15 +154,29 @@ function isAdmin(project, name = db?.me?.name ?? "我") {
   return Boolean(member && ADMIN_ROLES.includes(String(member.role ?? "")));
 }
 
+// 谁被 @ 了还没看：「与我相关」的角标就靠这个数。
+function mentionUnread(project, name) {
+  if (!name) return 0;
+  return (project?.messages ?? []).filter((message) => {
+    if (message.author === name) return false;
+    if (!(message.mentions ?? []).some((item) => item.name === name)) return false;
+    return !(message.seenBy ?? []).includes(name);
+  }).length;
+}
+
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 5,
+    version: 6,
     agents: defaultAgents(),
     llm: { model: DEFAULT_MODEL },
     models: { codebuddy: DEFAULT_MODEL },
+    customModels: [],
+    settings: { workspaceDir: null },
     gateway: { token: randomUUID().replace(/-/g, "").slice(0, 24) },
     me,
+    net: { code: pairCode(), machine: MACHINE, at: Date.now() },
+    people: [{ ...me, at: Date.now(), machine: MACHINE }],
     acpSessions: {},
     projects: [
       {
@@ -352,6 +371,8 @@ function load() {
     if (raw.version === 5) {
       raw.acpSessions = raw.acpSessions ?? {};
       raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
+      raw.customModels = Array.isArray(raw.customModels) ? raw.customModels : [];
+      raw.settings = raw.settings && typeof raw.settings === "object" ? raw.settings : { workspaceDir: null };
       raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
       raw.models = raw.models && typeof raw.models === "object" ? raw.models : { codebuddy: raw.llm.model ?? DEFAULT_MODEL };
       // 旧数据里可能存着 CLI 根本不认识的模型 ID，读入时清掉。
@@ -375,6 +396,11 @@ function load() {
           }
         }
       }
+      raw.version = 6;
+    }
+    if (raw.version === 6) {
+      raw.net = raw.net?.code ? raw.net : { code: pairCode(), machine: MACHINE, at: Date.now() };
+      raw.people = Array.isArray(raw.people) && raw.people.length ? raw.people : [{ ...raw.me, at: Date.now(), machine: MACHINE }];
       return raw;
     }
   } catch {
@@ -397,17 +423,128 @@ function save(next = db) {
 
 let db = load();
 
+// ---------- 身份与跨机 ----------
+
+function pairCode() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i += 1) out += alphabet[Math.floor(Math.random() * alphabet.length)];
+  return out;
+}
+
+function readCookies(req) {
+  const out = {};
+  for (const part of String(req.headers.cookie ?? "").split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    out[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return out;
+}
+
+// 局域网地址：只列真实网卡，跳过回环与虚拟网桥里的常见干扰项。
+function lanUrls() {
+  const seen = new Set();
+  const out = [];
+  for (const list of Object.values(NodeOs.networkInterfaces())) {
+    for (const item of list ?? []) {
+      if (item.family !== "IPv4" || item.internal) continue;
+      if (!/^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[01])\./.test(item.address)) continue;
+      if (seen.has(item.address)) continue;
+      seen.add(item.address);
+      out.push(`http://${item.address}:${PORT}`);
+    }
+  }
+  return out;
+}
+
+// 谁来访问就算谁：带 cookie 的按 cookie；本机第一次来的先当成「我」；
+// 局域网里没认过身份的，只能算访客，得先用配对码加入。
+function personOf(req) {
+  const id = readCookies(req).tz_pid;
+  const found = (db.people ?? []).find((p) => p.id === id);
+  if (found) return found;
+  const ip = clientIp(req);
+  if (!ip || ip === "127.0.0.1" || ip === "::1") return db.me ?? { id: "u_me", name: "我", color: "#1c1c20" };
+  return { id: "guest", name: "访客", color: "#6b5a45", guest: true };
+}
+
+function setPersonCookie(res, id) {
+  res.setHeader("Set-Cookie", `tz_pid=${encodeURIComponent(id)}; Path=/; Max-Age=${60 * 60 * 24 * 365}; SameSite=Lax`);
+}
+
+function upsertPerson(name, ip) {
+  const clean = String(name ?? "").trim().slice(0, 12);
+  if (!clean) return null;
+  db.people = Array.isArray(db.people) ? db.people : [];
+  const found = db.people.find((p) => p.name === clean);
+  if (found) {
+    found.at = Date.now();
+    if (ip) found.ip = ip;
+    if (!found.machine) found.machine = MACHINE;
+    return found;
+  }
+  const person = {
+    id: `p_${randomUUID().replace(/-/g, "").slice(0, 8)}`,
+    name: clean,
+    color: "#1c1c20",
+    machine: MACHINE,
+    ip: ip ?? "",
+    at: Date.now(),
+  };
+  db.people.push(person);
+  return person;
+}
+
+function clientIp(req) {
+  const raw = String(req.headers["x-forwarded-for"] ?? "").split(",")[0].trim();
+  return (raw || req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
+}
+
+// 在线设备：一个窗口算一台，同一身份的多个窗口合并展示。
+function devices() {
+  const byPerson = new Map();
+  for (const client of clients.values()) {
+    const person = (db.people ?? []).find((p) => p.id === client.personId) ?? db.me;
+    if (!person) continue;
+    const entry = byPerson.get(person.id) ?? {
+      id: person.id,
+      name: person.name,
+      machine: person.machine ?? MACHINE,
+      ip: client.ip,
+      windows: 0,
+      since: client.at,
+    };
+    entry.windows += 1;
+    entry.ip = client.ip || entry.ip;
+    entry.since = Math.min(entry.since, client.at);
+    byPerson.set(person.id, entry);
+  }
+  return [...byPerson.values()].sort((a, b) => a.since - b.since);
+}
+
 // ---------- 实时推送 ----------
 
-const clients = new Set();
+const clients = new Map(); // res -> { personId, ip, at }
 
 function broadcast() {
-  const payload = `data: ${JSON.stringify({ type: "state", online: clients.size, at: now() })}\n\n`;
-  for (const res of clients) res.write(payload);
+  const payload = `data: ${JSON.stringify({ type: "state", online: devices().length, at: now() })}\n\n`;
+  for (const client of clients.values()) client.res.write(payload);
+}
+
+// 定向推送：只有被点到名字的那几个人收得到，用于 @ 和派活提醒。
+function pushTo(names, payload) {
+  const wanted = new Set(names.map((name) => String(name ?? "").trim()).filter(Boolean));
+  if (!wanted.size) return;
+  const data = `data: ${JSON.stringify({ type: "notify", at: now(), ...payload })}\n\n`;
+  for (const client of clients.values()) {
+    const person = (db.people ?? []).find((p) => p.id === client.personId) ?? db.me;
+    if (person && wanted.has(person.name)) client.res.write(data);
+  }
 }
 
 setInterval(() => {
-  for (const res of clients) res.write(": ping\n\n");
+  for (const client of clients.values()) client.res.write(": ping\n\n");
 }, 25_000);
 
 // ---------- 工具 ----------
@@ -644,6 +781,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
   const instanceId = assistant.instanceId || "demo";
   // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
   if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant);
+  if (providerKind(instanceId) === "custom") return scheduleCustomReply(projectId, userText, assistant);
   setTyping(findProject(projectId), assistant.name);
 
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
@@ -1098,6 +1236,151 @@ function scheduleCodexReply(projectId, userText, assistant) {
   child.on("exit", (code) => finish(code !== 0 && !finalText));
 }
 
+// ---------- 自定义模型：OpenAI 兼容 API ----------
+
+const customRuns = new Map();
+
+async function customChat(provider, model, messages, controller) {
+  const endpoint = chatEndpoint(provider.baseUrl);
+  if (!endpoint) throw new Error("还没填接口地址");
+  const timer = setTimeout(() => controller.abort(), 120_000);
+  try {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        ...(provider.apiKey ? { authorization: `Bearer ${provider.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: model || provider.model,
+        messages,
+        temperature: 0.4,
+        max_tokens: Math.min(Number(provider.outputLimit) || 2048, 4096),
+        stream: false,
+      }),
+      signal: controller.signal,
+    });
+    const raw = await response.text();
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    if (!response.ok) {
+      throw new Error(data?.error?.message ?? data?.message ?? raw.slice(0, 300) ?? `HTTP ${response.status}`);
+    }
+    const text = data?.choices?.[0]?.message?.content ?? data?.output_text ?? data?.content ?? "";
+    return String(text ?? "").trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function scheduleCustomReply(projectId, userText, assistant) {
+  const project = findProject(projectId);
+  const provider = customModelForInstance(assistant.instanceId);
+  if (!project || !provider) return;
+  for (const running of customRuns.values()) {
+    if (running.projectId === projectId && running.assistantId === assistant.id && !running.stopped) {
+      postMessage(project, {
+        channel: "collab", author: "同舟", role: "system", kind: "text",
+        text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
+      });
+      return;
+    }
+  }
+
+  const model = agentModel(assistant) || provider.model;
+  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const sessionKey = sessionKeyFor(assistant.instanceId, workspaceDir);
+  const run = postMessage(project, {
+    channel: "collab", author: assistant.name, role: "assistant", kind: "run",
+    title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+    lines: ["接收任务", "调用 API", "等待回话"], stopped: false,
+    instanceId: assistant.instanceId, sessionKey, worktree: workspaceDir, model,
+  });
+  executions.set(run.id, {
+    runId: run.id, projectId, projectName: project.name, agentName: assistant.name,
+    instanceId: assistant.instanceId, model, status: "working", step: "调用 API",
+    output: "", worktree: workspaceDir, activities: [], startedAt: now(), updatedAt: now(),
+  });
+  const controller = new AbortController();
+  customRuns.set(run.id, { projectId, assistantId: assistant.id, stopped: false, controller });
+  delete project.typing;
+  save();
+  broadcast();
+
+  const ledger = ((db.acpSessions ??= {})[sessionKey] ??= { sessionId: null, transcript: [] });
+  const recent = (project.messages ?? [])
+    .filter((message) => message.kind !== "run" && message.kind !== "question" && message.role !== "system")
+    .slice(-10)
+    .map((message) => `${message.author}：${String(message.text ?? "").replace(/\s+/g, " ").slice(0, 300)}`)
+    .join("\n");
+  const history = (ledger.transcript ?? []).slice(-10).join("\n");
+  const messages = [
+    {
+      role: "system",
+      content: `你是${assistant.name}，${assistant.role || "协作助手"}${assistant.capability ? `，擅长${assistant.capability}` : ""}。用简洁中文回答，先给结论，再给必要细节。`,
+    },
+    ...(project.name ? [{ role: "system", content: `项目：${project.name}${project.goal ? `，目标：${project.goal}` : ""}` }] : []),
+    ...(recent ? [{ role: "system", content: `项目最近的消息：\n${recent}` }] : []),
+    ...(history ? [{ role: "system", content: `你们之前的对话：\n${history}` }] : []),
+    { role: "user", content: String(userText) },
+  ];
+
+  customChat(provider, model, messages, controller)
+    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null))
+    .catch((error) => {
+      const stopped = customRuns.get(run.id)?.stopped;
+      finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error);
+    });
+}
+
+function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error) {
+  const live = findProject(projectId);
+  const target = live?.messages.find((message) => message.id === runId);
+  const ex = executions.get(runId);
+  customRuns.delete(runId);
+  if (!live || !target) return;
+  if (target.stopped) {
+    if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
+    save();
+    broadcast();
+    return;
+  }
+  if (error) {
+    if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
+    postMessage(live, {
+      channel: "collab", author: "同舟", role: "system", kind: "text",
+      text: `${assistant.name} 调用自定义模型失败：${String(error?.message ?? error).slice(-300)}`,
+    });
+    save();
+    broadcast();
+    return;
+  }
+  Object.assign(target, {
+    kind: "result",
+    title: `${assistant.name}处理完了`,
+    minutes: "刚刚",
+    text: text || "这一步做完了。",
+    files: [],
+  });
+  delete target.lines;
+  if (ex) {
+    ex.status = "done";
+    ex.step = "完成";
+    ex.output = String(text ?? "").slice(-3000);
+    ex.updatedAt = now();
+  }
+  const ledger = ((db.acpSessions ??= {})[sessionKey] ??= { sessionId: null, transcript: [] });
+  ledger.transcript.push(`用户：${userText}`);
+  if (text) ledger.transcript.push(`助手：${text}`);
+  if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
+  save();
+  broadcast();
+}
+
 // ---------- 对外网关：把同舟本身当成一个可被外部调用的 Agent ----------
 
 const gatewayRuns = new Map();
@@ -1359,6 +1642,12 @@ function stopRun(project, messageId) {
     try { codex.child.kill(); } catch { /* 已经退了 */ }
   }
 
+  const custom = customRuns.get(messageId);
+  if (custom) {
+    custom.stopped = true;
+    try { custom.controller?.abort(); } catch { /* 已经结束了 */ }
+  }
+
   // 真 ACP 运行：把取消写回助手进程，让 session/prompt 真正中断。
   if (message.instanceId) {
     const client = acpSessions.get(message.sessionKey ?? message.instanceId);
@@ -1390,8 +1679,13 @@ function revertResult(project, messageId) {
 
 // ---------- 项目工作区：助手能真正读写的文件夹 ----------
 
+function workspaceRoot() {
+  const custom = db.settings?.workspaceDir;
+  return custom ? NodePath.resolve(custom) : WORKSPACE_DIR;
+}
+
 function workspaceFor(projectId) {
-  const dir = NodePath.join(WORKSPACE_DIR, projectId);
+  const dir = NodePath.join(workspaceRoot(), projectId);
   NodeFs.mkdirSync(dir, { recursive: true });
   const intro = NodePath.join(dir, "项目说明.txt");
   if (!NodeFs.existsSync(intro)) {
@@ -1556,10 +1850,68 @@ function readProviderInstance(instanceId) {
   }
 }
 
+const CUSTOM_API_PREFIX = "api:";
+
+function customModelList() {
+  return Array.isArray(db.customModels) ? db.customModels : [];
+}
+
+function customModel(id) {
+  return customModelList().find((item) => item.id === id) ?? null;
+}
+
+function customModelForInstance(instanceId) {
+  const raw = String(instanceId ?? "");
+  if (!raw.startsWith(CUSTOM_API_PREFIX)) return null;
+  return customModel(raw.slice(CUSTOM_API_PREFIX.length));
+}
+
+function customCatalog(provider) {
+  if (!provider) return [];
+  return [{
+    id: provider.model,
+    label: provider.model,
+    note: `${provider.name} · OpenAI 兼容`,
+    context: provider.inputLimit ?? "",
+  }];
+}
+
+function maskApiKey(key) {
+  const text = String(key ?? "");
+  if (!text) return "";
+  if (text.length <= 8) return "••••";
+  return `${text.slice(0, 3)}••••${text.slice(-4)}`;
+}
+
+function customModelView(provider) {
+  return {
+    id: provider.id,
+    name: provider.name,
+    provider: provider.provider ?? "custom",
+    baseUrl: provider.baseUrl,
+    model: provider.model,
+    apiKeyMasked: maskApiKey(provider.apiKey),
+    hasKey: Boolean(provider.apiKey),
+    advanced: provider.advanced ?? {},
+    inputLimit: provider.inputLimit ?? "",
+    outputLimit: provider.outputLimit ?? "",
+    createdAt: provider.createdAt ?? null,
+    updatedAt: provider.updatedAt ?? null,
+  };
+}
+
+function chatEndpoint(baseUrl) {
+  const url = String(baseUrl ?? "").trim().replace(/\/+$/, "");
+  if (!url) return "";
+  if (/\/chat\/completions$/i.test(url)) return url;
+  return `${url}/chat/completions`;
+}
+
 function providerKind(instanceId, instance = null) {
   if (instanceId === "codebuddy") return "codebuddy";
   if (instanceId === "codex") return "codex";
   if (instanceId === "demo") return "demo";
+  if (customModelForInstance(instanceId)) return "custom";
   const config = instance?.config ?? readProviderInstance(instanceId)?.config ?? {};
   const text = `${config.commandPath ?? ""} ${(config.commandArgs ?? []).join(" ")}`.toLowerCase();
   if (text.includes("codex")) return "codex";
@@ -1592,6 +1944,8 @@ function codexModelCatalog() {
 }
 
 function modelCatalogFor(instanceId) {
+  const custom = customModelForInstance(instanceId);
+  if (custom) return customCatalog(custom);
   const kind = providerKind(instanceId);
   if (kind === "codebuddy") return CODEBUDDY_MODELS;
   if (kind === "codex") return codexModelCatalog();
@@ -1599,6 +1953,8 @@ function modelCatalogFor(instanceId) {
 }
 
 function defaultModelFor(instanceId) {
+  const custom = customModelForInstance(instanceId);
+  if (custom) return custom.model;
   const kind = providerKind(instanceId);
   if (kind === "codebuddy") return db.models?.codebuddy ?? DEFAULT_MODEL;
   if (kind === "codex") return db.models?.codex ?? codexModelCatalog()[0]?.id ?? null;
@@ -1627,11 +1983,14 @@ function providerLabel(instanceId) {
   if (instanceId === "codebuddy") return "CodeBuddy Code";
   if (instanceId === "codex") return "Codex";
   if (instanceId === "demo") return "同舟演示助手";
+  const custom = customModelForInstance(instanceId);
+  if (custom) return `API · ${custom.name}`;
   return instanceId;
 }
 
 function knownProviderIds() {
   const ids = new Set(["codebuddy"]);
+  for (const provider of customModelList()) ids.add(`${CUSTOM_API_PREFIX}${provider.id}`);
   if (NodeFs.existsSync(NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js"))) {
     ids.add("codex");
   }
@@ -1879,7 +2238,7 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
               NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
               NodeFs.writeFileSync(file, String(message.params?.content ?? ""), "utf8");
               ok = true;
-              const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(WORKSPACE_DIR, p.id)));
+              const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(workspaceRoot(), p.id)));
               const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
               if (project && !project.files.some((f) => f.name === name)) {
                 project.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: `${String(message.params?.content ?? "").length} 字` });
@@ -2191,7 +2550,26 @@ function t3ProviderInstances() {
   }
 }
 
-function scanAgents() {
+// 扫一次本机要拉子进程（约 3 秒），设置页一打开就要用：先返回上次结果，再在后台刷新。
+const SCAN_CACHE_FILE = NodePath.join(DATA_DIR, "agent-scan.json");
+let scanCache = { at: 0, result: null };
+try {
+  const saved = JSON.parse(NodeFs.readFileSync(SCAN_CACHE_FILE, "utf8"));
+  if (saved?.result?.items?.length) scanCache = { at: Number(saved.at) || 0, result: saved.result };
+} catch {
+  /* 第一次还没有缓存 */
+}
+
+function scanAgents(force = false) {
+  if (force) return runScan();
+  if (scanCache.result) {
+    if (now() - scanCache.at > 60_000) runScan().catch(() => {});
+    return Promise.resolve(scanCache.result);
+  }
+  return runScan();
+}
+
+function runScan() {
   return new Promise((resolve) => {
     NodeChildProcess.execFile(
       process.execPath,
@@ -2225,6 +2603,14 @@ function scanAgents() {
             instanceId: "codex",
           });
         }
+        for (const provider of customModelList()) {
+          merged.set(provider.name, {
+            status: "configured",
+            name: provider.name,
+            message: "OpenAI 兼容 API",
+            instanceId: `${CUSTOM_API_PREFIX}${provider.id}`,
+          });
+        }
         for (const item of t3ProviderInstances()) merged.set(item.name, item);
         for (const item of scanned) {
           const found = [...merged.values()].find(
@@ -2238,7 +2624,14 @@ function scanAgents() {
           }
           merged.set(item.name, item);
         }
-        resolve({ ok: true, items: [...merged.values()], raw });
+        const result = { ok: true, items: [...merged.values()], raw };
+        scanCache = { at: now(), result };
+        try {
+          NodeFs.writeFileSync(SCAN_CACHE_FILE, JSON.stringify(scanCache));
+        } catch {
+          /* 缓存写不进去不影响扫描结果 */
+        }
+        resolve(result);
       },
     );
   });
@@ -2253,36 +2646,110 @@ const server = NodeHttp.createServer(async (req, res) => {
   try {
     if (pathname === "/api/state" && req.method === "GET") {
       const at = now();
+      const me = personOf(req);
+      if (!me.guest) setPersonCookie(res, me.id);
       const projects = db.projects.map((p) => {
         const live = p.typing && p.typing.until > at ? p : { ...p, typing: undefined };
-        return { ...live, isAdmin: isAdmin(p) };
+        return { ...live, isAdmin: isAdmin(p, me.name), mentionUnread: mentionUnread(p, me.name) };
       });
       const executionList = [...executions.values()]
         .filter((ex) => ex.status === "working" || ex.status === "waiting" || now() - ex.updatedAt < 5 * 60_000)
         .sort((a, b) => b.startedAt - a.startedAt);
+      const live = devices();
       return json(res, 200, {
         projects,
         agents: db.agents,
-        me: db.me,
-        online: Math.max(clients.size, 1),
+        me,
+        needsJoin: Boolean(me.guest),
+        online: Math.max(live.length, 1),
+        devices: live,
+        net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: lanUrls(), port: PORT },
+        mentionUnread: projects.reduce((sum, p) => sum + (p.mentionUnread ?? 0), 0),
         executions: executionList,
         teamAssistant: { ...TEAM_ASSISTANT, platform: true },
       });
     }
 
+    if (pathname === "/api/net" && req.method === "GET") {
+      return json(res, 200, {
+        machine: db.net?.machine ?? MACHINE,
+        code: db.net?.code ?? "",
+        urls: lanUrls(),
+        port: PORT,
+        people: db.people ?? [],
+        devices: devices(),
+      });
+    }
+
+    // 换一台机器打开：凭配对码认人，认过之后靠 cookie 记住。
+    if (pathname === "/api/session/join" && req.method === "POST") {
+      const body = await readBody(req);
+      const code = String(body.code ?? "").trim().toUpperCase();
+      const name = String(body.name ?? "").trim();
+      if (!code) return json(res, 400, { error: "先填配对码" });
+      if (!name) return json(res, 400, { error: "先写你的名字" });
+      if (code !== String(db.net?.code ?? "").toUpperCase()) return json(res, 403, { error: "配对码不对，问一下组长" });
+      const person = upsertPerson(name, clientIp(req));
+      if (!person) return json(res, 400, { error: "名字不合法" });
+      // 被邀请进来的人如果还不在这个项目的成员里，补进去，之后才 @ 得到。
+      const project = (db.projects ?? []).find((p) => p.id === body.projectId);
+      if (project) {
+        project.members = Array.isArray(project.members) ? project.members : [];
+        if (!project.members.some((m) => m.name === person.name)) {
+          project.members.push({ id: person.id, name: person.name, role: "成员", color: "#4b5a6b" });
+        }
+      }
+      save();
+      setPersonCookie(res, person.id);
+      broadcast();
+      return json(res, 200, { me: person, machine: db.net?.machine ?? MACHINE, projectId: project?.id ?? "" });
+    }
+
+    if (pathname === "/api/net/code" && req.method === "POST") {
+      db.net = { code: pairCode(), machine: db.net?.machine ?? MACHINE, at: Date.now() };
+      save();
+      broadcast();
+      return json(res, 200, { code: db.net.code });
+    }
+
+    // 打开「与我相关」即视为看过这些 @。
+    if (pathname === "/api/mentions/seen" && req.method === "POST") {
+      const me = personOf(req);
+      const body = await readBody(req).catch(() => ({}));
+      const only = String(body.projectId ?? "");
+      for (const project of db.projects) {
+        if (only && project.id !== only) continue;
+        for (const message of project.messages ?? []) {
+          if (message.author === me.name) continue;
+          if (!(message.mentions ?? []).some((item) => item.name === me.name)) continue;
+          message.seenBy = Array.isArray(message.seenBy) ? message.seenBy : [];
+          if (!message.seenBy.includes(me.name)) message.seenBy.push(me.name);
+        }
+      }
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
+    }
+
     if (pathname === "/api/events" && req.method === "GET") {
+      const me = personOf(req);
+      if (!me.guest) setPersonCookie(res, me.id);
       res.writeHead(200, {
         "Content-Type": "text/event-stream; charset=utf-8",
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(`data: ${JSON.stringify({ type: "hello", online: clients.size + 1 })}\n\n`);
-      clients.add(res);
+      res.write(`data: ${JSON.stringify({ type: "hello", me: me.name, online: devices().length })}\n\n`);
+      const client = { res, personId: me.id, ip: clientIp(req), at: Date.now() };
+      clients.set(res, client);
       broadcast();
-      req.on("close", () => {
+      const drop = () => {
+        if (!clients.has(res)) return;
         clients.delete(res);
         broadcast();
-      });
+      };
+      req.on("close", drop);
+      res.on("close", drop);
       return;
     }
 
@@ -2408,14 +2875,42 @@ const server = NodeHttp.createServer(async (req, res) => {
         const humanMentions = mentions.filter((m) => m.kind === "human");
         const primary = assistants.find((a) => a.primary) ?? null;
         const mentionsPrimary = Boolean(primary && agentMentions.some((a) => a.id === primary.id));
+        const author = personOf(req).name || String(body.author ?? "我");
         const message = postMessage(project, {
           channel,
-          author: body.author ?? "我",
+          author,
           role: "human",
           kind: "text",
           text,
           mentions: mentions.map((m) => ({ id: m.id, name: m.name, kind: m.kind })),
+          seenBy: [author],
         });
+
+        // 按人分流：只提醒真正被 @ 到的人，别人收不到这条事件。
+        const notifyNames = humanMentions.map((m) => m.name).filter((name) => name !== author);
+        if (notifyNames.length) {
+          pushTo(notifyNames, {
+            kind: "mention",
+            projectId: project.id,
+            projectName: project.name,
+            channel,
+            author,
+            text: text.slice(0, 160),
+            messageId: message.id,
+          });
+        }
+        if (channel === "collab") {
+          const agentNotify = agentMentions.map((m) => m.name).filter((name) => name !== author);
+          if (agentNotify.length) {
+            pushTo(agentNotify, {
+              kind: "mention-agent",
+              projectId: project.id,
+              projectName: project.name,
+              author,
+              text: text.slice(0, 160),
+            });
+          }
+        }
 
         if (channel === "team") {
           // 团队群只给真人沟通；只有 @团队助手 才会让它出面。
@@ -2524,24 +3019,25 @@ const server = NodeHttp.createServer(async (req, res) => {
         if (body.readId) {
           const announcement = (project.announcements ?? []).find((a) => a.id === body.readId);
           if (!announcement) return json(res, 404, { error: "没有这条公告" });
-          const reader = db.me?.name ?? "我";
+          const reader = personOf(req).name ?? "我";
           announcement.readBy = Array.isArray(announcement.readBy) ? announcement.readBy : [];
           if (!announcement.readBy.includes(reader)) announcement.readBy.push(reader);
           save();
           broadcast();
           return json(res, 200, { announcement });
         }
-        if (!isAdmin(project)) return json(res, 403, { error: "只有组长或管理员能发公告" });
+        if (!isAdmin(project, personOf(req).name)) return json(res, 403, { error: "只有组长或管理员能发公告" });
         const title = String(body.title ?? "").trim();
         const text = String(body.text ?? "").trim();
         if (!title || !text) return json(res, 400, { error: "标题和内容都写上" });
+        const author = personOf(req).name || "我";
         const announcement = {
           id: uid("an"),
-          author: db.me?.name ?? "我",
+          author,
           title,
           text,
           at: now(),
-          readBy: [db.me?.name ?? "我"],
+          readBy: [author],
         };
         project.announcements = Array.isArray(project.announcements) ? project.announcements : [];
         project.announcements.unshift(announcement);
@@ -2558,7 +3054,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         const item = {
           id: uid("pl"),
           title,
-          owner: db.me?.name ?? "我",
+          owner: personOf(req).name || "我",
           state: "todo",
           at: now(),
         };
@@ -2734,6 +3230,158 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 200, { item });
       }
       return json(res, 404, { error: "没找到这条计划" });
+    }
+
+    // 自定义 OpenAI 兼容模型：存本机、可测试、可被 Agent 选用。
+    if (pathname === "/api/settings/custom-models" && req.method === "GET") {
+      return json(res, 200, { items: customModelList().map(customModelView) });
+    }
+
+    if (pathname === "/api/settings/custom-models" && req.method === "POST") {
+      const body = await readBody(req);
+      const existing = body.id ? customModel(String(body.id)) : null;
+      if (body.id && !existing) return json(res, 404, { error: "没找到这个模型" });
+      const name = String(body.name ?? "").trim() || "自定义模型";
+      const baseUrl = String(body.baseUrl ?? "").trim();
+      const model = String(body.model ?? "").trim();
+      if (!/^https?:\/\//i.test(baseUrl)) return json(res, 400, { error: "接口地址要以 http:// 或 https:// 开头" });
+      if (!model) return json(res, 400, { error: "先填模型名称" });
+      const rawKey = body.apiKey === undefined ? "" : String(body.apiKey).trim();
+      const apiKey = rawKey || existing?.apiKey || "";
+      const advanced = body.advanced && typeof body.advanced === "object" ? {
+        tools: Boolean(body.advanced.tools),
+        image: Boolean(body.advanced.image),
+        thinking: Boolean(body.advanced.thinking),
+        protocol: Boolean(body.advanced.protocol),
+        responses: Boolean(body.advanced.responses),
+      } : {};
+      const nowText = now();
+      const provider = {
+        id: existing?.id ?? `cm_${randomUUID().replace(/-/g, "").slice(0, 10)}`,
+        name,
+        provider: String(body.provider ?? existing?.provider ?? "custom").slice(0, 40),
+        baseUrl,
+        apiKey,
+        model,
+        advanced,
+        inputLimit: String(body.inputLimit ?? existing?.inputLimit ?? ""),
+        outputLimit: String(body.outputLimit ?? existing?.outputLimit ?? ""),
+        createdAt: existing?.createdAt ?? nowText,
+        updatedAt: nowText,
+      };
+      db.customModels = existing
+        ? customModelList().map((item) => (item.id === provider.id ? provider : item))
+        : [...customModelList(), provider];
+      save();
+      broadcast();
+      return json(res, 200, { ok: true, item: customModelView(provider) });
+    }
+
+    if (pathname === "/api/settings/custom-models/test" && req.method === "POST") {
+      const body = await readBody(req);
+      const stored = body.id ? customModel(String(body.id)) : null;
+      const baseUrl = String(body.baseUrl ?? stored?.baseUrl ?? "").trim();
+      const apiKey = String(body.apiKey ?? "").trim() || stored?.apiKey || "";
+      const model = String(body.model ?? stored?.model ?? "").trim();
+      if (!/^https?:\/\//i.test(baseUrl)) return json(res, 200, { ok: false, message: "接口地址要以 http:// 或 https:// 开头" });
+      if (!model) return json(res, 200, { ok: false, message: "先填模型名称" });
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15_000);
+      const started = Date.now();
+      try {
+        const response = await fetch(chatEndpoint(baseUrl), {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model,
+            messages: [{ role: "user", content: "请只回复 ok" }],
+            max_tokens: 16,
+            stream: false,
+          }),
+          signal: controller.signal,
+        });
+        const raw = await response.text();
+        let data = null;
+        try { data = JSON.parse(raw); } catch { /* 非 JSON */ }
+        const latency = Date.now() - started;
+        if (!response.ok) {
+          return json(res, 200, {
+            ok: false, latency, status: response.status,
+            message: String(data?.error?.message ?? data?.message ?? raw.slice(0, 240) ?? `HTTP ${response.status}`),
+          });
+        }
+        return json(res, 200, { ok: true, latency, status: response.status, message: "连接成功" });
+      } catch (error) {
+        return json(res, 200, {
+          ok: false,
+          latency: Date.now() - started,
+          message: error?.name === "AbortError" ? "连接超时（15 秒）" : String(error?.message ?? error),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    if (pathname.startsWith("/api/settings/custom-models/") && req.method === "DELETE") {
+      const id = pathname.split("/").pop();
+      const provider = customModel(id);
+      if (!provider) return json(res, 404, { error: "没找到这个模型" });
+      db.customModels = customModelList().filter((item) => item.id !== id);
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
+    }
+
+    // 存储：缓存目录、工作区路径、磁盘占用。
+    if (pathname === "/api/settings/storage" && req.method === "GET") {
+      let disk = null;
+      try {
+        const stats = NodeFs.statfsSync(DATA_DIR);
+        const total = stats.bsize * stats.blocks;
+        const free = stats.bsize * stats.bavail;
+        disk = { total, free, used: total - free };
+      } catch {
+        /* 某些平台不支持 statfs */
+      }
+      return json(res, 200, {
+        cacheDir: DATA_DIR,
+        workspaceDir: workspaceRoot(),
+        dbFile: DB_FILE,
+        disk,
+        platform: process.platform,
+      });
+    }
+
+    if (pathname === "/api/settings/storage/open" && req.method === "POST") {
+      const body = await readBody(req);
+      const target = body.which === "workspace" ? workspaceRoot() : DATA_DIR;
+      NodeFs.mkdirSync(target, { recursive: true });
+      const opener = process.platform === "win32" ? "explorer.exe" : process.platform === "darwin" ? "open" : "xdg-open";
+      try {
+        NodeChildProcess.spawn(opener, [target], { detached: true, stdio: "ignore", windowsHide: true }).unref();
+      } catch (error) {
+        return json(res, 500, { error: error?.message ?? "打不开目录" });
+      }
+      return json(res, 200, { ok: true, path: target });
+    }
+
+    if (pathname === "/api/settings/storage/workspace" && req.method === "POST") {
+      const body = await readBody(req);
+      const raw = String(body.path ?? "").trim();
+      if (!raw) return json(res, 400, { error: "先填一个目录" });
+      const target = NodePath.resolve(raw);
+      try {
+        NodeFs.mkdirSync(target, { recursive: true });
+      } catch (error) {
+        return json(res, 400, { error: `这个目录不可写：${error?.message ?? error}` });
+      }
+      db.settings = { ...(db.settings ?? {}), workspaceDir: target };
+      save();
+      broadcast();
+      return json(res, 200, { ok: true, workspaceDir: target });
     }
 
     // 模型跟着助手/Agent 走，不再是一个全局开关。
@@ -2964,9 +3612,16 @@ function serveStatic(pathname, res) {
   });
 }
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
   console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
+  const urls = lanUrls();
+  if (urls.length) {
+    console.log(`同一局域网的其他机器可打开: ${urls.join("  ")}`);
+    console.log(`配对码: ${db.net?.code ?? "—"}`);
+  }
   console.log(`数据文件: ${DB_FILE}`);
+  // 开机顺手扫一遍，用户打开 Agent 设置时就不用等子进程。
+  scanAgents(true).catch(() => {});
   if (process.argv.includes("--open") && process.platform === "win32") {
     NodeChildProcess.exec(`start "" "http://localhost:${PORT}"`, { shell: "cmd.exe" });
   }

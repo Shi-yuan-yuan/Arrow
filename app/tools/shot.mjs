@@ -20,6 +20,9 @@ const wait = Number(arg("wait", 1200));
 const width = Number(arg("width", 1440));
 const height = Number(arg("height", 900));
 const port = 9333;
+// 换一个 profile 就等于换一台机器：cookie 不共享，可以模拟两个身份同时在线。
+const profile = arg("profile", "data/.edge-shot");
+const debugPort = Number(arg("port", port));
 
 const EDGE = "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe";
 
@@ -27,11 +30,11 @@ const child = NodeChildProcess.spawn(
   EDGE,
   [
     "--headless=new",
-    `--remote-debugging-port=${port}`,
+    `--remote-debugging-port=${debugPort}`,
     "--disable-gpu",
     "--hide-scrollbars",
     "--no-first-run",
-    "--user-data-dir=" + NodePath.resolve("data/.edge-shot"),
+    "--user-data-dir=" + NodePath.resolve(profile),
     `--window-size=${width},${height}`,
     "about:blank",
   ],
@@ -43,7 +46,7 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 async function targetUrl() {
   for (let i = 0; i < 40; i += 1) {
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const response = await fetch(`http://127.0.0.1:${debugPort}/json/list`);
       const list = await response.json();
       const page = list.find((item) => item.type === "page");
       if (page?.webSocketDebuggerUrl) return page.webSocketDebuggerUrl;
