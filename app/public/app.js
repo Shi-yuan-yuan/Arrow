@@ -17,6 +17,8 @@ const state = {
   stickBottom: true,
   seen: new Set(),
   loginPoll: null,
+  agentSettings: null,
+  editingAgentId: null,
 };
 
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -241,8 +243,10 @@ function renderTopbar() {
         <span class="chip ${status.cls}">${status.text}</span>
       </div>
       <div class="head-actions">
+        <button class="icon-btn" data-action="settings-agents" title="Agent 设置" aria-label="Agent 设置">${ico("settings")}</button>
         <button class="icon-btn" data-action="toggle-theme" title="切换深浅色" aria-label="切换深浅色">${ico("theme")}</button>
         ${state.railCollapsed ? `<button class="icon-btn" data-action="toggle-rail" title="展开项目配置" aria-label="展开项目配置">${ico("panel")}</button>` : ""}
+        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
         <button class="btn btn-ghost btn-sm" data-action="invite">${ico("invite", "ico-sm")}邀请</button>
       </div>
     </div>
@@ -431,6 +435,7 @@ function emptyChatHtml(p) {
         <div class="art">${ico("spark", "ico-lg")}</div>
         <div class="big">先接一位助手</div>
         <p>接进来之后，把要做的事说一句，它会一步步做给你看。</p>
+        <button class="btn btn-dark btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button>
       </div>`;
   }
   return `
@@ -876,7 +881,7 @@ function renderRail() {
     <div class="rail-body config-body">
       ${cards}
       <div class="rail-members">
-        <div class="rail-members-head"><span>协作成员</span><button data-action="add-assistant">接入助手</button></div>
+        <div class="rail-members-head"><span>协作成员</span><button class="btn btn-ghost btn-sm" data-action="add-assistant">${ico("plus", "ico-sm")}接入助手</button></div>
         <div class="member-stack">
           ${people.map((person) => `<span title="${esc(person.name)}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`).join("")}
           <span class="member-more">${p.members.length + p.assistants.length} 人</span>
@@ -1084,6 +1089,98 @@ async function startLogin() {
   }
 }
 
+/* ---------- 全局 Agent 设置：先配人，再进项目调用 ---------- */
+
+async function openAgentSettings() {
+  state.editingAgentId = null;
+  el.modalTitle.textContent = "Agent 设置";
+  el.modalBody.innerHTML = `<div class="login-wait"><div class="login-spinner"></div><div class="login-copy"><b>正在读取 Agent 配置…</b><p>稍等一下。</p></div></div>`;
+  el.modal.hidden = false;
+  await loadAgentSettings();
+}
+
+async function loadAgentSettings() {
+  try {
+    const [config, scan] = await Promise.all([api("/api/settings/agents"), api("/api/agents/scan")]);
+    state.agentSettings = { agents: config.agents ?? [], scan: scan.items ?? [] };
+    if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
+    renderAgentSettings();
+  } catch (error) {
+    if (!el.modal.hidden) el.modalBody.innerHTML = `<p class="modal-note">读取失败：${esc(error.message)}</p>`;
+  }
+}
+
+function renderAgentSettings() {
+  const { agents, scan } = state.agentSettings ?? { agents: [], scan: [] };
+  const editing = agents.find((a) => a.id === state.editingAgentId);
+  const values = new Set(scan.map((item) => item.instanceId ?? item.name));
+  if (editing && editing.instanceId) values.add(editing.instanceId);
+  const options = [...values]
+    .map((value) => {
+      const item = scan.find((s) => (s.instanceId ?? s.name) === value);
+      const label = item?.name ?? value;
+      return `<option value="${esc(value)}" ${editing?.instanceId === value ? "selected" : ""}>${esc(label)}</option>`;
+    })
+    .join("");
+
+  const rows = agents
+    .map(
+      (agent) => `
+      <div class="agent-row">
+        <div class="who">
+          <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
+          <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
+        </div>
+        <div class="row-actions">
+          ${agent.primary ? "" : `<button class="btn btn-ghost btn-sm" data-action="agent-primary" data-id="${esc(agent.id)}">设为主</button>`}
+          <button class="btn btn-ghost btn-sm" data-action="agent-edit" data-id="${esc(agent.id)}">编辑</button>
+          <button class="icon-btn" data-action="agent-delete" data-id="${esc(agent.id)}" title="删除" aria-label="删除">${ico("x")}</button>
+        </div>
+      </div>`,
+    )
+    .join("");
+
+  el.modalBody.innerHTML = `
+    <p class="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入助手」直接调用。主 Agent 会排在最前面。</p>
+    <div class="agent-settings-list">${rows || '<p class="modal-note">还没有配置 Agent，用下面的表单加一个。</p>'}</div>
+    <div class="agent-form">
+      <div class="field"><label>名字</label><input id="agName" value="${esc(editing?.name ?? "")}" placeholder="例如：小淀" autocomplete="off" /></div>
+      <div class="field"><label>身份</label><input id="agRole" value="${esc(editing?.role ?? "")}" placeholder="例如：资料负责人" autocomplete="off" /></div>
+      <div class="field"><label>能力</label><input id="agCapability" value="${esc(editing?.capability ?? "")}" placeholder="例如：读资料、列缺口、出提纲" autocomplete="off" /></div>
+      <div class="field">
+        <label>连接本机助手</label>
+        <select id="agInstance">${options}</select>
+        <div class="hint">这里选的是真正干活的助手；身份和能力由上面两项决定。</div>
+      </div>
+      <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>
+    </div>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+      <button class="btn btn-dark" data-action="agent-save">${editing ? "更新 Agent" : "保存 Agent"}</button>
+    </div>`;
+}
+
+async function saveAgent() {
+  const body = {
+    id: state.editingAgentId || undefined,
+    name: $("#agName")?.value.trim() ?? "",
+    role: $("#agRole")?.value.trim() ?? "协作助手",
+    capability: $("#agCapability")?.value.trim() ?? "",
+    instanceId: $("#agInstance")?.value ?? "demo",
+    primary: Boolean($("#agPrimary")?.checked),
+  };
+  if (!body.name) return toast("给 Agent 起个名字");
+  try {
+    await api("/api/settings/agents", { method: "POST", body });
+    state.editingAgentId = null;
+    await loadAgentSettings();
+    await loadState();
+    toast("Agent 已保存");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
 function addTaskModal() {
   openModal(
     "加一步",
@@ -1182,46 +1279,63 @@ const STATUS_MAP = {
 const AGENT_NAMES = { buddycn: "CodeBuddy 桌面版" };
 
 function assistantModal() {
+  const configured = [...(state.data?.agents ?? [])].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
   openModal(
-    "接入助手",
+    "调用 Agent",
     `
-    <div id="scanBox"><p class="modal-note">正在看看这台电脑上有哪些助手…</p></div>
-    <div class="modal-note">预览版里，接入后先以演示身份出现在项目里，真正的对话连接在下一步接上。</div>
-    <div class="modal-actions" style="justify-content:space-between;margin-top:14px">
+    <p class="modal-note">这些是你在「Agent 设置」里配好的人。点「调用」就带着身份和能力进这个项目。</p>
+    <div class="agent-settings-list">
+      ${
+        configured.length
+          ? configured
+              .map(
+                (agent) => `
+            <div class="agent-row">
+              <div class="who">
+                <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
+                <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
+              </div>
+              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}">调用</button>
+            </div>`,
+              )
+              .join("")
+          : '<p class="modal-note">还没有配置 Agent，先去「Agent 设置」配一个。</p>'
+      }
+    </div>
+    <div class="modal-actions" style="justify-content:space-between">
       <button class="btn btn-ghost btn-sm" data-action="manual-assistant">手动添加</button>
-      <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+      <span>
+        <button class="btn btn-ghost btn-sm" data-action="settings-agents">Agent 设置</button>
+        <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+      </span>
     </div>`,
   );
+}
 
-  api("/api/agents/scan")
-    .then((result) => {
-      const box = $("#scanBox");
-      if (!box) return;
-      const items = result.items ?? [];
-      box.innerHTML = items.length
-        ? items
-            .map((item) => {
-              const meta = STATUS_MAP[item.status] ?? STATUS_MAP.unknown;
-              return `
-                <div class="agent-row">
-                  <div class="who">
-                    <strong>${esc(AGENT_NAMES[item.name] ?? item.name)}<span class="badge ${meta.tone}">${meta.text}</span></strong>
-                    <span>${esc(meta.desc)}</span>
-                  </div>
-                  ${
-                    meta.can
-                      ? `<button class="btn btn-ghost btn-sm" data-action="use-agent" data-name="${esc(item.name)}" data-id="${esc(item.instanceId ?? "")}">接入</button>`
-                      : ""
-                  }
-                </div>`;
-            })
-            .join("")
-        : `<p class="modal-note">没有扫到可用的助手，可以点下面的「手动添加」。</p>`;
-    })
-    .catch(() => {
-      const box = $("#scanBox");
-      if (box) box.innerHTML = `<p class="modal-note">这次没扫成功，可以先手动添加。</p>`;
+async function callAgent(agentId) {
+  const p = project();
+  if (!p) return toast("先选一个项目");
+  const agent = (state.data?.agents ?? []).find((a) => a.id === agentId);
+  if (!agent) return toast("没找到这个 Agent");
+  try {
+    const result = await api(`/api/projects/${p.id}/assistants`, {
+      method: "POST",
+      body: {
+        name: agent.name,
+        role: agent.role,
+        capability: agent.capability,
+        instanceId: agent.instanceId,
+        color: agent.color,
+        primary: agent.primary,
+        agentId: agent.id,
+      },
     });
+    closeModal();
+    await loadState();
+    toast(result.duplicate ? `${agent.name} 已经在项目里了` : `${agent.name} 已加入项目`);
+  } catch (error) {
+    toast(error.message);
+  }
 }
 
 function manualAssistantModal() {
@@ -1322,6 +1436,33 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "close-modal") return closeModal();
   if (action === "add-assistant") return assistantModal();
+  if (action === "call-agent") return callAgent(target.dataset.id);
+  if (action === "settings-agents") return openAgentSettings();
+  if (action === "agent-edit") {
+    state.editingAgentId = target.dataset.id ?? null;
+    return renderAgentSettings();
+  }
+  if (action === "agent-delete") {
+    try {
+      await api(`/api/settings/agents/${target.dataset.id}`, { method: "DELETE", body: {} });
+      await loadAgentSettings();
+      await loadState();
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "agent-primary") {
+    try {
+      await api(`/api/settings/agents/${target.dataset.id}/primary`, { method: "POST", body: {} });
+      await loadAgentSettings();
+      await loadState();
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+  if (action === "agent-save") return saveAgent();
   if (action === "manual-assistant") return manualAssistantModal();
   if (action === "add-task") return addTaskModal();
   if (action === "add-file") return addFileModal();

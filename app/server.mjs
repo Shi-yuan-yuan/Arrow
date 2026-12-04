@@ -71,10 +71,47 @@ function defaultConfig(projectId) {
   return normalizeConfig(CONFIG_TEMPLATES[projectId] ?? {});
 }
 
+// 全局 Agent 档案：先在设置里配好身份和能力，项目里再直接调用。
+function defaultAgents() {
+  return [
+    {
+      id: "ag_dian",
+      name: "小淀",
+      role: "资料负责人",
+      capability: "读资料、列缺口、出提纲",
+      instanceId: "demo",
+      color: "#1c1c20",
+      primary: true,
+      status: "ready",
+    },
+    {
+      id: "ag_zhou",
+      name: "小舟",
+      role: "写作负责人",
+      capability: "把结论写成报告初稿",
+      instanceId: "demo",
+      color: "#6b5a45",
+      primary: false,
+      status: "ready",
+    },
+    {
+      id: "ag_cb",
+      name: "CodeBuddy",
+      role: "编码负责人",
+      capability: "写代码、改 bug、跑测试",
+      instanceId: "codebuddy",
+      color: "#3f5a48",
+      primary: false,
+      status: "ready",
+    },
+  ];
+}
+
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 3,
+    version: 4,
+    agents: defaultAgents(),
     me,
     acpSessions: {},
     projects: [
@@ -175,8 +212,12 @@ function load() {
   try {
     const raw = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
     if (raw.version === 3 || raw.version === 2) {
-      raw.version = 3;
+      raw.version = 4;
+      raw.agents = defaultAgents();
+    }
+    if (raw.version === 4) {
       raw.acpSessions = raw.acpSessions ?? {};
+      raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
       for (const project of raw.projects ?? []) {
         const hasConfig = Object.values(project.config ?? {}).some((list) => Array.isArray(list) && list.length);
         project.config = hasConfig ? normalizeConfig(project.config) : defaultConfig(project.id);
@@ -1181,7 +1222,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (pathname === "/api/state" && req.method === "GET") {
       const at = now();
       const projects = db.projects.map((p) => (p.typing && p.typing.until > at ? p : { ...p, typing: undefined }));
-      return json(res, 200, { projects, me: db.me, online: Math.max(clients.size, 1) });
+      return json(res, 200, { projects, agents: db.agents, me: db.me, online: Math.max(clients.size, 1) });
     }
 
     if (pathname === "/api/events" && req.method === "GET") {
@@ -1230,7 +1271,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       return json(res, 201, { project });
     }
 
-    const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+))?$/);
+    const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+)(?:\/([^/]+))?)?$/);
     if (rest) {
       const project = findProject(rest[1]);
       if (!project) return json(res, 404, { error: "没有这个项目" });
@@ -1273,20 +1314,42 @@ const server = NodeHttp.createServer(async (req, res) => {
         const body = await readBody(req);
         const name = String(body.name ?? "").trim();
         if (!name) return json(res, 400, { error: "先给助手起个名字" });
+        const agentId = String(body.agentId ?? "").trim();
+        const duplicate = agentId ? project.assistants.find((a) => a.agentId === agentId) : null;
+        if (duplicate) return json(res, 200, { assistant: duplicate, duplicate: true });
+        const capability = String(body.capability ?? "").trim();
         const assistant = {
           id: uid("a"),
           name,
           role: String(body.role ?? "协作助手"),
           owner: "我",
-          color: "#1c1c20",
+          color: String(body.color ?? "#1c1c20"),
           status: "ready",
-          note: "刚接入，还没有任务",
+          note: capability || "刚接入，还没有任务",
           instanceId: String(body.instanceId ?? "").trim() || undefined,
+          agentId: agentId || undefined,
+          primary: Boolean(body.primary),
+          capability,
         };
-        project.assistants.push(assistant);
+        if (assistant.primary) {
+          for (const other of project.assistants) other.primary = false;
+          project.assistants.unshift(assistant);
+        } else {
+          project.assistants.push(assistant);
+        }
         save();
         broadcast();
         return json(res, 201, { assistant });
+      }
+
+      const assistantMatch = rest[3];
+      if (action === "assistants" && assistantMatch && req.method === "DELETE") {
+        const index = project.assistants.findIndex((a) => a.id === assistantMatch);
+        if (index < 0) return json(res, 404, { error: "没找到这位助手" });
+        project.assistants.splice(index, 1);
+        save();
+        broadcast();
+        return json(res, 200, { ok: true });
       }
 
       if (action === "answers" && req.method === "POST") {
@@ -1378,6 +1441,53 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 200, { task });
       }
       return json(res, 404, { error: "没找到这件事" });
+    }
+
+    if (pathname === "/api/settings/agents" && req.method === "GET") {
+      return json(res, 200, { agents: db.agents });
+    }
+
+    if (pathname === "/api/settings/agents" && req.method === "POST") {
+      const body = await readBody(req);
+      const name = String(body.name ?? "").trim();
+      if (!name) return json(res, 400, { error: "给 Agent 起个名字" });
+      const existing = body.id ? db.agents.find((a) => a.id === body.id) : null;
+      const agent = {
+        id: existing?.id ?? uid("ag"),
+        name,
+        role: String(body.role ?? "协作助手").trim() || "协作助手",
+        capability: String(body.capability ?? "").trim(),
+        instanceId: String(body.instanceId ?? "demo").trim() || "demo",
+        color: existing?.color ?? "#1c1c20",
+        primary: Boolean(body.primary),
+        status: existing?.status ?? "ready",
+      };
+      if (agent.primary) for (const other of db.agents) other.primary = false;
+      if (existing) Object.assign(existing, agent);
+      else db.agents.push(agent);
+      save();
+      broadcast();
+      return json(res, 200, { agent });
+    }
+
+    const agentMatch = pathname.match(/^\/api\/settings\/agents\/([^/]+)$/);
+    if (agentMatch && req.method === "DELETE") {
+      const index = db.agents.findIndex((a) => a.id === agentMatch[1]);
+      if (index < 0) return json(res, 404, { error: "没找到这个 Agent" });
+      db.agents.splice(index, 1);
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
+    }
+
+    const primaryMatch = pathname.match(/^\/api\/settings\/agents\/([^/]+)\/primary$/);
+    if (primaryMatch && req.method === "POST") {
+      const target = db.agents.find((a) => a.id === primaryMatch[1]);
+      if (!target) return json(res, 404, { error: "没找到这个 Agent" });
+      for (const agent of db.agents) agent.primary = agent.id === target.id;
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
     }
 
     if (pathname === "/api/agents/scan" && req.method === "GET") {

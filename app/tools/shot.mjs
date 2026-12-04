@@ -15,6 +15,7 @@ const url = arg("url", "http://localhost:4930");
 const out = NodePath.resolve(arg("out", "data/shot.png"));
 const click = arg("click", "");
 const evaluate = arg("eval", "");
+const evaluateAfter = arg("eval-after", "");
 const wait = Number(arg("wait", 1200));
 const width = Number(arg("width", 1440));
 const height = Number(arg("height", 900));
@@ -90,6 +91,11 @@ if (evaluate) {
   const result = await send("Runtime.evaluate", { expression: evaluate, returnByValue: true });
   console.log("eval:", JSON.stringify(result?.result?.value ?? result));
   await sleep(1200);
+}
+
+if (evaluateAfter) {
+  const result = await send("Runtime.evaluate", { expression: evaluateAfter, returnByValue: true });
+  console.log("eval-after:", JSON.stringify(result?.result?.value ?? result));
 }
 
 const shot = await send("Page.captureScreenshot", { format: "png" });
