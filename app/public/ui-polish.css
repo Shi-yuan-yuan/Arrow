@@ -340,6 +340,38 @@ html[data-theme="dark"] .mention-pop {
   font-size: 10px;
 }
 
+/* 接入前确认：执行器、模型、来源一眼看清 */
+.agent-exec {
+  color: var(--muted);
+  font-size: 11.5px;
+}
+
+.agent-confirm {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.agent-confirm > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.agent-confirm span {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.agent-confirm strong {
+  font-size: 12.5px;
+  text-align: right;
+}
+
 /* 尊重系统的减少动态效果。 */
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -3045,6 +3045,16 @@ function scanAgents(force = false) {
   return runScan();
 }
 
+function commandExists(cmd) {
+  try {
+    const finder = process.platform === "win32" ? "where" : "which";
+    const result = NodeChildProcess.spawnSync(finder, [cmd], { timeout: 4000, windowsHide: true, stdio: "ignore" });
+    return !result.error && result.status === 0;
+  } catch {
+    return false;
+  }
+}
+
 function runScan() {
   return new Promise((resolve) => {
     NodeChildProcess.execFile(
@@ -3077,6 +3087,14 @@ function runScan() {
             name: "Codex",
             message: "本机 Codex，模型按 Agent 设置切换",
             instanceId: "codex",
+          });
+        }
+        if (commandExists("claude")) {
+          merged.set("Claude Code", {
+            status: "configured",
+            name: "Claude Code",
+            message: "本机 Claude Code",
+            instanceId: "claude",
           });
         }
         for (const provider of customModelList()) {

@@ -2026,6 +2026,32 @@ async function openAgentSettings() {
   await loadAgentSettings();
 }
 
+async function scanAgents() {
+  // 8 秒没回来就当失败：宁可让用户点“重新检测”，也别一直转。
+  const scan = await Promise.race([
+    api("/api/agents/scan"),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("检测超时")), 8000)),
+  ]);
+  return scan.items ?? [];
+}
+
+async function rescanAgents() {
+  if (!state.agentSettings) return;
+  state.agentSettings.scanLoaded = false;
+  const select = $("#agInstance");
+  if (select) select.innerHTML = instanceOptionsHtml([], "", false, false);
+  const hint = $("#agInstanceHint");
+  if (hint) hint.textContent = "正在检测本机助手，稍等一下…";
+  try {
+    state.agentSettings.scan = await scanAgents();
+  } catch {
+    state.agentSettings.scan = [];
+    toast("检测失败或超时，请确认本机服务在跑");
+  }
+  state.agentSettings.scanLoaded = true;
+  refreshAgentFormScan(state.agentSettings.scan);
+}
+
 async function loadAgentSettings() {
   try {
     const [config, models, gateway] = await Promise.all([
@@ -2033,17 +2059,29 @@ async function loadAgentSettings() {
       api("/api/settings/models"),
       api("/api/gateway/token"),
     ]);
-    state.agentSettings = { agents: config.agents ?? [], scan: state.agentSettings?.scan ?? [], models, gatewayToken: gateway.token ?? "" };
+    state.agentSettings = {
+      agents: config.agents ?? [],
+      scan: state.agentSettings?.scan ?? [],
+      scanLoaded: state.agentSettings?.scanLoaded ?? false,
+      models,
+      gatewayToken: gateway.token ?? "",
+    };
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
     // 扫本机助手要几秒，不挡着设置页先出来；扫完只补下拉框，不冲掉正在填的表单。
-    api("/api/agents/scan")
-      .then((scan) => {
+    // 加硬超时：请求万一挂住，界面也不会永远停在“正在检测”。
+    scanAgents()
+      .then((items) => {
         if (!state.agentSettings) return;
-        state.agentSettings.scan = scan.items ?? [];
+        state.agentSettings.scan = items;
+        state.agentSettings.scanLoaded = true;
         if (!el.modal.hidden && el.modalTitle.textContent === "Agent 设置") refreshAgentFormScan(state.agentSettings.scan);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!state.agentSettings) return;
+        state.agentSettings.scanLoaded = true;
+        if (!el.modal.hidden && el.modalTitle.textContent === "Agent 设置") refreshAgentFormScan(state.agentSettings.scan);
+      });
   } catch (error) {
     if (!el.modal.hidden) {
       el.modalBody.innerHTML = `
@@ -2068,7 +2106,8 @@ function unavailableHint(items) {
     .join("、")}`;
 }
 
-function instanceOptionsHtml(items, selected, editingDemo = false) {  if (!items.length) return '<option value="">正在检测本机助手…</option>';
+function instanceOptionsHtml(items, selected, editingDemo = false, scanLoaded = true) {
+  if (!scanLoaded) return '<option value="">正在检测本机助手…</option>';
   const values = new Set(usableScans(items).map((item) => item.instanceId ?? item.name));
   if (editingDemo) values.add("demo");
   if (!values.size) return '<option value="">没有可用的执行器</option>';
@@ -2081,8 +2120,8 @@ function instanceOptionsHtml(items, selected, editingDemo = false) {  if (!items
     .join("");
 }
 
-function instanceHintText(items, editingDemo = false) {
-  if (!items.length) return "正在检测本机助手，稍等一下…";
+function instanceHintText(items, editingDemo = false, scanLoaded = true) {
+  if (!scanLoaded) return "正在检测本机助手，稍等一下…";
   if (usableScans(items).length) {
     return editingDemo
       ? "当前是演示助手，不会真正干活；换成下面任意一个真实执行器再保存。"
@@ -2099,12 +2138,13 @@ function refreshAgentFormScan(items) {
   if (!select) return;
   const editing = (state.agentSettings?.agents ?? []).find((a) => a.id === state.editingAgentId);
   const editingDemo = editing?.instanceId === "demo";
+  const scanLoaded = state.agentSettings?.scanLoaded ?? false;
   const real = usableScans(items);
   const current = select.value;
   const selected = current || editing?.instanceId || real[0]?.instanceId || "";
-  select.innerHTML = instanceOptionsHtml(items, selected, editingDemo);
+  select.innerHTML = instanceOptionsHtml(items, selected, editingDemo, scanLoaded);
   const hint = $("#agInstanceHint");
-  if (hint) hint.textContent = instanceHintText(items, editingDemo);
+  if (hint) hint.textContent = instanceHintText(items, editingDemo, scanLoaded);
   const more = $("#agInstanceMore");
   if (more) {
     const text = unavailableHint(items);
@@ -2125,9 +2165,10 @@ function renderAgentSettings() {
     };
   const editing = agents.find((a) => a.id === state.editingAgentId);
   const editingDemo = editing?.instanceId === "demo";
+  const scanLoaded = settings.scanLoaded ?? false;
   const realScan = usableScans(scan);
   const selectedInstance = editing?.instanceId ?? realScan[0]?.instanceId ?? "";
-  const options = instanceOptionsHtml(scan, selectedInstance, editingDemo);
+  const options = instanceOptionsHtml(scan, selectedInstance, editingDemo, scanLoaded);
 
   const modelOptionsFor = (instanceId, selected = "") => {
     const provider = (models?.providers ?? []).find((item) => item.instanceId === instanceId);
@@ -2177,7 +2218,8 @@ function renderAgentSettings() {
       <div class="field">
         <label>连接本机助手</label>
         <select id="agInstance">${options}</select>
-        <div class="hint" id="agInstanceHint">${esc(instanceHintText(scan, editingDemo))}</div>
+        <div class="hint" id="agInstanceHint">${esc(instanceHintText(scan, editingDemo, scanLoaded))}</div>
+        <button class="btn btn-ghost btn-sm" type="button" data-action="agent-rescan">重新检测</button>
         <div class="hint tz-dim" id="agInstanceMore"${unavailableHint(scan) ? "" : " hidden"}>${esc(unavailableHint(scan))}</div>
       </div>
       <div class="field">
@@ -2544,7 +2586,27 @@ function executorAvailable(agent) {
   if (id.startsWith("api:")) return true;
   const scan = state.agentSettings?.scan ?? [];
   if (!scan.length) return true; // 还没扫完，先别拦
-  return scan.some((item) => (item.instanceId ?? item.name) === id && item.status === "configured");
+  const match = scan.find((item) => (item.instanceId ?? item.name) === id);
+  if (!match) return false;
+  return match.status === "configured";
+}
+
+function agentModelLabel(agent) {
+  const id = String(agent?.instanceId ?? "");
+  if (id === "demo") return "无（演示）";
+  if (agent?.model) return agent.model;
+  const provider = (state.agentSettings?.models?.providers ?? []).find((item) => item.instanceId === id);
+  return provider?.current || provider?.models?.[0]?.label || "跟随该 CLI 的默认模型";
+}
+
+function agentModelSource(agent) {
+  const id = String(agent?.instanceId ?? "");
+  if (id === "demo") return "演示数据，不会真的调用模型";
+  if (id.startsWith("api:")) return "来自你在「模型」页添加的 API 模型";
+  if (id === "codebuddy") return "来自本机 CodeBuddy Code 的登录与配置";
+  if (id === "codex") return "来自本机 Codex 的登录与配置";
+  if (id === "claude") return "来自本机 Claude Code 的登录与配置";
+  return "来自本机执行器的配置";
 }
 
 function assistantModal() {
@@ -2554,7 +2616,7 @@ function assistantModal() {
   openModal(
     "接入 Agent",
     `
-    <p class="modal-note">「接入」只是把身份带进项目；真正干活的是它连接的执行器。演示 Agent 不会真正干活，已隐藏。</p>
+    <p class="modal-note">这些是你配置过、或从本机检测到的 Agent。点「接入」会先确认执行器和模型，不会直接拉进项目；模型不对就点「设置」先改。</p>
     <div class="agent-settings-list">
       ${
         configured.length
@@ -2567,8 +2629,13 @@ function assistantModal() {
                 <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
                 <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
                 <span class="agent-exec">执行：${esc(executorLabel(agent))}${available ? "" : " · 本实例不可用"}</span>
+                <span class="agent-exec">模型：${esc(agentModelLabel(agent))}</span>
+                <span class="agent-exec">${esc(agentModelSource(agent))}</span>
               </div>
-              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}" ${available ? "" : 'disabled title="这个执行器在当前实例上不可用"'}>接入</button>
+              <div class="row-actions">
+                <button class="btn btn-ghost btn-sm" data-action="agent-setup" data-id="${esc(agent.id)}">设置</button>
+                <button class="btn btn-dark btn-sm" data-action="agent-add-confirm" data-id="${esc(agent.id)}" ${available ? "" : 'disabled title="这个执行器在当前实例上不可用"'}>接入</button>
+              </div>
             </div>`;
               })
               .join("")
@@ -2579,6 +2646,33 @@ function assistantModal() {
     <div class="modal-actions">
       <button class="btn btn-ghost btn-sm" data-action="settings-agents">Agent 设置</button>
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
+    </div>`,
+  );
+}
+
+function openAgentConfirm(agentId) {
+  const agent = (state.data?.agents ?? []).find((a) => a.id === agentId);
+  if (!agent) return toast("没找到这个 Agent");
+  const available = executorAvailable(agent);
+  openModal(
+    "确认接入",
+    `
+    <p class="modal-note">接入后，在当前项目里 @ <b>${esc(agent.name)}</b> 就会真的调用下面的执行器和模型。</p>
+    <div class="agent-confirm">
+      <div><span>执行器</span><strong>${esc(executorLabel(agent))}</strong></div>
+      <div><span>模型</span><strong>${esc(agentModelLabel(agent))}</strong></div>
+      <div><span>来源</span><strong>${esc(agentModelSource(agent))}</strong></div>
+      <div><span>状态</span><strong>${available ? "当前实例可用" : "当前实例不可用"}</strong></div>
+    </div>
+    <p class="modal-note">${
+      available
+        ? "如果这不是你想要的模型，先点「先设置」改，再回来接入。"
+        : "当前实例跑不了这个执行器；先换执行器，或在「模型」页添加 API 模型。"
+    }</p>
+    <div class="modal-actions">
+      <button class="btn btn-ghost" data-action="agent-setup" data-id="${esc(agent.id)}">先设置</button>
+      <button class="btn btn-ghost" data-action="close-modal">取消</button>
+      <button class="btn btn-dark" data-action="call-agent" data-id="${esc(agent.id)}" ${available ? "" : "disabled"}>确认接入</button>
     </div>`,
   );
 }
@@ -2737,6 +2831,7 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "settings-agents") return openAgentSettings();
+  if (action === "agent-rescan") return rescanAgents();
   if (action === "agent-model") return openAgentModel(target.dataset.id);
   if (action === "model-choose") return chooseAgentModel(target.dataset.id, target.dataset.model);
   if (action === "model-custom") {
@@ -2751,6 +2846,18 @@ document.addEventListener("click", async (event) => {
   if (action === "agent-edit") {
     state.editingAgentId = target.dataset.id ?? null;
     return renderAgentSettings();
+  }
+  if (action === "agent-add-confirm") {
+    return openAgentConfirm(target.dataset.id);
+  }
+  if (action === "agent-setup") {
+    const id = target.dataset.id ?? null;
+    state.editingAgentId = id;
+    el.modalTitle.textContent = "Agent 设置";
+    el.modal.hidden = false;
+    el.modalBody.innerHTML = `<div class="login-wait"><div class="login-spinner"></div><div class="login-copy"><b>正在读取 Agent 配置…</b><p>稍等一下。</p></div></div>`;
+    await loadAgentSettings();
+    return;
   }
   if (action === "agent-delete") {
     try {
