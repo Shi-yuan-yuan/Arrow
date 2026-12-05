@@ -2282,6 +2282,28 @@ function openAgentModel(agentId) {
   renderAgentModelPicker(agentId, false);
 }
 
+const MODEL_MARK_SVG = {
+  deepseek:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.2 12.6c2.9-.5 5.2-2 7-4.4 2.6 3.5 5.4 5 8.6 4.6-.8 3.6-3.8 6.2-7.6 6.2-3.4 0-6.3-2.3-8-6.4Z" fill="currentColor"/><circle cx="9.2" cy="12.4" r="1.1" fill="#0b0d12"/></svg>',
+  step:
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="6" height="6" fill="currentColor"/><rect x="12" y="12" width="6" height="6" fill="currentColor"/><rect x="12" y="5" width="6" height="6" fill="currentColor" opacity=".55"/><rect x="5" y="12" width="6" height="6" fill="currentColor" opacity=".55"/></svg>',
+};
+
+function modelBrand(model) {
+  const text = `${model?.id ?? ""} ${model?.label ?? ""}`.toLowerCase();
+  if (text.includes("kimi")) return { key: "kimi", mark: "K" };
+  if (text.includes("deepseek")) return { key: "deepseek", svg: MODEL_MARK_SVG.deepseek };
+  if (text.includes("step")) return { key: "step", svg: MODEL_MARK_SVG.step };
+  if (text.includes("xiaomi")) return { key: "xiaomi", mark: "mi" };
+  if (text.includes("claude")) return { key: "claude", mark: "A" };
+  if (text.includes("gemini")) return { key: "gemini", mark: "G" };
+  if (text.includes("glm")) return { key: "glm", mark: "G" };
+  if (text.includes("hunyuan") || /\bhy[34]/.test(text)) return { key: "hunyuan", mark: "H" };
+  if (text.includes("qwen")) return { key: "qwen", mark: "Q" };
+  if (text.includes("gpt") || text.includes("openai")) return { key: "openai", mark: "O" };
+  return { key: "custom", mark: String(model?.label ?? model?.id ?? "?").slice(0, 1).toUpperCase() };
+}
+
 function renderAgentModelPicker(agentId, customMode) {
   const settings = state.agentSettings;
   const agent = (settings?.agents ?? []).find((item) => item.id === agentId);
@@ -2297,19 +2319,24 @@ function renderAgentModelPicker(agentId, customMode) {
     <div class="model-picker">
       ${
         list
-          .map(
-            (model) => `
+          .map((model) => {
+            const brand = modelBrand(model);
+            const recommended = (model.tags ?? []).includes("推荐");
+            return `
         <button class="model-row ${model.id === current ? "active" : ""}" data-action="model-choose" data-id="${esc(agentId)}" data-model="${esc(model.id)}">
-          <span class="model-mark">${esc(String(model.label || model.id).slice(0, 1))}</span>
+          <span class="model-mark brand-${brand.key}">${brand.svg ?? `<span>${esc(brand.mark)}</span>`}</span>
           <span class="model-copy"><strong>${esc(model.label)}</strong><small>${esc(model.note ?? "")}</small></span>
-          <span class="model-tags">${(model.tags ?? []).map((tag) => `<span class="model-tag">${esc(tag)}</span>`).join("")}</span>
+          ${recommended ? '<span class="model-tag">推荐</span>' : ""}
           ${model.id === current ? '<span class="model-check">✓</span>' : ""}
-        </button>`,
-          )
+        </button>`;
+          })
           .join("") ||
         `<p class="modal-note">这个助手没有公布模型清单，可以直接填模型 ID。</p>`
       }
-      <button class="model-row custom" data-action="model-custom" data-id="${esc(agentId)}">配置自定义模型</button>
+      <button class="model-row custom" data-action="model-custom" data-id="${esc(agentId)}">
+        <span class="model-mark brand-custom"><span>+</span></span>
+        <span class="model-copy"><strong>配置自定义模型</strong><small>填这个助手认识的模型 ID</small></span>
+      </button>
       ${
         customMode
           ? `<div class="field"><label>模型 ID</label><input id="customModel" value="${esc(current)}" placeholder="例如 gpt-6-sol" autocomplete="off" /><div class="hint">填这个助手真正认识的模型 ID。</div></div>

@@ -1141,7 +1141,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       try {
         const result = await client.send("session/prompt", {
           sessionId: client.sessionId,
-          prompt: [{ type: "text", text: String(userText) }],
+          prompt: [{ type: "text", text: personaPreamble(assistant) + String(userText) }],
         });
         stopReason = result?.stopReason ?? "end_turn";
       } catch (error) {
@@ -1346,7 +1346,8 @@ function scheduleCodexReply(projectId, userText, assistant) {
 
   const saved = db.acpSessions?.[sessionKey];
   const history = (saved?.transcript ?? []).slice(-10).join("\n");
-  const prompt = history ? `之前的对话：\n${history}\n\n现在：${userText}` : String(userText);
+  const body = history ? `之前的对话：\n${history}\n\n现在：${userText}` : String(userText);
+  const prompt = personaPreamble(assistant) + body;
   const child = NodeChildProcess.spawn(
     process.execPath,
     [cli, "exec", "--json", "--skip-git-repo-check", "-m", model, prompt],
@@ -1885,6 +1886,16 @@ function teamProvider() {
     if (hit) return hit;
   }
   return usable.find((item) => /team|团队/i.test(`${item.id} ${item.name}`)) ?? usable[0];
+}
+
+function personaPreamble(assistant) {
+  if (!assistant) return "";
+  const bits = [];
+  if (assistant.name) bits.push(`你是「${assistant.name}」。`);
+  if (assistant.role) bits.push(`身份：${assistant.role}。`);
+  if (assistant.capability) bits.push(`你能做：${assistant.capability}。`);
+  if (bits.length < 2) return "";
+  return `${bits.join("")}回答用简体中文；只做分内的事，不要冒充其他成员。\n\n`;
 }
 
 async function scheduleTeamAssistantReply(projectId, userText) {
@@ -4842,7 +4853,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     taskId,
     projectId,
     channel,
-    text: userText,
+    text: personaPreamble(assistant) + String(userText),
     requiredCapabilities: required,
     context: (project.messages ?? []).slice(-6).map((m) => ({ author: m.author, text: String(m.text ?? "").slice(0, 300) })),
     permissions: { canWrite: required.includes("write") },

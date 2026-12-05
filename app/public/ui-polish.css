@@ -391,6 +391,111 @@ html[data-theme="dark"] .mention-pop {
   line-height: 1.6;
 }
 
+/* 模型选择：大图标 + 名称 + 深色选中行 */
+.model-picker {
+  gap: 3px;
+}
+
+.model-row {
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+}
+
+.model-row.active {
+  border-color: transparent;
+  background: var(--selected);
+}
+
+.model-mark {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border: 0;
+  border-radius: 11px;
+  background: #111114;
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+  position: relative;
+  overflow: hidden;
+}
+
+.model-mark svg {
+  width: 24px;
+  height: 24px;
+}
+
+.model-mark > span {
+  line-height: 1;
+}
+
+.brand-kimi {
+  background: #000;
+}
+
+.brand-kimi::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #4d8dff;
+}
+
+.brand-deepseek {
+  background: #17243c;
+  color: #7aa2ff;
+}
+
+.brand-step {
+  background: #000;
+}
+
+.brand-xiaomi {
+  background: #ff6900;
+  font-size: 11px;
+}
+
+.brand-claude {
+  background: #d97757;
+}
+
+.brand-gemini {
+  background: #1a73e8;
+}
+
+.brand-glm {
+  background: #0f6b5c;
+}
+
+.brand-hunyuan {
+  background: #1c4fd8;
+}
+
+.brand-qwen {
+  background: #5b3df5;
+}
+
+.brand-openai {
+  background: #0d0d0d;
+}
+
+.brand-custom {
+  background: #2a2a30;
+  color: #ddd;
+}
+
+.model-copy strong {
+  font-size: 14px;
+}
+
+.model-copy small {
+  font-size: 11.5px;
+}
+
 /* 尊重系统的减少动态效果。 */
 @media (prefers-reduced-motion: reduce) {
   *,
