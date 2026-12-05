@@ -2549,6 +2549,26 @@ function providerKind(instanceId, instance = null) {
 }
 
 // Codex 的模型清单以本机 models.json 为准，不自己编。
+function codebuddyCustomModelIds() {
+  const file = NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codebuddy", "models.json");
+  try {
+    const data = JSON.parse(NodeFs.readFileSync(file, "utf8"));
+    return new Set(
+      (Array.isArray(data.models) ? data.models : [])
+        .filter((item) => item?.id && item?.url)
+        .map((item) => String(item.id)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+// 我们目录里给自定义模型加了 custom-local: 前缀，CodeBuddy 自己只认裸 id。
+function codebuddyModelId(model) {
+  const raw = String(model ?? "");
+  return raw.startsWith("custom-local:") ? raw.slice("custom-local:".length) : raw;
+}
+
 function codexModelCatalog() {
   const file = NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codex", "models.json");
   try {
@@ -2595,8 +2615,10 @@ function agentModel(agent) {
   const profile = agent.agentId ? db.agents?.find((item) => item.id === agent.agentId) : null;
   const picked = profile?.model || db.models?.[agent.instanceId] || defaultModelFor(agent.instanceId);
   // CodeBuddy CLI 只认自己的模型目录；把 API 模型 id 塞给它，会在 session/prompt 报 Internal error。
-  if (providerKind(agent.instanceId) === "codebuddy" && picked && (String(picked).startsWith("custom-local:") || !CODEBUDDY_MODELS.some((item) => item.id === picked))) {
-    return defaultModelFor(agent.instanceId);
+  if (providerKind(agent.instanceId) === "codebuddy" && picked) {
+    const realId = codebuddyModelId(picked);
+    const ok = CODEBUDDY_MODELS.some((item) => item.id === realId) || codebuddyCustomModelIds().has(realId);
+    if (!ok) return defaultModelFor(agent.instanceId);
   }
   return picked;
 }
@@ -2606,7 +2628,9 @@ function modelLaunchArgs(instanceId, instance, model) {
   const kind = providerKind(instanceId, instance);
   // CodeBuddy 只认自己的模型目录；把 API 模型 id 传进 CLI 会直接 Internal error。
   if (kind === "codebuddy") {
-    return !String(model).startsWith("custom-local:") && CODEBUDDY_MODELS.some((item) => item.id === model) ? ["--model", model] : [];
+    const realId = codebuddyModelId(model);
+    const ok = CODEBUDDY_MODELS.some((item) => item.id === realId) || codebuddyCustomModelIds().has(realId);
+    return ok ? ["--model", realId] : [];
   }
   const template = instance?.config?.modelArgs;
   if (Array.isArray(template) && template.length) {
