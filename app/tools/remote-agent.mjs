@@ -25,6 +25,7 @@ const models = arg("models", "")
   .map((item) => item.trim())
   .filter(Boolean);
 const defaultModel = arg("model", models[0] ?? "");
+const artifactFolder = arg("folder", "");
 const artifacts = arg("artifacts", "")
   .split(",")
   .map((item) => item.trim())
@@ -123,7 +124,10 @@ function connect() {
             type: "task.done",
             taskId: message.taskId,
             summary: text.slice(0, 120),
-            artifacts: artifacts.map((item) => ({ name: item })),
+            artifacts: artifacts.map((name) => ({
+              name,
+              ...(artifactFolder ? { folder: artifactFolder } : {}),
+            })),
             usage: { tokens: Math.ceil(text.length / 2) },
           }),
         );

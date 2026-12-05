@@ -1683,7 +1683,7 @@ function runCustomTool(call, options = {}) {
           name: base,
           by: options.agentName ?? "助手",
           size: content.length > 1024 ? `${Math.round(content.length / 1024)} KB` : `${content.length} B`,
-          folder: "Agent 产物",
+          folder: resolveArtifactFolder(project, base, options.artifactFolder),
           path: NodePath.relative(root, file).split(NodePath.sep).join("/"),
         });
         // 云端实例没有持久工作区，Agent 写出的文件要同步进对象存储，否则资产区只有名字、下载会失败。
@@ -1817,6 +1817,7 @@ function scheduleCustomReply(projectId, userText, assistant) {
     workspace: workspaceDir,
     projectId,
     agentName: assistant.name,
+    artifactFolder: agentArtifactFolder(assistant),
     onActivity: (title) => {
       const ex = executions.get(run.id);
       if (!ex || ex.status !== "working") return;
@@ -2275,6 +2276,29 @@ function readRawBody(req, limit = 50 * 1024 * 1024) {
 }
 
 // Agent 产物/改动统一走这里登记，自动建文件夹。
+function inferArtifactFolder(name) {
+  const n = String(name ?? "").toLowerCase();
+  if (/\.(xlsx?|csv|pdf|pptx?)$/.test(n) || /报表|报告|数据/.test(n)) return "报表";
+  if (/\.(py|js|mjs|cjs|ts|java|go|rs|cpp|sh|json|ya?ml)$/.test(n) || /代码|脚本|模块/.test(n)) return "代码";
+  if (/\.(png|jpe?g|gif|webp|svg)$/.test(n)) return "图片";
+  if (/\.(md|docx?|txt)$/.test(n)) return "文档";
+  return "Agent 产物";
+}
+
+function resolveArtifactFolder(project, name, preferred = "") {
+  const wanted = safeFileName(preferred || inferArtifactFolder(name), "Agent 产物");
+  const folders = Array.isArray(project.assetFolders) && project.assetFolders.length
+    ? project.assetFolders
+    : ["未分类"];
+  if (!folders.includes(wanted)) project.assetFolders = [...folders, wanted];
+  return wanted;
+}
+
+function agentArtifactFolder(assistant) {
+  const saved = db.agents?.find((a) => a.id === assistant?.agentId)?.artifactFolder ?? "";
+  return String(assistant?.artifactFolder ?? saved ?? "").trim();
+}
+
 function addAssetRecord(project, { name, by, size, folder = "未分类", path = "", key = "", storage = "" }) {
   if (!project || !name) return null;
   project.files = Array.isArray(project.files) ? project.files : [];
@@ -2845,7 +2869,7 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
               const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
               if (project) {
                 const content = String(message.params?.content ?? "");
-                const folder = "Agent 产物";
+                const folder = resolveArtifactFolder(project, name, "");
                 const record = addAssetRecord(project, {
                   name,
                   by: "助手",
@@ -4054,6 +4078,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         const duplicate = agentId ? project.assistants.find((a) => a.agentId === agentId) : null;
         if (duplicate) return json(res, 200, { assistant: duplicate, duplicate: true });
         const capability = String(body.capability ?? "").trim();
+        const artifactFolder = safeFileName(String(body.artifactFolder ?? "").trim(), "");
         const assistant = {
           id: uid("a"),
           name,
@@ -4066,6 +4091,7 @@ const server = NodeHttp.createServer(async (req, res) => {
           agentId: agentId || undefined,
           primary: Boolean(body.primary),
           capability,
+          ...(artifactFolder ? { artifactFolder } : {}),
         };
         if (assistant.primary) {
           for (const other of project.assistants) other.primary = false;
@@ -4590,11 +4616,13 @@ function cliModels(id) {
       const model = String(
         body.model ?? (existing?.instanceId === instanceId ? existing?.model : "") ?? "",
       ).trim();
+      const artifactFolder = safeFileName(String(body.artifactFolder ?? "").trim(), "");
       const agent = {
         id: existing?.id ?? uid("ag"),
         name,
         role: String(body.role ?? "协作助手").trim() || "协作助手",
         capability: String(body.capability ?? "").trim(),
+        ...(artifactFolder ? { artifactFolder } : {}),
         instanceId,
         model: model || undefined,
         color: existing?.color ?? "#1c1c20",
@@ -4815,8 +4843,11 @@ const remoteHub = mountRemoteAgents(server, {
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
       });
-      // 远端交回的产物统一登记到「Agent 产物」，谁交的写在 by 上。
+      // 远端交回的产物按规则分类，谁交的写在 by 上。
       const artifactNames = [];
+      const artifactAssistant = (project.assistants ?? []).find(
+        (a) => a.transport === "remote" && a.remoteId === link.agentId,
+      );
       for (const artifact of Array.isArray(message.artifacts) ? message.artifacts : []) {
         const name = safeFileName(typeof artifact === "string" ? artifact : artifact?.name, "");
         if (!name) continue;
@@ -4824,7 +4855,7 @@ const remoteHub = mountRemoteAgents(server, {
           name,
           by: link.name,
           size: String(artifact?.size ?? "远端产物").slice(0, 20),
-          folder: "Agent 产物",
+          folder: resolveArtifactFolder(project, name, artifact?.folder || agentArtifactFolder(artifactAssistant)),
         });
         // 文件本体在对方的机器上，这里只登记名字与主人，别让人误以为是本机文件。
         if (record) {
@@ -4943,6 +4974,8 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     channel,
     text: personaPreamble(assistant) + String(userText),
     requiredCapabilities: required,
+    folders: [...(project.assetFolders ?? [])],
+    artifactFolder: agentArtifactFolder(assistant),
     context: (project.messages ?? []).slice(-6).map((m) => ({ author: m.author, text: String(m.text ?? "").slice(0, 300) })),
     permissions: { canWrite: required.includes("write") },
   });
