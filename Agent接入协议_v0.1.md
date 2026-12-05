@@ -24,16 +24,22 @@
 **必须是客户端出站连接。** 别人的 Agent 跑在笔记本或公司内网，没有公网地址可调；让它主动连上来，NAT 和防火墙都不用改。
 
 ```
-Agent 进程  ──(wss://host/agent/ws?token=...)──▶  同舟服务
+Agent 进程  ──(wss://host/agent/ws?token=<接入码>)──▶  同舟服务
 ```
+
+**接入码按人签发**（`POST /api/projects/<项目>/agents/pair {owner}`，owner 必须在成员里）。用哪张码连上来，服务端就认谁——`hello` 里的 `owner` 只在没有接入码时才参考（兼容旧网关 token）。接入码可用 `DELETE ...?code=` 撤销。
 
 握手后第一条消息必须是 `hello`，服务端回 `welcome`，之后进入事件循环。
 
 | 消息 | 方向 | 必填字段 |
 | --- | --- | --- |
-| `hello` | Agent → 服务 | `agentId`、`name`、`owner`、`version`、`capabilities[]`、`projects[]` |
+| `hello` | Agent → 服务 | `agentId`、`name`、`version`、`capabilities[]`、`projects[]`；有接入码时 `owner` 可省 |
 | `welcome` | 服务 → Agent | `sessionId`、`serverTime`、`heartbeatSec` |
 | `ping` / `pong` | 双向 | 无（30s 一次，两次没回应判离线） |
+
+**断线重连**：客户端应在 1s、2s、4s…（上限 10s）内重连，最多 10 次；服务端按 `remoteId` 复用原记录，不重复入册。
+
+**回话超时**：服务端默认 60 秒（`TZ_REMOTE_TIMEOUT_SEC` 可调），超时在会话里说明「N 秒没有回话」，不留假"正在输入"。
 
 `capabilities` 取值先定这几个，够用再扩：
 `chat`（能对话）、`read`（能读资料）、`write`（能改文件）、`tool`（能调工具）、`dispatch`（能当主 Agent 拆活）。

@@ -51,10 +51,10 @@ async function waitFor(label, check, timeoutMs = 20_000) {
   throw new Error(`等待超时：${label}`);
 }
 
-function spawnAgent({ name, owner, token }) {
+function spawnAgent({ name, token }) {
   const child = NodeChildProcess.spawn(
     process.execPath,
-    ["tools/remote-agent.mjs", "--url", BASE, "--token", token, "--name", name, "--owner", owner, "--projects", "p_water"],
+    ["tools/remote-agent.mjs", "--url", BASE, "--token", token, "--name", name, "--projects", "p_water"],
     { stdio: "ignore" },
   );
   agents.push({ name, child });
@@ -78,12 +78,12 @@ async function main() {
   await waitFor("服务启动", async () => (await fetch(`${BASE}/api/host`)).ok, 25_000);
   record("服务实例启动", true, `port=${PORT}`);
 
-  const token = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8")).gateway?.token ?? "";
-  record("取到网关 token", Boolean(token), `${token.slice(0, 6)}…`);
+  const pairChen = await post("/api/projects/p_water/agents/pair", { owner: "陈老师" });
+  record("按人签发接入码", Boolean(pairChen.code), `陈老师 → ${pairChen.code}（主人由服务端认定）`);
 
   console.log("— 起两个远端 Agent 进程 —");
-  spawnAgent({ name: "陈老师的助手", owner: "陈老师", token });
-  spawnAgent({ name: "小赵的助手", owner: "小赵", token });
+  spawnAgent({ name: "陈老师的助手", token: pairChen.code });
+  spawnAgent({ name: "小赵的助手", token: (await post("/api/projects/p_water/agents/pair", { owner: "小赵" })).code });
 
   const state = await waitFor("两个 Agent 上线", async () => {
     const data = await get("/api/state");

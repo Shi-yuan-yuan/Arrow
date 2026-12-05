@@ -205,9 +205,10 @@ export function mountRemoteAgents(server, options = {}) {
         link = {
           agentId,
           name: String(message.name ?? agentId).slice(0, 24),
-          owner: String(message.owner ?? verdict.owner ?? "").slice(0, 24),
+          // 服务端认得出主人（接入码）时以服务端为准，认不出才用 Agent 自报的。
+          owner: String(verdict.owner ?? message.owner ?? "").slice(0, 24),
           capabilities: Array.isArray(message.capabilities) ? message.capabilities.slice(0, 12) : [],
-          projects: Array.isArray(message.projects) ? message.projects.slice(0, 20) : [],
+          projects: verdict.projectId ? [verdict.projectId] : Array.isArray(message.projects) ? message.projects.slice(0, 20) : [],
           socket,
           state,
           connectedAt: Date.now(),

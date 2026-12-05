@@ -14,7 +14,6 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const rows = [];
 const children = [];
 let server = null;
-let TOKEN = "";
 
 function verdict(rule, ok, evidence) {
   rows.push({ rule, ok, evidence });
@@ -33,7 +32,11 @@ async function post(path, body) {
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
   });
-  return response.json().catch(() => ({}));
+  return { status: response.status, body: await response.json().catch(() => ({})) };
+}
+
+async function pair(owner) {
+  return post("/api/projects/p_water/agents/pair", { owner });
 }
 
 async function waitFor(check, timeoutMs = 15_000) {
@@ -52,8 +55,9 @@ async function waitFor(check, timeoutMs = 15_000) {
 
 const projectState = (data) => data.projects.find((item) => item.id === "p_water");
 
-function spawnAgent({ script = "tools/remote-agent.mjs", name, owner, caps = "chat", dump = "", id = "" }) {
-  const argv = [script, "--url", BASE, "--token", TOKEN, "--name", name, "--owner", owner, "--caps", caps];
+function spawnAgent({ script = "tools/remote-agent.mjs", name, token, owner = "", caps = "chat", dump = "", id = "" }) {
+  const argv = [script, "--url", BASE, "--token", token, "--name", name, "--caps", caps];
+  if (owner) argv.push("--owner", owner);
   if (dump) argv.push("--dump", dump);
   if (id) argv.push("--id", id);
   const child = NodeChildProcess.spawn(process.execPath, argv, { stdio: "ignore" });
@@ -73,34 +77,25 @@ async function main() {
   NodeFs.closeSync(outFd);
   NodeFs.closeSync(errFd);
   await waitFor(async () => (await fetch(`${BASE}/api/host`)).ok, 25_000);
-  TOKEN = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8")).gateway?.token ?? "";
+  const legacyToken = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8")).gateway?.token ?? "";
   const members = projectState(await get("/api/state")).members.map((m) => m.name);
 
   // ---------- 规则一：权限跟人走 ----------
-  spawnAgent({ name: "路人的助手", owner: "路人甲" });
+  const deniedPair = await pair("路人甲");
+  spawnAgent({ name: "路人的助手", token: legacyToken, owner: "路人甲" });
   await sleep(1500);
-  const outsider = (await get("/api/state")).projects
-    .flatMap((p) => (p.assistants ?? []).filter((a) => a.name === "路人的助手").map((a) => ({ p: p.name, a })));
-  let outsiderReplied = false;
-  if (outsider.length) {
-    await post("/api/projects/p_water/messages", { text: "@路人的助手 你是谁", channel: "collab" });
-    outsiderReplied = Boolean(
-      await waitFor(async () => {
-        const project = projectState(await get("/api/state"));
-        return project.messages.find((item) => item.author === "路人的助手") ?? null;
-      }, 5000),
-    );
-  }
+  const outsider = (await get("/api/state")).projects.flatMap((p) =>
+    (p.assistants ?? []).filter((a) => a.name === "路人的助手"),
+  );
   verdict(
     "规则一 · 权限跟人走",
-    outsider.length === 0 && !outsiderReplied,
-    outsider.length === 0
-      ? `owner=路人甲 不在成员（${members.join("、")}）里，未被写入任何项目名单，@ 也不派活`
-      : `owner 不在成员里，却仍被写入「${outsider[0].p}」${outsiderReplied ? "并成功回话" : ""}`,
+    deniedPair.status === 400 && outsider.length === 0,
+    `给非成员「路人甲」签发接入码 → ${deniedPair.status}；用旧网关 token 自称路人甲 → 未被写入任何项目名单（成员：${members.join("、")}）`,
   );
 
   // ---------- 规则二：能力声明 ----------
-  const chatAgent = spawnAgent({ name: "只会聊天的助手", owner: "陈老师", caps: "chat" });
+  const pairChen = await pair("陈老师");
+  const chatAgent = spawnAgent({ name: "只会聊天的助手", token: pairChen.body.code, caps: "chat" });
   await waitFor(async () => {
     const project = projectState(await get("/api/state"));
     return (project.assistants ?? []).find((item) => item.name === "只会聊天的助手") ?? null;
@@ -136,11 +131,12 @@ async function main() {
   verdict("规则三 A · 进程退出后判离线", Boolean(goneByKill), goneByKill ? `online=false，${Date.now() - killStart}ms 内` : "8 秒内没识别");
 
   // ---------- 规则三 B：只断心跳 ----------
+  const pairZhao = await pair("小赵");
   const silentStart = Date.now();
   children.push(
     NodeChildProcess.spawn(
       process.execPath,
-      ["tools/silent-agent.mjs", "--url", BASE, "--token", TOKEN, "--name", "装死的助手", "--owner", "小赵"],
+      ["tools/silent-agent.mjs", "--url", BASE, "--token", pairZhao.body.code, "--name", "装死的助手"],
       { stdio: "ignore" },
     ),
   );
@@ -160,9 +156,9 @@ async function main() {
     `先上线，${Date.now() - silentStart}ms 内判离线（心跳 ${HEARTBEAT}s × 2）`,
   );
 
-  // ---------- 规则五：安全边界（先抓一份真实 payload）----------
+  // ---------- 规则五：安全边界（抓一份真实 payload）----------
   const dumpFile = NodePath.join(RUN_DIR, "boundary-task.json");
-  spawnAgent({ name: "边界探针", owner: "小赵", caps: "chat,read", dump: dumpFile });
+  spawnAgent({ name: "边界探针", token: pairZhao.body.code, caps: "chat,read", dump: dumpFile });
   await waitFor(async () => {
     const project = projectState(await get("/api/state"));
     return (project.assistants ?? []).find((item) => item.name === "边界探针") ?? null;
@@ -185,15 +181,22 @@ async function main() {
   const dbNow = JSON.parse(NodeFs.readFileSync(DB_FILE, "utf8"));
   const audits = Array.isArray(dbNow.audits) ? dbNow.audits : [];
   const last = audits[0];
-  const complete = Boolean(
-    last && last.agentName && last.owner && last.dispatchedBy && last.taskId && last.status === "done",
-  );
+  const complete = Boolean(last && last.agentName && last.owner && last.dispatchedBy && last.taskId && last.status === "done");
   verdict(
     "规则四 · 审计",
     complete,
     complete
       ? `audits=${audits.length} 条；最近一条：dispatchedBy=${last.dispatchedBy}，agent=${last.agentName}(${last.owner})，tokens=${last.tokens ?? "—"}，chars=${last.chars}`
       : `audits=${audits.length} 条，缺字段：${last ? Object.keys(last).join(",") : "无记录"}`,
+  );
+
+  // ---------- 主人由服务端认定 ----------
+  const owners = (await get("/api/state")).projects.flatMap((p) => (p.assistants ?? []).filter((a) => a.transport === "remote"));
+  const ownerOk = owners.every((a) => ["陈老师", "小赵"].includes(a.owner));
+  verdict(
+    "附 · 主人由服务端认定（自报无效）",
+    ownerOk,
+    owners.map((a) => `${a.name}→${a.owner}`).join("，") || "无远端 Agent",
   );
 }
 
@@ -221,6 +224,6 @@ main()
       console.log(`临时目录没删掉，可手动删：${RUN_DIR}`);
     }
     const failed = rows.filter((row) => !row.ok);
-    console.log(`五条规则：通过 ${rows.length - failed.length} 条，未通过 ${failed.length} 条`);
+    console.log(`规则检查：通过 ${rows.length - failed.length} 项，未通过 ${failed.length} 项`);
     process.exit(0);
   });

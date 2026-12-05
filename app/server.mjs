@@ -3702,6 +3702,33 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 201, { file });
       }
 
+      // 远端 Agent 接入码：按「人」签发，Agent 连上来时主人由服务端决定，不靠自报。
+      if (action === "agents" && rest[3] === "pair" && req.method === "POST") {
+        const me = personOf(req);
+        if (!isAdmin(project, me.name)) return json(res, 403, { error: "只有组长或管理员能签发 Agent 接入码" });
+        const body = await readBody(req);
+        const owner = String(body.owner ?? "").trim();
+        if (!(project.members ?? []).some((member) => member.name === owner)) {
+          return json(res, 400, { error: "这个人还不在项目成员里，先把他加进来" });
+        }
+        project.agentPairs = Array.isArray(project.agentPairs) ? project.agentPairs : [];
+        project.agentPairs = project.agentPairs.filter((pair) => pair.owner !== owner);
+        const code = randomBytes(3).toString("hex").toUpperCase();
+        project.agentPairs.push({ code, owner, at: now(), by: me.name });
+        save();
+        return json(res, 201, { code, owner, projectId: project.id });
+      }
+
+      if (action === "agents" && rest[3] === "pair" && req.method === "DELETE") {
+        const me = personOf(req);
+        if (!isAdmin(project, me.name)) return json(res, 403, { error: "只有组长或管理员能撤销" });
+        const code = String(url.searchParams.get("code") ?? "").toUpperCase();
+        if (!code) return json(res, 400, { error: "没给接入码" });
+        project.agentPairs = (project.agentPairs ?? []).filter((pair) => pair.code !== code);
+        save();
+        return json(res, 200, { ok: true });
+      }
+
       if (action === "assistants" && req.method === "POST") {
         const body = await readBody(req);
         const name = String(body.name ?? "").trim();
@@ -4223,7 +4250,18 @@ const server = NodeHttp.createServer(async (req, res) => {
 const remoteTasks = new Map();
 
 const remoteHub = mountRemoteAgents(server, {
-  authorize: (token) => ({ ok: Boolean(token) && token === db.gateway?.token }),
+  // 接入码按人签发：连上来用哪张码，服务端就认谁，不听 hello 里的自报。
+  authorize: (token) => {
+    const code = String(token ?? "").toUpperCase();
+    if (!code) return { ok: false };
+    for (const project of db.projects ?? []) {
+      const pair = (project.agentPairs ?? []).find((item) => item.code === code);
+      if (pair) return { ok: true, owner: pair.owner, projectId: project.id };
+    }
+    // 兼容旧的网关 token：能连，但主人只能靠自报，仅建议本机/受信场景使用。
+    if (token === db.gateway?.token) return { ok: true, legacy: true };
+    return { ok: false };
+  },
   onOnline: (link) => {
     // 规则一：Agent 的权限跟着主人走。主人不在这个项目的成员里，它就不该被派活。
     let admitted = 0;
@@ -4372,6 +4410,9 @@ function requiredCapabilities(text) {
 }
 
 // 远端 Agent 领活：投递出去，等它流式回话；超时就把话说清楚，别一直转圈。
+// 秒数可用 TZ_REMOTE_TIMEOUT_SEC 调，默认 60 秒。
+const REMOTE_TIMEOUT_MS = Math.max(5, Number(process.env.TZ_REMOTE_TIMEOUT_SEC ?? 60) || 60) * 1000;
+
 function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
   if (!project) return;
@@ -4441,9 +4482,9 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
       author: "同舟",
       role: "system",
       kind: "text",
-      text: `${assistant.name} 三分钟没有回话，可能卡住了。可以再叫一次，或让它重连。`,
+      text: `${assistant.name} ${Math.round(REMOTE_TIMEOUT_MS / 1000)} 秒没有回话，可能卡住了。可以再叫一次，或让它重连。`,
     });
-  }, 180_000);
+  }, REMOTE_TIMEOUT_MS);
 }
 
 function serveStatic(pathname, res) {

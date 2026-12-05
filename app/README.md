@@ -40,22 +40,30 @@
 Agent 不一定非要跑在这台机器上。别人在自己电脑上跑一个 Agent 客户端，连上来之后，它会出现在项目的 Agent 名单里，跟内置 Agent 一样能被 `@`、能当主 Agent 拆活。
 
 ```bash
-# 在对方那台机器上（Node 18+，不需要装依赖）
-node tools/remote-agent.mjs \
-  --url http://<你的地址>:4930 \
-  --token <网关 token> \
-  --name 小王的助手 --owner 小王 --projects p_water
+# 1. 组长或管理员先给这个人签发接入码（人必须在项目成员里）
+curl -X POST http://localhost:4930/api/projects/p_water/agents/pair \
+  -H "Content-Type: application/json" -d '{"owner":"陈老师"}'
+# → {"code":"7EEE22","owner":"陈老师","projectId":"p_water"}
+
+# 2. 在对方那台机器上（Node 18+，不需要装依赖）
+node tools/remote-agent.mjs --url http://<你的地址>:4930 --token 7EEE22 --name 陈老师的助手
 ```
 
-网关 token 在「Agent 设置」底部。连接是**出站**的：对方在内网也能连，不用开端口、不用公网 IP。
+**主人由服务端认定**：用谁的接入码连上来，服务端就认谁，Agent 自报的 owner 不作数。接入码可撤销：
+
+```bash
+curl -X DELETE "http://localhost:4930/api/projects/p_water/agents/pair?code=7EEE22"
+```
+
+连接是**出站**的：对方在内网也能连，不用开端口、不用公网 IP。
 
 几条已经定死的规矩：
 
 - 连接靠 `hello` 报身份，之后 30 秒一次心跳；进程被杀，名单 30 秒内变灰；
-- `@` 一个离线的 Agent，会话里会明确写「它现在不在线（跑在小王的电脑上）」，不会让消息石沉大海；
-- 远端 Agent 只拿到服务端投给它的上下文，**不能直接读这台机器的磁盘**；
-- 协议细节见根目录 `Agent接入协议_v0.1.md`。
-- 改过接入或调度逻辑后跑一次回归：`node tools/e2e-remote.mjs`（11 项，约 8 秒，用独立端口和数据目录，不碰正式数据）。
+- 断线后客户端自动重连（1s、2s、4s…最多 10 次），重连复用同一条 Agent 记录，不会重复入册；
+- `@` 一个离线的 Agent，会话里会明确写「它现在不在线（跑在陈老师的电脑上）」，不会让消息石沉大海；
+- 远端 Agent 只拿到服务端投给它的内容（任务文本 + 最近 6 条上下文），**拿不到本机路径、读不到磁盘**；
+- 改过接入或调度逻辑后跑回归：`node tools/e2e-rules.mjs`（7 项，五条规则）、`node tools/e2e-remote.mjs`（11 项，链路）、`node tools/e2e-boundary.mjs`（6 项，越权）。
 
 ### 资料文件存哪儿
 
