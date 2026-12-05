@@ -4395,7 +4395,10 @@ function cliModels(id) {
       const name = String(body.name ?? "").trim();
       if (!name) return json(res, 400, { error: "给 Agent 起个名字" });
       const existing = body.id ? db.agents.find((a) => a.id === body.id) : null;
-      const instanceId = String(body.instanceId ?? "demo").trim() || "demo";
+      const instanceId = String(body.instanceId ?? "").trim();
+      if (!instanceId || instanceId === "demo") {
+        return json(res, 400, { error: "演示助手不能作为真实执行器，请先选本机 Agent 或 API 模型" });
+      }
       const model = String(
         body.model ?? (existing?.instanceId === instanceId ? existing?.model : "") ?? "",
       ).trim();

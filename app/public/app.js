@@ -2036,12 +2036,12 @@ async function loadAgentSettings() {
     state.agentSettings = { agents: config.agents ?? [], scan: state.agentSettings?.scan ?? [], models, gatewayToken: gateway.token ?? "" };
     if (el.modal.hidden || el.modalTitle.textContent !== "Agent 设置") return;
     renderAgentSettings();
-    // 扫本机助手要几秒，不挡着设置页先出来；扫完再补一次列表。
+    // 扫本机助手要几秒，不挡着设置页先出来；扫完只补下拉框，不冲掉正在填的表单。
     api("/api/agents/scan")
       .then((scan) => {
         if (!state.agentSettings) return;
         state.agentSettings.scan = scan.items ?? [];
-        if (!state.editingAgentId && !el.modal.hidden && el.modalTitle.textContent === "Agent 设置") renderAgentSettings();
+        if (!el.modal.hidden && el.modalTitle.textContent === "Agent 设置") refreshAgentFormScan(state.agentSettings.scan);
       })
       .catch(() => {});
   } catch (error) {
@@ -2051,6 +2051,47 @@ async function loadAgentSettings() {
         <div class="modal-actions"><button class="btn btn-ghost" data-action="settings-agents">重试</button></div>`;
     }
   }
+}
+
+function instanceOptionsHtml(items, selected, editingDemo = false) {
+  if (!items.length) return '<option value="">正在检测本机助手…</option>';
+  const values = new Set(items.filter((item) => item.instanceId !== "demo").map((item) => item.instanceId ?? item.name));
+  if (editingDemo) values.add("demo");
+  if (!values.size) return '<option value="">没有可用的执行器</option>';
+  return [...values]
+    .map((value) => {
+      const item = items.find((s) => (s.instanceId ?? s.name) === value);
+      const label = value === "demo" ? "Arrow 演示助手（演示，不会真干活）" : item?.name ?? value;
+      return `<option value="${esc(value)}" ${value === selected ? "selected" : ""}>${esc(label)}</option>`;
+    })
+    .join("");
+}
+
+function instanceHintText(items, editingDemo = false) {
+  if (!items.length) return "正在检测本机助手，稍等一下…";
+  if (items.some((item) => item.instanceId !== "demo")) {
+    return editingDemo
+      ? "当前是演示助手，不会真正干活；换成下面任意一个真实执行器再保存。"
+      : "这里选的是真正干活的助手；身份和能力由上面两项决定。";
+  }
+  return state.data?.host?.mode === "cloud"
+    ? "云端实例没有本机 CLI。请先在「模型」页添加 API 模型，或从电脑接入远端 Agent。"
+    : "没检测到可用的本机助手。先安装/登录 CodeBuddy Code 或 Codex，或在「模型」页添加 API 模型。";
+}
+
+// 扫描慢，回来时只补下拉框，不重绘整张表单，免得把已经输入的名字/身份冲掉。
+function refreshAgentFormScan(items) {
+  const select = $("#agInstance");
+  if (!select) return;
+  const editing = (state.agentSettings?.agents ?? []).find((a) => a.id === state.editingAgentId);
+  const editingDemo = editing?.instanceId === "demo";
+  const real = items.filter((item) => item.instanceId !== "demo");
+  const current = select.value;
+  const selected = current || editing?.instanceId || real[0]?.instanceId || "";
+  select.innerHTML = instanceOptionsHtml(items, selected, editingDemo);
+  const hint = $("#agInstanceHint");
+  if (hint) hint.textContent = instanceHintText(items, editingDemo);
+  select.dispatchEvent(new Event("change"));
 }
 
 function renderAgentSettings() {
@@ -2063,15 +2104,10 @@ function renderAgentSettings() {
       providerKind: "other",
     };
   const editing = agents.find((a) => a.id === state.editingAgentId);
-  const values = new Set(scan.map((item) => item.instanceId ?? item.name));
-  if (editing && editing.instanceId) values.add(editing.instanceId);
-  const options = [...values]
-    .map((value) => {
-      const item = scan.find((s) => (s.instanceId ?? s.name) === value);
-      const label = item?.name ?? value;
-      return `<option value="${esc(value)}" ${editing?.instanceId === value ? "selected" : ""}>${esc(label)}</option>`;
-    })
-    .join("");
+  const editingDemo = editing?.instanceId === "demo";
+  const realScan = scan.filter((item) => item.instanceId !== "demo");
+  const selectedInstance = editing?.instanceId ?? realScan[0]?.instanceId ?? "";
+  const options = instanceOptionsHtml(scan, selectedInstance, editingDemo);
 
   const modelOptionsFor = (instanceId, selected = "") => {
     const provider = (models?.providers ?? []).find((item) => item.instanceId === instanceId);
@@ -2090,11 +2126,12 @@ function renderAgentSettings() {
       const modelLabel =
         (provider?.models ?? []).find((item) => item.id === info.model)?.label || info.model || "未选模型";
       const canPick = Boolean(provider) && provider.kind !== "demo";
+      const isDemo = agent.instanceId === "demo";
       return `
       <div class="agent-row">
         <div class="who">
-          <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
-          <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
+          <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}${isDemo ? '<span class="badge">演示</span>' : ""}</strong>
+          <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}${isDemo ? " · 不会真正干活" : ""}</span>
           <button class="model-pill" data-action="agent-model" data-id="${esc(agent.id)}" ${canPick ? "" : "disabled"}>
             <span class="model-provider">${esc(info.providerLabel ?? provider?.label ?? "未连接")}</span>
             <span class="model-name">${esc(modelLabel)}</span>
@@ -2120,11 +2157,11 @@ function renderAgentSettings() {
       <div class="field">
         <label>连接本机助手</label>
         <select id="agInstance">${options}</select>
-        <div class="hint">这里选的是真正干活的助手；身份和能力由上面两项决定。</div>
+        <div class="hint" id="agInstanceHint">${esc(instanceHintText(scan, editingDemo))}</div>
       </div>
       <div class="field">
         <label>调用模型</label>
-        <select id="agModel">${modelOptionsFor(editing?.instanceId ?? scan[0]?.instanceId ?? "demo", editing ? modelInfo(editing).model : "")}</select>
+        <select id="agModel">${modelOptionsFor(selectedInstance, editing ? modelInfo(editing).model : "")}</select>
         <div class="hint">只对这个 Agent 生效；换模型不会影响其他 Agent。</div>
       </div>
       <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>
@@ -2218,12 +2255,15 @@ async function chooseAgentModel(agentId, model) {
 }
 
 async function saveAgent() {
+  const instanceId = $("#agInstance")?.value ?? "";
+  if (!instanceId) return toast("先选一个真正干活的助手：本机 CodeBuddy/Codex，或先添加 API 模型");
+  if (instanceId === "demo") return toast("演示助手不会真正干活，请换成真实执行器");
   const body = {
     id: state.editingAgentId || undefined,
     name: $("#agName")?.value.trim() ?? "",
     role: $("#agRole")?.value.trim() ?? "协作助手",
     capability: $("#agCapability")?.value.trim() ?? "",
-    instanceId: $("#agInstance")?.value ?? "demo",
+    instanceId,
     model: $("#agModel")?.value ?? "",
     primary: Boolean($("#agPrimary")?.checked),
   };
@@ -2466,30 +2506,55 @@ const STATUS_MAP = {
 
 const AGENT_NAMES = { buddycn: "CodeBuddy 桌面版" };
 
+function executorLabel(agent) {
+  const id = String(agent?.instanceId ?? "");
+  const provider = (state.agentSettings?.models?.providers ?? []).find((item) => item.instanceId === id);
+  if (provider && provider.kind !== "demo") return provider.label ?? id;
+  if (id === "demo") return "演示（不会真干活）";
+  if (id === "codebuddy") return "CodeBuddy Code · 本机";
+  if (id === "codex") return "Codex · 本机";
+  if (id.startsWith("api:")) return "API 模型";
+  return id || "未连接";
+}
+
+function executorAvailable(agent) {
+  const id = String(agent?.instanceId ?? "");
+  if (id === "demo" || !id) return false;
+  if (id.startsWith("api:")) return true;
+  const scan = state.agentSettings?.scan ?? [];
+  if (!scan.length) return true; // 还没扫完，先别拦
+  return scan.some((item) => (item.instanceId ?? item.name) === id && item.status === "configured");
+}
+
 function assistantModal() {
-  const configured = [...(state.data?.agents ?? [])].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
+  const all = [...(state.data?.agents ?? [])].sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)));
+  const configured = all.filter((agent) => agent.instanceId !== "demo");
+  const hiddenDemo = all.length - configured.length;
   openModal(
     "接入 Agent",
     `
-    <p class="modal-note">这些是你在「Agent 设置」里配好的 Agent。点「接入」就带着身份和能力进这个项目。</p>
+    <p class="modal-note">「接入」只是把身份带进项目；真正干活的是它连接的执行器。演示 Agent 不会真正干活，已隐藏。</p>
     <div class="agent-settings-list">
       ${
         configured.length
           ? configured
-              .map(
-                (agent) => `
+              .map((agent) => {
+                const available = executorAvailable(agent);
+                return `
             <div class="agent-row">
               <div class="who">
                 <strong>${esc(agent.name)}${agent.primary ? '<span class="badge warn">主 Agent</span>' : ""}</strong>
                 <span>${esc(agent.role)}${agent.capability ? ` · ${esc(agent.capability)}` : ""}</span>
+                <span class="agent-exec">执行：${esc(executorLabel(agent))}${available ? "" : " · 本实例不可用"}</span>
               </div>
-              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}">接入</button>
-            </div>`,
-              )
+              <button class="btn btn-dark btn-sm" data-action="call-agent" data-id="${esc(agent.id)}" ${available ? "" : 'disabled title="这个执行器在当前实例上不可用"'}>接入</button>
+            </div>`;
+              })
               .join("")
-          : '<p class="modal-note">还没有配置 Agent，先去「Agent 设置」配一个。</p>'
+          : '<p class="modal-note">还没有真正能干活的 Agent。先去「Agent 设置」接一个本机 CodeBuddy/Codex，或在「模型」页添加 API 模型。</p>'
       }
     </div>
+    ${hiddenDemo ? `<p class="modal-note">已隐藏 ${hiddenDemo} 个演示 Agent（小淀/小舟）。可在「Agent 设置」里删除，或改接真实执行器。</p>` : ""}
     <div class="modal-actions">
       <button class="btn btn-ghost btn-sm" data-action="settings-agents">Agent 设置</button>
       <button class="btn btn-ghost" data-action="close-modal">关闭</button>
@@ -2502,6 +2567,7 @@ async function callAgent(agentId) {
   if (!p) return toast("先选一个项目");
   const agent = (state.data?.agents ?? []).find((a) => a.id === agentId);
   if (!agent) return toast("没找到这个 Agent");
+  if (!executorAvailable(agent)) return toast("这个执行器在当前实例上不可用，换一个或先接 API 模型");
   try {
     const result = await api(`/api/projects/${p.id}/assistants`, {
       method: "POST",
