@@ -437,3 +437,11 @@ html[data-theme="dark"] .mention-pop {
 .tz-avatar-zoom[hidden] {
   display: none;
 }
+
+.join-host {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--faint);
+  text-align: center;
+  word-break: break-all;
+}

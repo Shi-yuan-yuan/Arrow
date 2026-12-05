@@ -88,11 +88,17 @@ function toast(text) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...options,
-    body: options.body ? JSON.stringify(options.body) : undefined,
-  });
+  let response;
+  try {
+    response = await fetch(path, {
+      headers: { "Content-Type": "application/json" },
+      ...options,
+      body: options.body ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    // fetch 直接抛错只可能是连不上（服务没起、网址不对、断网），别把 "Failed to fetch" 甩给用户。
+    throw new Error(`连不上服务（${location.origin}）：确认这个地址对应的服务在运行，再刷新一次。`);
+  }
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.error || "操作没成功");
   return payload;
@@ -3133,7 +3139,11 @@ function syncAuthGate() {
   if (!gate) return;
   const needs = Boolean(state.data?.needsLogin);
   gate.hidden = !needs;
-  if (needs) setTimeout(() => $("#loginEmail")?.focus(), 60);
+  if (needs) {
+    const host = $("#loginHost");
+    if (host) host.textContent = `当前服务：${location.origin}`;
+    setTimeout(() => $("#loginEmail")?.focus(), 60);
+  }
 }
 
 function setAuthMode(mode) {
