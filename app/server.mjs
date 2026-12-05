@@ -1305,7 +1305,18 @@ function scheduleCodexReply(projectId, userText, assistant) {
     });
     return;
   }
-  const model = agentModel(assistant) || "gpt-6-sol";
+  const supported = cliModels("codex").map((item) => item.id);
+  let model = agentModel(assistant) || supported[0] || "deepseek-flash";
+  // 旧配置里可能存着路由已经不支持的模型；直接换成本机可用的，别让 Codex 在后台空转重试。
+  if (supported.length && !supported.includes(model)) {
+    model = supported.includes("deepseek-flash") ? "deepseek-flash" : supported[0];
+    const profile = db.agents.find((a) => a.id === assistant.agentId) ?? db.agents.find((a) => a.instanceId === "codex");
+    if (profile && profile.model !== model) {
+      profile.model = model;
+      save();
+      broadcast();
+    }
+  }
   const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
   const sessionKey = sessionKeyFor("codex", workspaceDir);
   for (const run of codexRuns.values()) {
@@ -1347,11 +1358,13 @@ function scheduleCodexReply(projectId, userText, assistant) {
   let finalText = "";
   let threadId = saved?.sessionId ?? null;
   let finished = false;
+  let timer = null;
   const activities = [];
 
   const finish = (failed) => {
     if (finished) return;
     finished = true;
+    clearTimeout(timer);
     const live = findProject(projectId);
     const target = live?.messages.find((message) => message.id === run.id);
     const ex = executions.get(run.id);
@@ -1396,6 +1409,13 @@ function scheduleCodexReply(projectId, userText, assistant) {
     save();
     broadcast();
   };
+
+  timer = setTimeout(() => {
+    if (finished) return;
+    stderr += "；Codex 超过 90 秒没有回话，已停止。多半是模型不可用或网络问题。";
+    child.kill();
+    finish(true);
+  }, 90_000);
 
   const handle = (event) => {
     const ex = executions.get(run.id);
