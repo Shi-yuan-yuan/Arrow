@@ -1875,6 +1875,12 @@ function localTeamSummary(project, userText) {
   return lines.join("\n");
 }
 
+function teamProvider() {
+  const list = customModelList().filter((item) => item && item.apiKey && item.baseUrl && item.model);
+  if (!list.length) return null;
+  return list.find((item) => /team|团队/i.test(`${item.id} ${item.name}`)) ?? list[0];
+}
+
 async function scheduleTeamAssistantReply(projectId, userText) {
   const project = findProject(projectId);
   if (!project) return;
@@ -1892,20 +1898,37 @@ async function scheduleTeamAssistantReply(projectId, userText) {
     "请用简洁的中文回答，先给结论，再列 2—4 条要点，不要超过 200 字。",
   ].filter(Boolean).join("\n\n");
 
+  // 团队助手直连 API：用平台配置的 OpenAI 兼容模型，不再借用主机上的 CLI 登录。
   let text = "";
-  let meta = "读过群里的讨论";
-  try {
-    const cwd = workspaceFor(projectId);
-    if (providerKind(TEAM_ASSISTANT.instanceId) !== "codex" && (await checkCodeBuddyAuth())) {
-      const result = await runAcpOnce(TEAM_ASSISTANT.instanceId, cwd, prompt);
-      text = String(result.text ?? "").trim();
+  let meta = "";
+  const provider = teamProvider();
+  if (provider) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 60_000);
+      const answer = await customChat(
+        provider,
+        provider.model,
+        [
+          {
+            role: "system",
+            content:
+              "你是团队协作台里的「团队助手」：只做总结讨论、给建议、整理和研读文档。先给结论，再列 2—4 条要点，不超过 200 字，不要冒充执行 Agent。用简体中文回答。",
+          },
+          { role: "user", content: prompt },
+        ],
+        controller,
+      );
+      clearTimeout(timer);
+      text = String(answer ?? "").trim();
+      if (text) meta = `${provider.name} · ${provider.model}`;
+    } catch {
+      text = "";
     }
-  } catch {
-    text = "";
   }
   if (!text) {
     text = localTeamSummary(project, userText);
-    meta = "本机摘要";
+    meta = provider ? "接口没连上，已退回本机摘要" : "本机摘要（还没配 API 模型）";
   }
   const live = findProject(projectId);
   if (!live) return;
