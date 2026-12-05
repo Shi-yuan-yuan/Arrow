@@ -2053,9 +2053,23 @@ async function loadAgentSettings() {
   }
 }
 
-function instanceOptionsHtml(items, selected, editingDemo = false) {
-  if (!items.length) return '<option value="">正在检测本机助手…</option>';
-  const values = new Set(items.filter((item) => item.instanceId !== "demo").map((item) => item.instanceId ?? item.name));
+function usableScans(items) {
+  return (items ?? []).filter((item) => {
+    const id = item.instanceId ?? item.name;
+    return Boolean(id) && id !== "demo" && item.status === "configured";
+  });
+}
+
+function unavailableHint(items) {
+  const rest = (items ?? []).filter((item) => (item.instanceId ?? item.name) !== "demo" && item.status !== "configured");
+  if (!rest.length) return "";
+  return `未找到 / 不可用：${rest
+    .map((item) => `${item.name || item.instanceId}（${item.status === "not_acp" ? "不是 ACP" : "未找到"}）`)
+    .join("、")}`;
+}
+
+function instanceOptionsHtml(items, selected, editingDemo = false) {  if (!items.length) return '<option value="">正在检测本机助手…</option>';
+  const values = new Set(usableScans(items).map((item) => item.instanceId ?? item.name));
   if (editingDemo) values.add("demo");
   if (!values.size) return '<option value="">没有可用的执行器</option>';
   return [...values]
@@ -2069,7 +2083,7 @@ function instanceOptionsHtml(items, selected, editingDemo = false) {
 
 function instanceHintText(items, editingDemo = false) {
   if (!items.length) return "正在检测本机助手，稍等一下…";
-  if (items.some((item) => item.instanceId !== "demo")) {
+  if (usableScans(items).length) {
     return editingDemo
       ? "当前是演示助手，不会真正干活；换成下面任意一个真实执行器再保存。"
       : "这里选的是真正干活的助手；身份和能力由上面两项决定。";
@@ -2085,12 +2099,18 @@ function refreshAgentFormScan(items) {
   if (!select) return;
   const editing = (state.agentSettings?.agents ?? []).find((a) => a.id === state.editingAgentId);
   const editingDemo = editing?.instanceId === "demo";
-  const real = items.filter((item) => item.instanceId !== "demo");
+  const real = usableScans(items);
   const current = select.value;
   const selected = current || editing?.instanceId || real[0]?.instanceId || "";
   select.innerHTML = instanceOptionsHtml(items, selected, editingDemo);
   const hint = $("#agInstanceHint");
   if (hint) hint.textContent = instanceHintText(items, editingDemo);
+  const more = $("#agInstanceMore");
+  if (more) {
+    const text = unavailableHint(items);
+    more.textContent = text;
+    more.hidden = !text;
+  }
   select.dispatchEvent(new Event("change"));
 }
 
@@ -2105,7 +2125,7 @@ function renderAgentSettings() {
     };
   const editing = agents.find((a) => a.id === state.editingAgentId);
   const editingDemo = editing?.instanceId === "demo";
-  const realScan = scan.filter((item) => item.instanceId !== "demo");
+  const realScan = usableScans(scan);
   const selectedInstance = editing?.instanceId ?? realScan[0]?.instanceId ?? "";
   const options = instanceOptionsHtml(scan, selectedInstance, editingDemo);
 
@@ -2158,6 +2178,7 @@ function renderAgentSettings() {
         <label>连接本机助手</label>
         <select id="agInstance">${options}</select>
         <div class="hint" id="agInstanceHint">${esc(instanceHintText(scan, editingDemo))}</div>
+        <div class="hint tz-dim" id="agInstanceMore"${unavailableHint(scan) ? "" : " hidden"}>${esc(unavailableHint(scan))}</div>
       </div>
       <div class="field">
         <label>调用模型</label>

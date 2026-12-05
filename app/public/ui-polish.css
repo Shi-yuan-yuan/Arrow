@@ -543,3 +543,9 @@ html[data-theme="dark"] .mention-pop {
   color: var(--ink);
   max-width: 190px;
 }
+
+.hint.tz-dim {
+  color: var(--faint);
+  font-size: 11.5px;
+  margin-top: 2px;
+}
