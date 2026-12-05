@@ -372,6 +372,25 @@ html[data-theme="dark"] .mention-pop {
   text-align: right;
 }
 
+.agent-empty {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px dashed var(--line-2);
+  border-radius: 12px;
+}
+
+.agent-empty strong {
+  display: block;
+  font-size: 12.5px;
+}
+
+.agent-empty p {
+  margin: 4px 0 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
 /* 尊重系统的减少动态效果。 */
 @media (prefers-reduced-motion: reduce) {
   *,

@@ -1137,3 +1137,9 @@ if (document.readyState === "loading") {
 } else {
   boot();
 }
+
+// 供 Agent 设置页的「去添加 API 模型」直接跳到模型页。
+window.arrowOpenSettings = (tab = "appearance") => {
+  openSettings();
+  switchTab(tab);
+};

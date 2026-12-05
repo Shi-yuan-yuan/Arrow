@@ -2132,6 +2132,12 @@ function instanceHintText(items, editingDemo = false, scanLoaded = true) {
     : "没检测到可用的本机助手。先安装/登录 CodeBuddy Code 或 Codex，或在「模型」页添加 API 模型。";
 }
 
+function emptyExecutorText() {
+  return state.data?.host?.mode === "cloud"
+    ? "Trae 云端没有本机 CLI。要真跑：添加一个 OpenAI 兼容 API 模型，或改用本机 localhost:4930 上的 Codex / CodeBuddy。"
+    : "没检测到本机 CLI。先安装/登录 CodeBuddy Code 或 Codex，或在「模型」页添加 API 模型。";
+}
+
 // 扫描慢，回来时只补下拉框，不重绘整张表单，免得把已经输入的名字/身份冲掉。
 function refreshAgentFormScan(items) {
   const select = $("#agInstance");
@@ -2150,6 +2156,12 @@ function refreshAgentFormScan(items) {
     const text = unavailableHint(items);
     more.textContent = text;
     more.hidden = !text;
+  }
+  const empty = $("#agInstanceEmpty");
+  if (empty) {
+    empty.hidden = !scanLoaded || usableScans(items).length > 0;
+    const text = $("#agInstanceEmptyText");
+    if (text) text.textContent = emptyExecutorText();
   }
   select.dispatchEvent(new Event("change"));
 }
@@ -2221,6 +2233,11 @@ function renderAgentSettings() {
         <div class="hint" id="agInstanceHint">${esc(instanceHintText(scan, editingDemo, scanLoaded))}</div>
         <button class="btn btn-ghost btn-sm" type="button" data-action="agent-rescan">重新检测</button>
         <div class="hint tz-dim" id="agInstanceMore"${unavailableHint(scan) ? "" : " hidden"}>${esc(unavailableHint(scan))}</div>
+        <div class="agent-empty" id="agInstanceEmpty"${scanLoaded && !realScan.length ? "" : " hidden"}>
+          <strong>这个实例没有可用的执行器</strong>
+          <p id="agInstanceEmptyText">${esc(emptyExecutorText())}</p>
+          <button class="btn btn-dark btn-sm" type="button" data-action="open-models-settings">去添加 API 模型</button>
+        </div>
       </div>
       <div class="field">
         <label>调用模型</label>
@@ -2832,6 +2849,12 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "settings-agents") return openAgentSettings();
   if (action === "agent-rescan") return rescanAgents();
+  if (action === "open-models-settings") {
+    closeModal();
+    if (window.arrowOpenSettings) window.arrowOpenSettings("models");
+    else toast("打开 设置 → 模型 页添加");
+    return;
+  }
   if (action === "agent-model") return openAgentModel(target.dataset.id);
   if (action === "model-choose") return chooseAgentModel(target.dataset.id, target.dataset.model);
   if (action === "model-custom") {
@@ -3329,6 +3352,8 @@ function scheduleReload(delay = 260) {
 
 function connectEvents() {
   state.events?.close?.();
+  // 没登录就别连实时通道：云端模式下必然 401，只会刷一屏报错。
+  if (state.data?.needsLogin) return;
   const source = new EventSource("/api/events");
   state.events = source;
   source.onmessage = (event) => {
