@@ -18,6 +18,11 @@ const agentId = arg("id", `remote_${Buffer.from(name).toString("hex").slice(0, 8
 const capabilities = arg("caps", "chat,read").split(",").map((item) => item.trim()).filter(Boolean);
 const projects = arg("projects", "").split(",").map((item) => item.trim()).filter(Boolean);
 const reply = arg("reply", "");
+// 验收用：交卷时带上这些产物名（逗号分隔），服务端会登记到「Agent 产物」。
+const artifacts = arg("artifacts", "")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
 // 验收用：把收到的任务原样落盘，证明服务端到底给了什么。
 const dump = arg("dump", "");
 
@@ -85,7 +90,7 @@ socket.addEventListener("message", (event) => {
           type: "task.done",
           taskId: message.taskId,
           summary: text.slice(0, 120),
-          artifacts: [],
+          artifacts: artifacts.map((name) => ({ name })),
           usage: { tokens: Math.ceil(text.length / 2) },
         }),
       );

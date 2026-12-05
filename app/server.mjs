@@ -4294,6 +4294,25 @@ const remoteHub = mountRemoteAgents(server, {
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
       });
+      // 远端交回的产物统一登记到「Agent 产物」，谁交的写在 by 上。
+      const artifactNames = [];
+      for (const artifact of Array.isArray(message.artifacts) ? message.artifacts : []) {
+        const name = safeFileName(typeof artifact === "string" ? artifact : artifact?.name, "");
+        if (!name) continue;
+        const record = addAssetRecord(project, {
+          name,
+          by: link.name,
+          size: String(artifact?.size ?? "远端产物").slice(0, 20),
+          folder: "Agent 产物",
+        });
+        // 文件本体在对方的机器上，这里只登记名字与主人，别让人误以为是本机文件。
+        if (record) {
+          record.storage = "remote";
+          record.remoteAgent = link.name;
+          record.remoteOwner = link.owner;
+        }
+        artifactNames.push(name);
+      }
       recordAudit({
         projectId: entry.projectId,
         taskId: message.taskId,
@@ -4304,6 +4323,7 @@ const remoteHub = mountRemoteAgents(server, {
         dispatchedBy: entry.dispatchedBy,
         tokens: Number(message.usage?.tokens ?? 0) || null,
         chars: (entry.text || "").length,
+        artifacts: artifactNames,
         status: "done",
       });
       return;

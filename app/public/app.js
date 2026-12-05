@@ -1324,7 +1324,10 @@ function assetsHtml(p) {
             file.path || file.key
               ? `<button class="icon-btn asset-del" data-action="delete-file" data-id="${esc(file.id)}" title="删除文件">${ico("x")}</button>
                  <a class="asset-open" href="/api/projects/${encodeURIComponent(p.id)}/files/${encodeURIComponent(file.id)}/download" title="打开 / 下载">${ico("chevron", "ico-sm")}</a>`
-              : `<span class="asset-demo">示例</span>`
+              : file.storage === "remote"
+                ? `<button class="icon-btn asset-del" data-action="delete-file" data-id="${esc(file.id)}" title="只删登记，不动对方的文件">${ico("x")}</button>
+                   <span class="asset-demo" title="文件在 ${esc(file.remoteAgent ?? "Agent")} 的电脑上，这里只记名字">远端</span>`
+                : `<span class="asset-demo">示例</span>`
           }
         </article>`;
 
