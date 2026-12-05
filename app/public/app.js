@@ -1316,6 +1316,7 @@ function assetsHtml(p) {
     folder,
     items: files.filter((file) => (file.folder || "未分类") === folder),
   }));
+  state.assetOpenFolders = state.assetOpenFolders ?? new Set();
 
   const card = (file) => `
         <article class="asset-card">
@@ -1351,11 +1352,16 @@ function assetsHtml(p) {
         .map(
           ({ folder, items }) => `
         <section class="asset-folder">
-          <div class="asset-folder-head"><strong>${esc(folder)}</strong><span>${items.length} 份</span></div>
+          <button class="asset-folder-head" type="button" data-action="toggle-folder" data-folder="${esc(folder)}">
+            <span class="folder-caret ${state.assetOpenFolders.has(folder) ? "open" : ""}">${ico("chevron", "ico-sm")}</span>
+            <strong>${esc(folder)}</strong><span>${items.length} 份</span>
+          </button>
           ${
-            items.length
-              ? `<div class="asset-grid">${items.map(card).join("")}</div>`
-              : `<p class="page-hint">这个文件夹还是空的。</p>`
+            state.assetOpenFolders.has(folder)
+              ? items.length
+                ? `<div class="asset-grid">${items.map(card).join("")}</div>`
+                : `<p class="page-hint">这个文件夹还是空的。</p>`
+              : ""
           }
         </section>`,
         )
@@ -2621,20 +2627,27 @@ function assignTaskModal() {
 }
 
 function addFileModal() {
+  const p = project();
+  const folders = ["未分类", ...((p?.assetFolders ?? []).filter((f) => f !== "未分类"))];
   openModal(
     "添加资料",
     `
     <div class="field">
-      <label>资料名</label>
-      <input id="fileName" placeholder="例如：淀区水质监测_2025.xlsx" autocomplete="off" />
-      <div class="hint">预览版先登记名字；正式版可以直接把文件拖进来。</div>
+      <label>放进哪个文件夹</label>
+      <select id="addFileFolder">
+        ${folders.map((folder) => `<option value="${esc(folder)}">${esc(folder)}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field">
+      <label>选择文件</label>
+      <input type="file" id="addFileInput" multiple />
+      <div class="hint">文件会真的上传到这个项目；只写名字不算上传。</div>
     </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" data-action="close-modal">取消</button>
-      <button class="btn btn-dark" data-action="create-file">放进去</button>
+      <button class="btn btn-dark" data-action="create-file">上传</button>
     </div>`,
   );
-  setTimeout(() => $("#fileName")?.focus(), 30);
 }
 
 function configModal(section) {
@@ -3402,17 +3415,21 @@ document.addEventListener("click", async (event) => {
   }
 
   if (action === "create-file") {
-    const name = $("#fileName")?.value.trim();
-    const p = project();
-    if (!name || !p) return toast("写上资料名");
-    try {
-      await api(`/api/projects/${p.id}/files`, { method: "POST", body: { name } });
-      closeModal();
-      state.railTab = "files";
-      await loadState();
-    } catch (error) {
-      toast(error.message);
-    }
+    const files = Array.from($("#addFileInput")?.files ?? []);
+    if (!files.length) return toast("先选一个文件");
+    closeModal();
+    await uploadAssets(files, $("#addFileFolder")?.value || "未分类");
+    state.railTab = "files";
+    return;
+  }
+
+  if (action === "toggle-folder") {
+    const name = target.dataset.folder;
+    if (!name) return;
+    state.assetOpenFolders = state.assetOpenFolders ?? new Set();
+    if (state.assetOpenFolders.has(name)) state.assetOpenFolders.delete(name);
+    else state.assetOpenFolders.add(name);
+    render();
     return;
   }
 
@@ -3430,10 +3447,10 @@ document.addEventListener("click", async (event) => {
   }
 });
 
-async function uploadAssets(files) {
+async function uploadAssets(files, folderOverride = "") {
   const p = project();
   if (!p || !files.length) return;
-  const folder = $("#assetFolderPick")?.value || "未分类";
+  const folder = folderOverride || $("#assetFolderPick")?.value || "未分类";
   let done = 0;
   for (const file of files) {
     try {

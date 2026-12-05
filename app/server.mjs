@@ -1627,13 +1627,28 @@ function runCustomTool(call, options = {}) {
       const project = options.projectId ? findProject(options.projectId) : null;
       if (project && base) {
         const root = workspaceFor(options.projectId);
-        addAssetRecord(project, {
+        const record = addAssetRecord(project, {
           name: base,
           by: options.agentName ?? "助手",
           size: content.length > 1024 ? `${Math.round(content.length / 1024)} KB` : `${content.length} B`,
           folder: "Agent 产物",
           path: NodePath.relative(root, file).split(NodePath.sep).join("/"),
         });
+        // 云端实例没有持久工作区，Agent 写出的文件要同步进对象存储，否则资产区只有名字、下载会失败。
+        if (record && blobs.mode !== "local") {
+          const ascii = String(base).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
+          const key = `${project.id}/assets/${Date.now().toString(36)}-${ascii}`;
+          blobs
+            .put(key, Buffer.from(String(content), "utf8"), "application/octet-stream")
+            .then((stored) => {
+              record.key = stored.key;
+              record.storage = blobs.mode;
+              delete record.path;
+              save();
+              broadcast();
+            })
+            .catch((error) => console.error("Agent 产物上传失败：", error?.message ?? error));
+        }
       }
       options.onActivity?.(`写文件 ${base}`);
       return `已写入 ${base}（${content.length} 字符）`;

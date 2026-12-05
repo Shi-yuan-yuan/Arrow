@@ -891,3 +891,31 @@ html[data-theme="dark"] .mention-pop {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* 资产文件夹折叠 */
+.asset-folder-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.asset-folder-head > strong {
+  flex: 1;
+}
+
+.folder-caret {
+  display: inline-flex;
+  transition: transform 0.15s ease;
+  color: var(--muted);
+}
+
+.folder-caret.open {
+  transform: rotate(90deg);
+}
