@@ -885,3 +885,11 @@ html[data-theme="dark"] .tz-form-status.bad {
 #tz-model-form .tz-form-actions {
   border-top: 1px solid var(--line-soft);
 }
+
+.tz-team-model {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}

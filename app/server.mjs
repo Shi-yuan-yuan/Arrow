@@ -1876,9 +1876,15 @@ function localTeamSummary(project, userText) {
 }
 
 function teamProvider() {
-  const list = customModelList().filter((item) => item && item.apiKey && item.baseUrl && item.model);
-  if (!list.length) return null;
-  return list.find((item) => /team|团队/i.test(`${item.id} ${item.name}`)) ?? list[0];
+  const usable = customModelList().filter((item) => item && item.apiKey && item.baseUrl && item.model);
+  if (!usable.length) return null;
+  // 先看设置里指定的「团队模型」，没指定再退回第一个可用的。
+  const picked = db.settings?.teamModelProviderId;
+  if (picked) {
+    const hit = usable.find((item) => item.id === picked);
+    if (hit) return hit;
+  }
+  return usable.find((item) => /team|团队/i.test(`${item.id} ${item.name}`)) ?? usable[0];
 }
 
 async function scheduleTeamAssistantReply(projectId, userText) {
@@ -4108,6 +4114,28 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     // 自定义 OpenAI 兼容模型：存本机、可测试、可被 Agent 选用。
+    // 团队助手用哪个模型：团队级设置，谁 @ 它都走这一个。
+    if (pathname === "/api/settings/team" && req.method === "GET") {
+      return json(res, 200, {
+        providerId: db.settings?.teamModelProviderId ?? "",
+        providers: customModelList()
+          .filter((item) => item && item.baseUrl && item.model)
+          .map((item) => ({ id: item.id, name: item.name, model: item.model, hasKey: Boolean(item.apiKey) })),
+      });
+    }
+
+    if (pathname === "/api/settings/team" && req.method === "POST") {
+      const body = await readBody(req);
+      const providerId = String(body.providerId ?? "").trim();
+      if (providerId && !customModelList().some((item) => item.id === providerId)) {
+        return json(res, 400, { error: "没有这个模型" });
+      }
+      db.settings = { ...(db.settings ?? {}), teamModelProviderId: providerId };
+      save();
+      broadcast();
+      return json(res, 200, { ok: true, providerId });
+    }
+
     if (pathname === "/api/settings/custom-models" && req.method === "GET") {
       return json(res, 200, { items: customModelList().map(customModelView) });
     }

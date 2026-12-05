@@ -228,6 +228,14 @@ function settingsMarkup() {
 
         <section class="tz-set-pane" data-tz-pane="models" hidden>
           <div class="tz-set-section">
+            <p class="tz-set-label">团队助手用哪个模型</p>
+            <p class="tz-set-desc">谁 @ 团队助手，都用这一个模型。不选就只给本机摘要（不消耗任何额度）。</p>
+            <div class="tz-team-model">
+              <select id="tz-team-model-select" class="tz-model-select"></select>
+              <span class="tz-set-desc" id="tz-team-model-hint">读取中…</span>
+            </div>
+          </div>
+          <div class="tz-set-section">
             <div class="tz-model-head">
               <div>
                 <p class="tz-set-label">自定义模型</p>
@@ -448,6 +456,46 @@ function setModelStatus(text, tone = "") {
   box.hidden = !text;
   box.textContent = text;
   box.className = `tz-form-status ${tone}`.trim();
+}
+
+async function loadTeamModel() {
+  const select = settingsEl?.querySelector("#tz-team-model-select");
+  const hint = settingsEl?.querySelector("#tz-team-model-hint");
+  if (!select) return;
+  try {
+    const data = await apiJson("/api/settings/team");
+    const list = data.providers ?? [];
+    if (!list.length) {
+      select.innerHTML = '<option value="">还没有可用的 API 模型</option>';
+      select.disabled = true;
+      if (hint) hint.textContent = "先在下面「自定义模型」里加一个 OpenAI 兼容模型。";
+      return;
+    }
+    select.disabled = false;
+    select.innerHTML =
+      '<option value="">不配置（只用本机摘要）</option>' +
+      list
+        .map(
+          (item) =>
+            `<option value="${escHtml(item.id)}"${item.id === data.providerId ? " selected" : ""}>${escHtml(item.name || item.model)} · ${escHtml(item.model)}${item.hasKey ? "" : "（缺 Key）"}</option>`,
+        )
+        .join("");
+    if (hint) {
+      const current = list.find((item) => item.id === data.providerId);
+      hint.textContent = current ? `当前：${current.name || current.model}` : "当前未指定，将退回本机摘要。";
+    }
+  } catch {
+    if (hint) hint.textContent = "读不到团队模型设置。";
+  }
+}
+
+async function saveTeamModel(providerId) {
+  try {
+    await apiJson("/api/settings/team", { method: "POST", body: JSON.stringify({ providerId }) });
+    await loadTeamModel();
+  } catch (error) {
+    alert(`保存失败：${error.message}`);
+  }
 }
 
 async function loadCustomModels() {
@@ -896,6 +944,10 @@ function ensureSettingsModal() {
   });
 
   settingsEl.addEventListener("change", (event) => {
+    if (event.target.id === "tz-team-model-select") {
+      saveTeamModel(event.target.value);
+      return;
+    }
     if (event.target.matches("[data-tz-agent-select]")) {
       changeAgentModel(event.target);
       return;
@@ -949,7 +1001,7 @@ function switchTab(id) {
     loadAgents();
     loadDetected();
   }
-  if (id === "models") loadCustomModels();
+  if (id === "models") { loadCustomModels(); loadTeamModel(); }
   if (id === "storage") loadStorage();
   if (id === "host") loadHost();
 }
