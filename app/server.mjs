@@ -492,6 +492,57 @@ function save(next = db) {
   }, 80);
 }
 
+// 旧记录：助手确实把文件写进了工作区，但资产里只登记了名字，界面显示「示例」。
+// 启动时补一次路径与对象存储，之后就真的能下载。
+function repairLegacyAssistantFiles() {
+  const findByName = (dir, name, depth = 0) => {
+    if (depth > 6 || !NodeFs.existsSync(dir)) return "";
+    try {
+      for (const entry of NodeFs.readdirSync(dir, { withFileTypes: true })) {
+        const full = NodePath.join(dir, entry.name);
+        if (entry.isFile() && entry.name === name) return full;
+        if (entry.isDirectory()) {
+          const hit = findByName(full, name, depth + 1);
+          if (hit) return hit;
+        }
+      }
+    } catch {
+      /* 忽略读不到的目录 */
+    }
+    return "";
+  };
+
+  for (const project of db.projects ?? []) {
+    const root = workspaceFor(project.id);
+    for (const file of project.files ?? []) {
+      if (file.path || file.key || file.storage === "remote") continue;
+      if (!["助手", "Agent", "我"].includes(file.by)) continue;
+      const target = findByName(root, String(file.name ?? ""));
+      if (!target) continue;
+      file.path = NodePath.relative(root, target).split(NodePath.sep).join("/");
+      if (blobs.mode !== "local") {
+        let content = "";
+        try {
+          content = NodeFs.readFileSync(target, "utf8");
+        } catch {
+          continue;
+        }
+        const ascii = String(file.name).replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
+        blobs
+          .put(`${project.id}/assets/repair-${Date.now().toString(36)}-${ascii}`, Buffer.from(content, "utf8"), "application/octet-stream")
+          .then((stored) => {
+            file.key = stored.key;
+            file.storage = blobs.mode;
+            delete file.path;
+            save();
+            broadcast();
+          })
+          .catch(() => {});
+      }
+    }
+  }
+}
+
 async function bootstrap() {
   let raw = null;
   try {
@@ -502,6 +553,7 @@ async function bootstrap() {
     console.error("读取状态失败：", error?.message ?? error);
   }
   db = migrateDb(raw);
+  if (db) repairLegacyAssistantFiles();
   // 配对码只在缺失时生成一次，生成后立刻落库；否则每次重启都换码，别人刚记下的就失效了。
   if (raw && db && !raw.net?.code && db.net?.code) {
     await store.save(db).catch(() => {});
@@ -2791,8 +2843,29 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
               ok = true;
               const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(workspaceRoot(), p.id)));
               const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
-              if (project && !project.files.some((f) => f.name === name)) {
-                project.files.unshift({ id: uid("f"), name, by: "助手", at: now(), size: `${String(message.params?.content ?? "").length} 字` });
+              if (project) {
+                const content = String(message.params?.content ?? "");
+                const folder = "Agent 产物";
+                const record = addAssetRecord(project, {
+                  name,
+                  by: "助手",
+                  size: `${content.length} 字`,
+                  folder,
+                  path: NodePath.relative(workspaceFor(project.id), file).split(NodePath.sep).join("/"),
+                });
+                if (record && blobs.mode !== "local") {
+                  const ascii = name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
+                  blobs
+                    .put(`${project.id}/assets/${Date.now().toString(36)}-${ascii}`, Buffer.from(content, "utf8"), "application/octet-stream")
+                    .then((stored) => {
+                      record.key = stored.key;
+                      record.storage = blobs.mode;
+                      delete record.path;
+                      save();
+                      broadcast();
+                    })
+                    .catch((error) => console.error("助手产物上传失败：", error?.message ?? error));
+                }
                 save();
                 broadcast();
               }

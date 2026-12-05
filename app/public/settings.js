@@ -77,8 +77,7 @@ function modelMenuRows(choices, current, attr) {
       const active = (choice.id || "") === (current || "");
       return `<button class="model-row ${active ? "active" : ""}" type="button" role="option" aria-selected="${active}" ${attr}="${escHtml(choice.id)}">
         ${modelMark(choice)}
-        <span class="model-copy"><strong>${escHtml(choice.label)}</strong><small>${escHtml(choice.note ?? "")}</small></span>
-        ${active ? '<span class="model-check">✓</span>' : ""}
+        <span class="model-copy"><strong>${escHtml(choice.label)}</strong></span>
       </button>`;
     })
     .join("");
@@ -294,7 +293,7 @@ function settingsMarkup() {
               <div class="tz-model-pick tz-team-pick" id="tz-team-model-pick">
                 <button class="model-trigger tz-model-trigger" type="button" data-tz-team-toggle aria-haspopup="listbox" aria-expanded="false" disabled>
                   ${modelMark({ label: "·" })}
-                  <span class="model-trigger-copy"><strong>读取中…</strong><small></small></span>
+                  <span class="model-trigger-copy"><strong>读取中…</strong></span>
                   ${MODEL_CHEVRON}
                 </button>
                 <div class="model-menu tz-model-menu" data-tz-team-menu role="listbox" hidden></div>
@@ -536,7 +535,7 @@ async function loadTeamModel() {
     const list = data.providers ?? [];
     if (!list.length) {
       trigger.disabled = true;
-      trigger.innerHTML = `${modelMark({ label: "·" })}<span class="model-trigger-copy"><strong>还没有可用的 API 模型</strong><small>先在下面添加一个</small></span>${MODEL_CHEVRON}`;
+      trigger.innerHTML = `${modelMark({ label: "·" })}<span class="model-trigger-copy"><strong>还没有可用的 API 模型</strong></span>${MODEL_CHEVRON}`;
       if (menu) menu.innerHTML = "";
       if (hint) hint.textContent = "先在下面「自定义模型」里加一个 OpenAI 兼容模型。";
       return;
@@ -552,7 +551,7 @@ async function loadTeamModel() {
     const current = data.providerId || "";
     const active = choices.find((choice) => choice.id === current) ?? choices[0];
     trigger.disabled = false;
-    trigger.innerHTML = `${modelMark(active)}<span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong><small>${escHtml(active.note ?? "")}</small></span>${MODEL_CHEVRON}`;
+    trigger.innerHTML = `${modelMark(active)}<span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong></span>${MODEL_CHEVRON}`;
     if (menu) menu.innerHTML = modelMenuRows(choices, current, "data-tz-team-set");
     if (hint) hint.textContent = current ? `当前：${active.label}` : "当前未指定，将退回本机摘要。";
   } catch {
@@ -1181,7 +1180,7 @@ async function loadDetected() {
           <div class="tz-model-pick" data-tz-model-pick data-agent-id="${escHtml(item.agentId || "")}" data-agent-name="${escHtml(item.savedName || item.label)}" data-instance="${escHtml(item.id)}">
             <button class="model-trigger tz-model-trigger" type="button" data-tz-model-toggle aria-haspopup="listbox" aria-expanded="false" title="给这个 Agent 指定模型">
               ${modelMark(active)}
-              <span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong><small>${escHtml(active.note ?? "")}</small></span>
+              <span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong></span>
               ${MODEL_CHEVRON}
             </button>
             <input type="hidden" class="tz-model-value" value="${escHtml(current)}" />

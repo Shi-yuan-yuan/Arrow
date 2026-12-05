@@ -902,20 +902,20 @@ html[data-theme="dark"] .tz-form-status.bad {
 }
 
 .tz-model-trigger {
-  width: 196px;
-  min-height: 38px;
-  padding: 4px 8px;
-  gap: 8px;
-  border-radius: 9px;
+  width: 200px;
+  min-height: 32px;
+  padding: 3px 8px;
+  gap: 7px;
+  border-radius: 6px;
   border-color: var(--line);
   font-size: 12px;
 }
 
 .tz-model-trigger .model-mark {
-  width: 26px;
-  height: 26px;
-  flex: 0 0 26px;
-  border-radius: 8px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  border-radius: 0;
   font-size: 11px;
 }
 
@@ -925,27 +925,28 @@ html[data-theme="dark"] .tz-form-status.bad {
 }
 
 .tz-model-trigger .model-trigger-copy strong {
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 400;
 }
 
 .tz-model-trigger .model-trigger-copy small {
-  font-size: 10.5px;
+  display: none;
 }
 
 .tz-model-trigger .ico {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
 }
 
 .tz-model-menu {
   left: auto;
   right: 0;
-  width: 292px;
-  max-width: min(292px, 70vw);
+  width: 230px;
+  max-width: min(230px, 70vw);
 }
 
 #tz-team-model-pick {
-  width: 320px;
+  width: 240px;
   max-width: 100%;
 }
 
@@ -956,6 +957,6 @@ html[data-theme="dark"] .tz-form-status.bad {
 #tz-team-model-pick .tz-model-menu {
   left: 0;
   right: auto;
-  width: 340px;
-  max-width: min(340px, 70vw);
+  width: 250px;
+  max-width: min(250px, 70vw);
 }

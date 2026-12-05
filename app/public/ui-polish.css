@@ -391,15 +391,17 @@ html[data-theme="dark"] .mention-pop {
   line-height: 1.6;
 }
 
-/* 模型选择：大图标 + 名称 + 深色选中行 */
-.model-picker {
-  gap: 3px;
+/* 模型选择：单行 + 16px 品牌线稿图标（对齐 WorkBuddy 的模型列表） */
+.model-picker,
+.model-menu {
+  gap: 2px;
 }
 
 .model-row {
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 14px;
+  gap: 8px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 4px;
 }
 
 .model-row.active {
@@ -408,95 +410,55 @@ html[data-theme="dark"] .mention-pop {
 }
 
 .model-mark {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 40px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
   border: 0;
-  border-radius: 11px;
-  background: #111114;
-  color: #fff;
-  font-size: 15px;
-  font-weight: 700;
-  position: relative;
-  overflow: hidden;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+  opacity: 0.6;
+}
+
+.model-row:hover .model-mark,
+.model-row.active .model-mark {
+  opacity: 1;
 }
 
 .model-mark svg {
-  width: 24px;
-  height: 24px;
+  width: 16px;
+  height: 16px;
 }
 
 .model-mark > span {
   line-height: 1;
 }
 
-.brand-kimi {
-  background: #000;
+/* 品牌不用色块，统一随文字颜色 */
+.model-mark[class*="brand-"] {
+  background: transparent;
+  color: inherit;
 }
 
-.brand-kimi::after {
-  content: "";
-  position: absolute;
-  top: 6px;
-  right: 6px;
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #4d8dff;
-}
-
-.brand-deepseek {
-  background: #17243c;
-  color: #7aa2ff;
-}
-
-.brand-step {
-  background: #000;
-}
-
-.brand-xiaomi {
-  background: #ff6900;
-  font-size: 11px;
-}
-
-.brand-claude {
-  background: #d97757;
-}
-
-.brand-gemini {
-  background: #1a73e8;
-}
-
-.brand-glm {
-  background: #0f6b5c;
-}
-
-.brand-hunyuan {
-  background: #1c4fd8;
-}
-
-.brand-qwen {
-  background: #5b3df5;
-}
-
-.brand-openai {
-  background: #0d0d0d;
-}
-
-.brand-custom {
-  background: #2a2a30;
-  color: #ddd;
+.model-copy {
+  gap: 0;
 }
 
 .model-copy strong {
   font-size: 14px;
+  font-weight: 400;
+  line-height: 22px;
 }
 
-.model-copy small {
-  font-size: 11.5px;
+.model-copy small,
+.model-tag,
+.model-check {
+  display: none;
 }
 
-/* 「调用模型」自定义下拉：按钮 + 浮层，替代原生 select */
+/* 「调用模型」下拉按钮 */
 .agent-form .field {
   position: relative;
 }
@@ -504,12 +466,12 @@ html[data-theme="dark"] .mention-pop {
 .model-trigger {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   width: 100%;
-  min-height: 46px;
-  padding: 6px 11px;
+  min-height: 40px;
+  padding: 6px 10px;
   border: 1px solid var(--line-2);
-  border-radius: 11px;
+  border-radius: 10px;
   background: var(--surface);
   color: var(--ink);
   font-family: inherit;
@@ -524,27 +486,21 @@ html[data-theme="dark"] .mention-pop {
 .model-trigger-copy {
   display: flex;
   flex: 1;
-  flex-direction: column;
-  gap: 1px;
+  align-items: center;
   min-width: 0;
 }
 
 .model-trigger-copy strong {
   font-size: 13px;
-  font-weight: 600;
-  line-height: 1.35;
+  font-weight: 500;
+  line-height: 22px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .model-trigger-copy small {
-  font-size: 11px;
-  color: var(--muted);
-  line-height: 1.3;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: none;
 }
 
 .model-trigger .ico {
@@ -553,34 +509,47 @@ html[data-theme="dark"] .mention-pop {
 }
 
 .model-trigger .model-mark {
-  width: 32px;
-  height: 32px;
-  flex: 0 0 32px;
-  border-radius: 9px;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  opacity: 0.6;
 }
 
 .model-trigger .model-mark svg {
-  width: 19px;
-  height: 19px;
+  width: 18px;
+  height: 18px;
 }
 
 .model-menu {
   position: absolute;
   left: 0;
-  right: 0;
+  right: auto;
   top: calc(100% + 6px);
   z-index: 40;
+  width: 230px;
   max-height: 320px;
   overflow: auto;
-  padding: 6px;
+  padding: 4px;
   border: 1px solid var(--line);
-  border-radius: 14px;
+  border-radius: 6px;
   background: var(--surface);
-  box-shadow: var(--shadow-lg);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.26);
+}
+
+.model-menu::-webkit-scrollbar {
+  width: 6px;
+}
+
+.model-menu::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 3px;
 }
 
 .model-menu .model-row {
-  border-radius: 11px;
+  border-radius: 4px;
 }
 
 /* 尊重系统的减少动态效果。 */
