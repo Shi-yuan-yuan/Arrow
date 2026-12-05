@@ -873,7 +873,7 @@ function ensureSettingsModal() {
     if (event.target.closest("[data-tz-avatar-save]")) saveAvatar();
     if (event.target.closest("[data-tz-avatar-clear]")) clearAvatar();
     const addAgent = event.target.closest("[data-tz-agent-add]");
-    if (addAgent) registerAgent(addAgent.dataset.tzAgentAdd, addAgent.dataset.tzAgentLabel);
+    if (addAgent) registerAgent(addAgent.dataset.tzAgentAdd, addAgent.dataset.tzAgentLabel, addAgent.dataset.tzAgentModel || "");
     const hostSet = event.target.closest("[data-tz-host-set]");
     if (hostSet) setHostMode(hostSet.dataset.tzHostSet);
   });
@@ -983,11 +983,16 @@ async function loadDetected() {
         <span class="tz-agent-copy">
           <strong>${escHtml(item.label)}</strong>
           <small>${escHtml(item.version || "版本未知")} · ${escHtml(item.path)}</small>
+          <small>${
+            item.configuredModel
+              ? `模型 ${escHtml(item.configuredModel)}（读自 ${escHtml(item.modelSource || "配置")}）`
+              : "模型：没读到配置，需手动指定"
+          }</small>
         </span>
         ${
           item.registered
             ? `<span class="tz-ok-tag">已接入</span>`
-            : `<button class="btn btn-ghost btn-sm" type="button" data-tz-agent-add="${escHtml(item.id)}" data-tz-agent-label="${escHtml(item.label)}">接入</button>`
+            : `<button class="btn btn-ghost btn-sm" type="button" data-tz-agent-add="${escHtml(item.id)}" data-tz-agent-label="${escHtml(item.label)}" data-tz-agent-model="${escHtml(item.configuredModel || "")}">接入</button>`
         }
       </div>`,
       )
@@ -997,11 +1002,11 @@ async function loadDetected() {
   }
 }
 
-async function registerAgent(instanceId, label) {
+async function registerAgent(instanceId, label, model = "") {
   try {
     await apiJson("/api/settings/agents", {
       method: "POST",
-      body: JSON.stringify({ name: label, instanceId, role: "本机 Agent", model: "" }),
+      body: JSON.stringify({ name: label, instanceId, role: "本机 Agent", model }),
     });
     await loadDetected();
     await loadAgents();
