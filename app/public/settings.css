@@ -19,11 +19,12 @@ html[data-ui-size="xlarge"] {
   --ui-scale: 1.2;
 }
 
-/* 放大时整体缩放，宽高做反向补偿，避免页面级滚动。 */
+/* 放大时整体缩放，宽高做反向补偿，避免页面级滚动。
+   宽度不能再除以 scale：百分比已经按 zoom 换算过一次，再除会留下一条黑边。 */
 html[data-ui-size="large"] body,
 html[data-ui-size="xlarge"] body {
   zoom: var(--ui-scale);
-  width: calc(100% / var(--ui-scale));
+  width: 100%;
   height: calc(100vh / var(--ui-scale));
 }
 
