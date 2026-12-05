@@ -888,3 +888,23 @@ html[data-theme="dark"] .mention-pop {
 .folder-caret.open {
   transform: rotate(90deg);
 }
+
+/* 折叠箭头：直接用字符，保证任何主题下都看得见 */
+.asset-folder-head {
+  padding: 8px 10px;
+  border-radius: 8px;
+  margin: 0 -10px;
+  width: calc(100% + 20px);
+}
+
+.asset-folder-head:hover {
+  background: var(--surface-2, rgba(255, 255, 255, 0.05));
+}
+
+.folder-caret {
+  width: 16px;
+  font-size: 15px;
+  line-height: 1;
+  color: var(--ink-2);
+  transform: none;
+}

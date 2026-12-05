@@ -1352,8 +1352,8 @@ function assetsHtml(p) {
         .map(
           ({ folder, items }) => `
         <section class="asset-folder">
-          <button class="asset-folder-head" type="button" data-action="toggle-folder" data-folder="${esc(folder)}">
-            <span class="folder-caret ${state.assetOpenFolders.has(folder) ? "open" : ""}">${ico("chevron", "ico-sm")}</span>
+          <button class="asset-folder-head" type="button" data-action="toggle-folder" data-folder="${esc(folder)}" title="点击折叠或展开">
+            <span class="folder-caret">${state.assetOpenFolders.has(folder) ? "▾" : "▸"}</span>
             <strong>${esc(folder)}</strong><span>${items.length} 份</span>
           </button>
           ${
@@ -2212,7 +2212,7 @@ function modelTriggerHtml(instanceId, modelId) {
   const model = list.find((item) => (item.id || "") === (modelId || "")) ?? list[0];
   const brand = modelBrand(model);
   return `<span class="model-mark brand-${brand.key}" id="agModelMark">${brand.svg ?? `<span>${esc(brand.mark)}</span>`}</span>
-    <span class="model-trigger-copy"><strong id="agModelLabel">${esc(model.label ?? model.id ?? "跟随默认")}</strong><small id="agModelNote">${esc(model.note ?? "")}</small></span>`;
+    <span class="model-trigger-copy"><strong id="agModelLabel">${esc(model.label ?? model.id ?? "跟随默认")}</strong></span>`;
 }
 
 function modelMenuHtml(instanceId, modelId) {
