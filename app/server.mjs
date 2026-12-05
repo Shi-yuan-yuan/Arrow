@@ -473,6 +473,17 @@ const blobs = createBlobs({ root: WORKSPACE_DIR });
 let db = null;
 let detectCache = { at: 0, data: null };
 
+// 候选模型清单：人工维护的 JSON，只做下拉提示，不代表那个 Agent 一定能用。
+function modelCatalog() {
+  const file = NodePath.join(APP_DIR, "model-catalog.json");
+  try {
+    const raw = JSON.parse(NodeFs.readFileSync(file, "utf8"));
+    return { updatedAt: raw.updatedAt ?? "", note: raw.note ?? "", agents: raw.agents ?? {} };
+  } catch {
+    return { updatedAt: "", note: "还没建 model-catalog.json", agents: {} };
+  }
+}
+
 let saveTimer = null;
 function save(next = db) {
   clearTimeout(saveTimer);
@@ -4327,6 +4338,11 @@ function cliModels(id) {
   return found;
 }
 
+    // 候选模型清单：只给界面做下拉提示，不改任何 Agent 的实际配置。
+    if (pathname === "/api/models/catalog" && req.method === "GET") {
+      return json(res, 200, modelCatalog());
+    }
+
     // 本机到底装了哪些 Agent：逐个探一遍命令行，别把演示名单当真的。
     if (pathname === "/api/agents/detect" && req.method === "GET") {
       const targets = [
@@ -4346,7 +4362,8 @@ function cliModels(id) {
           });
         const found = await Promise.all(
           targets.map(async (target) => {
-            const registered = db.agents.some((a) => a.instanceId === target.id);
+            const registeredAgent = db.agents.find((a) => a.instanceId === target.id) ?? null;
+            const registered = Boolean(registeredAgent);
             const where = await run(process.platform === "win32" ? "where" : "which", [target.cmd]);
             const path = where.split(/\r?\n/).filter(Boolean)[0]?.trim() ?? "";
             if (!path) return { ...target, found: false, registered };
@@ -4359,6 +4376,9 @@ function cliModels(id) {
               path,
               version,
               registered,
+              agentId: registeredAgent?.id ?? "",
+              savedName: registeredAgent?.name ?? "",
+              savedModel: registeredAgent?.model ?? "",
               models,
               configuredModel: models[0]?.id ?? "",
               modelSource: models[0]?.source ?? "",
@@ -4393,6 +4413,7 @@ function cliModels(id) {
       if (agent.primary) for (const other of db.agents) other.primary = false;
       if (existing) Object.assign(existing, agent);
       else db.agents.push(agent);
+      detectCache = { at: 0, data: null }; // 接入/改模型后，探测结果要重算，别拿旧缓存当准
       save();
       broadcast();
       return json(res, 200, { agent });
@@ -4403,6 +4424,7 @@ function cliModels(id) {
       const index = db.agents.findIndex((a) => a.id === agentMatch[1]);
       if (index < 0) return json(res, 404, { error: "没找到这个 Agent" });
       db.agents.splice(index, 1);
+      detectCache = { at: 0, data: null };
       save();
       broadcast();
       return json(res, 200, { ok: true });

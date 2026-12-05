@@ -1,0 +1,54 @@
+{
+  "updatedAt": "2026-12-05",
+  "note": "候选清单是人工维护的，只作下拉提示；实际能不能用由该 Agent 自己决定。厂商更名或下线后请改这里。",
+  "agents": {
+    "codex": {
+      "label": "Codex CLI",
+      "models": [
+        { "id": "gpt-5.2", "label": "GPT-5.2" },
+        { "id": "gpt-5.2-mini", "label": "GPT-5.2 mini" },
+        { "id": "gpt-5-codex", "label": "GPT-5 Codex" },
+        { "id": "o3", "label": "o3" },
+        { "id": "o4-mini", "label": "o4-mini" }
+      ]
+    },
+    "claude": {
+      "label": "Claude Code",
+      "models": [
+        { "id": "claude-opus-4-5", "label": "Claude Opus 4.5" },
+        { "id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5" },
+        { "id": "claude-haiku-4-5", "label": "Claude Haiku 4.5" }
+      ]
+    },
+    "gemini": {
+      "label": "Gemini CLI",
+      "models": [
+        { "id": "gemini-3-pro", "label": "Gemini 3 Pro" },
+        { "id": "gemini-2.5-pro", "label": "Gemini 2.5 Pro" },
+        { "id": "gemini-2.5-flash", "label": "Gemini 2.5 Flash" }
+      ]
+    },
+    "qwen": {
+      "label": "Qwen Code",
+      "models": [
+        { "id": "qwen3-coder-plus", "label": "Qwen3 Coder Plus" },
+        { "id": "qwen3-max", "label": "Qwen3 Max" }
+      ]
+    },
+    "aider": {
+      "label": "Aider",
+      "models": [
+        { "id": "gpt-5.2", "label": "GPT-5.2" },
+        { "id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5" },
+        { "id": "deepseek-v4-pro", "label": "DeepSeek V4 Pro" }
+      ]
+    },
+    "cursor": {
+      "label": "Cursor Agent",
+      "models": [
+        { "id": "composer-1", "label": "Composer 1" },
+        { "id": "gpt-5.2", "label": "GPT-5.2" }
+      ]
+    }
+  }
+}

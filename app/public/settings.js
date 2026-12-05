@@ -885,6 +885,10 @@ function ensureSettingsModal() {
   });
 
   settingsEl.addEventListener("change", (event) => {
+    if (event.target.matches("[data-tz-agent-select]")) {
+      changeAgentModel(event.target);
+      return;
+    }
     if (event.target.id === "tz-avatar-file") {
       onAvatarFile(event.target.files?.[0] ?? null);
       return;
@@ -969,40 +973,61 @@ async function loadDetected() {
   const box = settingsEl?.querySelector("#tz-agent-detect");
   if (!box) return;
   try {
-    const data = await apiJson("/api/agents/detect");
-    const list = data.agents ?? [];
-    const found = list.filter((item) => item.found);
+    const [data, catalog] = await Promise.all([apiJson("/api/agents/detect"), apiJson("/api/models/catalog")]);
+    const found = (data.agents ?? []).filter((item) => item.found);
     if (!found.length) {
       box.innerHTML = `<p class="tz-set-desc">这台电脑上没扫到常见的命令行 Agent（codex / claude / gemini / aider / cursor-agent）。装了之后重新点这一页即可。</p>`;
       return;
     }
-    box.innerHTML = found
-      .map(
-        (item) => `
+    const catalogNote = catalog.note ? `<p class="tz-set-desc">${escHtml(catalog.note)}${catalog.updatedAt ? `（清单更新于 ${escHtml(catalog.updatedAt)}）` : ""}</p>` : "";
+    box.innerHTML =
+      catalogNote +
+      found
+        .map((item) => {
+          const preset = catalog.agents?.[item.id]?.models ?? [];
+          const current = item.savedModel || item.configuredModel || "";
+          const options = [...preset];
+          for (const extra of [item.configuredModel, item.savedModel]) {
+            if (extra && !options.some((option) => option.id === extra)) options.push({ id: extra, label: `${extra}（本机/${item.savedModel === extra ? "已保存" : "配置"}）` });
+          }
+          const optionHtml =
+            `<option value="">跟随默认</option>` +
+            options
+              .map((option) => `<option value="${escHtml(option.id)}"${option.id === current ? " selected" : ""}>${escHtml(option.label || option.id)}</option>`)
+              .join("");
+          return `
       <div class="tz-agent-row">
         <span class="tz-agent-copy">
           <strong>${escHtml(item.label)}</strong>
           <small>${escHtml(item.version || "版本未知")} · ${escHtml(item.path)}</small>
           <small>${
             item.configuredModel
-              ? `模型 ${escHtml(item.configuredModel)}（读自 ${escHtml(item.modelSource || "配置")}）`
-              : "模型：没读到配置，需手动指定"
+              ? `本机配置：${escHtml(item.configuredModel)}（读自 ${escHtml(item.modelSource || "配置")}）`
+              : "本机配置：没读到，需手动指定"
           }</small>
         </span>
-        ${
-          item.registered
-            ? `<span class="tz-ok-tag">已接入</span>`
-            : `<button class="btn btn-ghost btn-sm" type="button" data-tz-agent-add="${escHtml(item.id)}" data-tz-agent-label="${escHtml(item.label)}" data-tz-agent-model="${escHtml(item.configuredModel || "")}">接入</button>`
-        }
-      </div>`,
-      )
-      .join("");
+        <div class="tz-agent-actions">
+          <select class="tz-model-select" data-tz-agent-select data-agent-id="${escHtml(item.agentId || "")}" data-agent-name="${escHtml(item.savedName || item.label)}" data-instance="${escHtml(item.id)}" title="给这个 Agent 指定模型">
+            ${optionHtml}
+          </select>
+          ${
+            item.registered
+              ? `<span class="tz-ok-tag">已接入</span>`
+              : `<button class="btn btn-ghost btn-sm" type="button" data-tz-agent-add="${escHtml(item.id)}" data-tz-agent-label="${escHtml(item.label)}">接入</button>`
+          }
+        </div>
+      </div>`;
+        })
+        .join("");
   } catch {
     box.innerHTML = `<p class="tz-set-desc">扫描失败：本机服务没响应。</p>`;
   }
 }
 
-async function registerAgent(instanceId, label, model = "") {
+async function registerAgent(instanceId, label) {
+  const row = settingsEl?.querySelector(`[data-instance="${instanceId}"]`);
+  const select = row?.closest(".tz-agent-row")?.querySelector("[data-tz-agent-select]");
+  const model = select?.value || "";
   try {
     await apiJson("/api/settings/agents", {
       method: "POST",
@@ -1012,6 +1037,25 @@ async function registerAgent(instanceId, label, model = "") {
     await loadAgents();
   } catch (error) {
     alert(`接入失败：${error.message}`);
+  }
+}
+
+async function changeAgentModel(select) {
+  const agentId = select.dataset.agentId;
+  if (!agentId) return;
+  try {
+    await apiJson("/api/settings/agents", {
+      method: "POST",
+      body: JSON.stringify({
+        id: agentId,
+        name: select.dataset.agentName,
+        instanceId: select.dataset.instance,
+        model: select.value,
+      }),
+    });
+    select.blur();
+  } catch (error) {
+    alert(`改模型失败：${error.message}`);
   }
 }
 
