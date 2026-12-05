@@ -471,6 +471,7 @@ const store = createStore({ dbFile: DB_FILE });
 // 资料文件放哪儿：默认本地工作区，配了云存储就跟着走。
 const blobs = createBlobs({ root: WORKSPACE_DIR });
 let db = null;
+let detectCache = { at: 0, data: null };
 
 let saveTimer = null;
 function save(next = db) {
@@ -4253,6 +4254,39 @@ const server = NodeHttp.createServer(async (req, res) => {
 
     if (pathname === "/api/settings/agents" && req.method === "GET") {
       return json(res, 200, { agents: db.agents });
+    }
+
+    // 本机到底装了哪些 Agent：逐个探一遍命令行，别把演示名单当真的。
+    if (pathname === "/api/agents/detect" && req.method === "GET") {
+      const targets = [
+        { id: "codex", label: "Codex CLI", cmd: "codex" },
+        { id: "claude", label: "Claude Code", cmd: "claude" },
+        { id: "gemini", label: "Gemini CLI", cmd: "gemini" },
+        { id: "aider", label: "Aider", cmd: "aider" },
+        { id: "cursor", label: "Cursor Agent", cmd: "cursor-agent" },
+        { id: "qwen", label: "Qwen Code", cmd: "qwen" },
+      ];
+      if (!detectCache.data || now() - detectCache.at > 30_000) {
+        const run = (cmd, argv) =>
+          new Promise((resolve) => {
+            NodeChildProcess.execFile(cmd, argv, { timeout: 2500, windowsHide: true, shell: process.platform === "win32" }, (error, stdout) => {
+              resolve(error ? "" : String(stdout ?? ""));
+            });
+          });
+        const found = await Promise.all(
+          targets.map(async (target) => {
+            const registered = db.agents.some((a) => a.instanceId === target.id);
+            const where = await run(process.platform === "win32" ? "where" : "which", [target.cmd]);
+            const path = where.split(/\r?\n/).filter(Boolean)[0]?.trim() ?? "";
+            if (!path) return { ...target, found: false, registered };
+            const out = await run(target.cmd, ["--version"]);
+            const version = out.split(/\r?\n/).filter(Boolean)[0]?.trim().slice(0, 60) ?? "";
+            return { ...target, found: true, path, version, registered };
+          }),
+        );
+        detectCache = { at: now(), data: found };
+      }
+      return json(res, 200, { agents: detectCache.data, checkedAt: detectCache.at });
     }
 
     if (pathname === "/api/settings/agents" && req.method === "POST") {

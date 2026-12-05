@@ -305,6 +305,11 @@ function settingsMarkup() {
 
         <section class="tz-set-pane" data-tz-pane="agent" hidden>
           <div class="tz-set-section">
+            <p class="tz-set-label">本机检测到的 Agent</p>
+            <p class="tz-set-desc">扫一遍这台电脑上装了哪些命令行 Agent。检测到不等于能用，还要配好它的模型。</p>
+            <div id="tz-agent-detect"><p class="tz-set-desc">正在扫描…</p></div>
+          </div>
+          <div class="tz-set-section">
             <p class="tz-set-label">每位 Agent 独立模型</p>
             <p class="tz-set-desc">CodeBuddy、Codex、Trae 等 Agent 各自选择模型，换一个不会影响其他 Agent。</p>
             <div id="tz-agent-list"><p class="tz-set-desc">正在读取 Agent…</p></div>
@@ -867,6 +872,8 @@ function ensureSettingsModal() {
     if (event.target.closest("[data-tz-avatar-pick]")) pickAvatar();
     if (event.target.closest("[data-tz-avatar-save]")) saveAvatar();
     if (event.target.closest("[data-tz-avatar-clear]")) clearAvatar();
+    const addAgent = event.target.closest("[data-tz-agent-add]");
+    if (addAgent) registerAgent(addAgent.dataset.tzAgentAdd, addAgent.dataset.tzAgentLabel);
     const hostSet = event.target.closest("[data-tz-host-set]");
     if (hostSet) setHostMode(hostSet.dataset.tzHostSet);
   });
@@ -923,7 +930,10 @@ function switchTab(id) {
   settingsEl.querySelectorAll("[data-tz-pane]").forEach((pane) => {
     pane.hidden = pane.dataset.tzPane !== id;
   });
-  if (id === "agent") loadAgents();
+  if (id === "agent") {
+    loadAgents();
+    loadDetected();
+  }
   if (id === "models") loadCustomModels();
   if (id === "storage") loadStorage();
   if (id === "host") loadHost();
@@ -952,6 +962,51 @@ async function loadAgents() {
     }).join("");
   } catch {
     list.innerHTML = '<p class="tz-set-desc">读取不到本地服务；Agent 列表需要本机服务在线。</p>';
+  }
+}
+
+async function loadDetected() {
+  const box = settingsEl?.querySelector("#tz-agent-detect");
+  if (!box) return;
+  try {
+    const data = await apiJson("/api/agents/detect");
+    const list = data.agents ?? [];
+    const found = list.filter((item) => item.found);
+    if (!found.length) {
+      box.innerHTML = `<p class="tz-set-desc">这台电脑上没扫到常见的命令行 Agent（codex / claude / gemini / aider / cursor-agent）。装了之后重新点这一页即可。</p>`;
+      return;
+    }
+    box.innerHTML = found
+      .map(
+        (item) => `
+      <div class="tz-agent-row">
+        <span class="tz-agent-copy">
+          <strong>${escHtml(item.label)}</strong>
+          <small>${escHtml(item.version || "版本未知")} · ${escHtml(item.path)}</small>
+        </span>
+        ${
+          item.registered
+            ? `<span class="tz-ok-tag">已接入</span>`
+            : `<button class="btn btn-ghost btn-sm" type="button" data-tz-agent-add="${escHtml(item.id)}" data-tz-agent-label="${escHtml(item.label)}">接入</button>`
+        }
+      </div>`,
+      )
+      .join("");
+  } catch {
+    box.innerHTML = `<p class="tz-set-desc">扫描失败：本机服务没响应。</p>`;
+  }
+}
+
+async function registerAgent(instanceId, label) {
+  try {
+    await apiJson("/api/settings/agents", {
+      method: "POST",
+      body: JSON.stringify({ name: label, instanceId, role: "本机 Agent", model: "" }),
+    });
+    await loadDetected();
+    await loadAgents();
+  } catch (error) {
+    alert(`接入失败：${error.message}`);
   }
 }
 

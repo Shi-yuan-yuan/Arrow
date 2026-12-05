@@ -17,6 +17,7 @@ const click = arg("click", "");
 const evaluate = arg("eval", "");
 const evaluateAfter = arg("eval-after", "");
 const wait = Number(arg("wait", 1200));
+const after = Number(arg("after", 1200));
 const width = Number(arg("width", 1440));
 const height = Number(arg("height", 900));
 const port = 9333;
@@ -95,7 +96,7 @@ if (click) {
 if (evaluate) {
   const result = await send("Runtime.evaluate", { expression: evaluate, returnByValue: true });
   console.log("eval:", JSON.stringify(result?.result?.value ?? result));
-  await sleep(1200);
+  await sleep(after);
 }
 
 if (evaluateAfter) {
