@@ -16,6 +16,26 @@ import { createBlobs } from "./blob-storage.mjs";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
+
+// 本地/自托管配置：app/.env 里的键值补进 process.env，已经存在的环境变量优先。
+// 这样不管谁启动服务（本机 node、WorkBuddy、Docker），Supabase 和主机模式都不会丢。
+try {
+  for (const line of NodeFs.readFileSync(NodePath.join(APP_DIR, ".env"), "utf8").split(/\r?\n/)) {
+    const text = line.trim();
+    if (!text || text.startsWith("#")) continue;
+    const eq = text.indexOf("=");
+    if (eq < 1) continue;
+    const key = text.slice(0, eq).trim();
+    let value = text.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (!(key in process.env)) process.env[key] = value;
+  }
+} catch {
+  /* 没有 .env 就只用环境变量 */
+}
+
 // 部署到只读运行环境时用 DATA_DIR 指到临时目录；本地不设就还是 app/data。
 const DATA_DIR = process.env.DATA_DIR ? NodePath.resolve(process.env.DATA_DIR) : NodePath.join(APP_DIR, "data");
 const WORKSPACE_DIR = NodePath.join(DATA_DIR, "workspaces");
@@ -472,7 +492,7 @@ async function bootstrap() {
     }
   }
   server.listen(PORT, HOST, () => {
-    console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
+    console.log(`Arrow · 团队协作台 已启动: http://localhost:${PORT}`);
     const urls = lanUrls();
     if (urls.length) {
       console.log(`同一局域网的其他机器可打开: ${urls.join("  ")}`);
@@ -811,7 +831,7 @@ const ASK_QUESTION = {
 function closeRunQuestions(project, runId) {
   for (const message of project.messages ?? []) {
     if (message.kind === "question" && message.runId === runId && !message.answer) {
-      message.answer = { optionId: "cancelled", label: "已停止", by: "同舟", at: now(), cancelled: true };
+      message.answer = { optionId: "cancelled", label: "已停止", by: "Arrow", at: now(), cancelled: true };
     }
   }
 }
@@ -943,7 +963,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       if (client.busy) {
         delete live.typing;
         postMessage(live, {
-          channel: "collab", author: "同舟", role: "system", kind: "text",
+          channel: "collab", author: "Arrow", role: "system", kind: "text",
           text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
         });
         return;
@@ -1112,7 +1132,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           const quota = /Quota exceeded|429|频率限制|使用量已超出/.test(promptError);
           postMessage(after, {
             channel: "collab",
-            author: "同舟",
+            author: "Arrow",
             role: "system",
             kind: "text",
             text: quota
@@ -1148,7 +1168,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         if (deliveries.length) {
           postMessage(after, {
             channel: "collab",
-            author: "同舟",
+            author: "Arrow",
             role: "system",
             kind: "text",
             text: `${assistant.name} 把这件事拆成 ${deliveries.length} 条派下去了：${deliveries
@@ -1165,7 +1185,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         } else {
           postMessage(after, {
             channel: "collab",
-            author: "同舟",
+            author: "Arrow",
             role: "system",
             kind: "text",
             text: `${assistant.name} 给的派发名单里没有能接的 Agent，这次没派出去。`,
@@ -1183,7 +1203,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       if (code === "needs_login") {
         postMessage(live, {
           channel: "collab",
-          author: "同舟",
+          author: "Arrow",
           role: "system",
           kind: "login",
           name: assistant.name,
@@ -1193,7 +1213,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       } else {
         postMessage(live, {
           channel: "collab",
-          author: "同舟",
+          author: "Arrow",
           role: "system",
           kind: "text",
           text: `没能启动${assistant.name}：${error?.message ?? code}`,
@@ -1221,7 +1241,7 @@ function scheduleCodexReply(projectId, userText, assistant) {
   const cli = codexCliPath();
   if (!cli) {
     postMessage(project, {
-      channel: "collab", author: "同舟", role: "system", kind: "text",
+      channel: "collab", author: "Arrow", role: "system", kind: "text",
       text: "没找到本机 Codex CLI，先装好 Codex 再让这位 Agent 接活。",
     });
     return;
@@ -1232,7 +1252,7 @@ function scheduleCodexReply(projectId, userText, assistant) {
   for (const run of codexRuns.values()) {
     if (run.sessionKey === sessionKey && !run.stopped) {
       postMessage(project, {
-        channel: "collab", author: "同舟", role: "system", kind: "text",
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
       });
       return;
@@ -1287,7 +1307,7 @@ function scheduleCodexReply(projectId, userText, assistant) {
     if (failed && !finalText.trim()) {
       if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
       postMessage(live, {
-        channel: "collab", author: "同舟", role: "system", kind: "text",
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `Codex 这次没跑完：${String(stderr || "没有输出").slice(-300)}`,
       });
       save();
@@ -1601,7 +1621,7 @@ function scheduleCustomReply(projectId, userText, assistant) {
   for (const running of customRuns.values()) {
     if (running.projectId === projectId && running.assistantId === assistant.id && !running.stopped) {
       postMessage(project, {
-        channel: "collab", author: "同舟", role: "system", kind: "text",
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
       });
       return;
@@ -1681,7 +1701,7 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
   if (error) {
     if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
     postMessage(live, {
-      channel: "collab", author: "同舟", role: "system", kind: "text",
+      channel: "collab", author: "Arrow", role: "system", kind: "text",
       text: `${assistant.name} 调用自定义模型失败：${String(error?.message ?? error).slice(-300)}`,
     });
     save();
@@ -1823,7 +1843,7 @@ async function scheduleTeamAssistantReply(projectId, userText) {
 
 function gatewayManifest() {
   return {
-    name: "同舟",
+    name: "Arrow",
     protocol: "tongzhou.gateway.v1",
     model: db.llm?.model ?? DEFAULT_MODEL,
     endpoints: {
@@ -1856,7 +1876,7 @@ async function startGatewayRun(body) {
     (body.agentId ? (project.assistants ?? []).find((a) => a.id === String(body.agentId)) : null) ??
     (project.assistants ?? []).find((a) => a.primary) ??
     (project.assistants ?? [])[0] ??
-    { id: "gateway", name: "同舟", instanceId: "demo" };
+    { id: "gateway", name: "Arrow", instanceId: "demo" };
   const workspaceDir = project.parallel ? agentWorktree(project.id, agent.id) : workspaceFor(project.id);
   const runId = uid("gw");
 
@@ -1914,7 +1934,7 @@ function applyAnswer(project, message, option) {
       client.answerPermission(option.id);
       postMessage(project, {
         channel: "collab",
-        author: "同舟",
+        author: "Arrow",
         role: "system",
         kind: "text",
         text: `已把「${option.label}」回传给助手，它接着往下做。`,
@@ -1987,7 +2007,7 @@ function stopRun(project, messageId) {
   }
 
   postMessage(project, {
-    channel: "collab", author: "同舟", role: "system", kind: "text",
+    channel: "collab", author: "Arrow", role: "system", kind: "text",
     text: message.instanceId
       ? `已经让助手停下「${message.title}」，后面的步骤不再继续。`
       : `已停止「${message.title}」。需要的时候再点一次就行。`,
@@ -2000,7 +2020,7 @@ function revertResult(project, messageId) {
   if (!message || message.kind !== "result" || message.reverted) return false;
   message.reverted = true;
   postMessage(project, {
-    channel: "collab", author: "同舟", role: "system", kind: "text",
+    channel: "collab", author: "Arrow", role: "system", kind: "text",
     text: `已撤销「${message.title}」的改动，资料恢复到之前的样子。`,
   });
   return true;
@@ -2099,7 +2119,7 @@ function addAssetRecord(project, { name, by, size, folder = "未分类", path = 
 
 const PARALLEL_REPO = "repo";
 const PARALLEL_WORKTREES = "worktrees";
-const GIT_IDENTITY = ["-c", "user.name=同舟", "-c", "user.email=sameboat@local"];
+const GIT_IDENTITY = ["-c", "user.name=Arrow", "-c", "user.email=sameboat@local"];
 
 function gitSync(args, cwd) {
   return NodeChildProcess.execFileSync("git", args, {
@@ -2118,7 +2138,7 @@ function ensureProjectRepo(projectId) {
     NodeFs.mkdirSync(repo, { recursive: true });
     NodeFs.writeFileSync(
       NodePath.join(repo, "README.md"),
-      "# 项目工作区\n\n这是同舟为项目维护的仓库。每个 Agent 在独立 worktree 里干活，确认后再合并。\n",
+      "# 项目工作区\n\n这是 Arrow 为项目维护的仓库。每个 Agent 在独立 worktree 里干活，确认后再合并。\n",
       "utf8",
     );
     gitSync(["init", "-b", "main"], repo);
@@ -2379,7 +2399,7 @@ function modelLaunchArgs(instanceId, instance, model) {
 function providerLabel(instanceId) {
   if (instanceId === "codebuddy") return "CodeBuddy Code";
   if (instanceId === "codex") return "Codex";
-  if (instanceId === "demo") return "同舟演示助手";
+  if (instanceId === "demo") return "Arrow 演示助手";
   const custom = customModelForInstance(instanceId);
   if (custom) return `API · ${custom.name}`;
   return instanceId;
@@ -2986,9 +3006,9 @@ function runScan() {
           .filter((item) => item.name);
         // 演示助手排在最前：不登录就能走完真协议链路，方便第一次上手。
         const merged = new Map();
-        merged.set("同舟演示助手", {
+        merged.set("Arrow 演示助手", {
           status: "configured",
-          name: "同舟演示助手",
+          name: "Arrow 演示助手",
           message: "不用登录，先试试真助手怎么干活",
           instanceId: "demo",
         });
@@ -3267,7 +3287,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         files: [],
         messages: [
           {
-            id: uid("m"), channel: "team", author: "同舟", role: "system", kind: "text", at: now(),
+            id: uid("m"), channel: "team", author: "Arrow", role: "system", kind: "text", at: now(),
             text: "项目建好了。接入一位助手，就能把这句话交给它去做。",
           },
         ],
@@ -3459,7 +3479,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         } else if (agentMentions.length > 1) {
           postMessage(project, {
             channel: "collab",
-            author: "同舟",
+            author: "Arrow",
             role: "system",
             kind: "text",
             text: `这条同时派给了 ${agentMentions.map((a) => a.name).join("、")}，各自做各自那份。`,
@@ -3492,7 +3512,7 @@ const server = NodeHttp.createServer(async (req, res) => {
 
         postMessage(project, {
           channel: "collab",
-          author: "同舟",
+          author: "Arrow",
           role: "system",
           kind: "text",
           text: `${headline}${note ? `：${note}` : ""}`,
@@ -3626,8 +3646,13 @@ const server = NodeHttp.createServer(async (req, res) => {
             path: NodePath.relative(workspaceFor(project.id), target).split(NodePath.sep).join("/"),
           });
         } else {
-          // 云端存储：key 里带时间戳，避免同名覆盖；显示名还是用户给的名字。
-          const objectKey = `${project.id}/assets/${folder}/${base}-${Date.now().toString(36)}${ext}`;
+          // Supabase Storage 只收 ASCII key：中文文件夹/文件名换成短码，显示名仍用原名。
+          const asciiPart = (value, prefix) => {
+            const cleaned = String(value ?? "").replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+            return cleaned || `${prefix}-${Buffer.from(String(value ?? "")).toString("hex").slice(0, 10)}`;
+          };
+          const asciiExt = /^\.[A-Za-z0-9]+$/.test(ext) ? ext : "";
+          const objectKey = `${project.id}/assets/${asciiPart(folder, "folder")}/${asciiPart(base, "file")}-${Date.now().toString(36)}${asciiExt}`;
           try {
             const stored = await blobs.put(objectKey, buffer, req.headers["content-type"]);
             file = addAssetRecord(project, {
@@ -3853,7 +3878,12 @@ const server = NodeHttp.createServer(async (req, res) => {
       for (const project of db.projects) {
         const task = project.tasks.find((t) => t.id === taskMatch[1]);
         if (!task) continue;
+        // 只有负责人能勾完成/取消：别人（包括组长）替他勾，等于替别人交作业。
+        if ((typeof body.done === "boolean" || typeof body.state === "string") && task.owner !== personOf(req).name) {
+          return json(res, 403, { error: `这活是派给 ${task.owner} 的，得 ${task.owner} 自己勾。` });
+        }
         if (typeof body.done === "boolean") task.state = body.done ? "done" : "todo";
+        if (typeof body.archived === "boolean") task.archived = body.archived;
         if (typeof body.state === "string" && ["todo", "running", "done"].includes(body.state)) task.state = body.state;
         if (typeof body.owner === "string" && body.owner.trim()) {
           task.owner = body.owner.trim();
@@ -3875,7 +3905,12 @@ const server = NodeHttp.createServer(async (req, res) => {
       for (const project of db.projects) {
         const item = (project.plan ?? []).find((row) => row.id === planMatch[1]);
         if (!item) continue;
+        // 计划是自己的清单：别人不能勾，也看不到明细。
+        if (item.owner !== personOf(req).name) {
+          return json(res, 403, { error: "这是别人的计划，只有本人能改。" });
+        }
         if (typeof body.done === "boolean") item.state = body.done ? "done" : "todo";
+        if (typeof body.archived === "boolean") item.archived = body.archived;
         if (typeof body.title === "string" && body.title.trim()) item.title = body.title.trim();
         item.updatedAt = now();
         save();
@@ -4371,7 +4406,7 @@ const remoteHub = mountRemoteAgents(server, {
       delete project.typing;
       postMessage(project, {
         channel: entry.channel,
-        author: "同舟",
+        author: "Arrow",
         role: "system",
         kind: "text",
         text: `${link.name} 那边出错了：${message.message ?? message.code ?? "未知原因"}`,
@@ -4421,7 +4456,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
   if (!online) {
     postMessage(project, {
       channel,
-      author: "同舟",
+      author: "Arrow",
       role: "system",
       kind: "text",
       text: `${assistant.name} 现在不在线（它跑在 ${assistant.owner || "别人"} 的电脑上），等它连上来再叫它。`,
@@ -4436,7 +4471,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
   if (missing.length) {
     postMessage(project, {
       channel,
-      author: "同舟",
+      author: "Arrow",
       role: "system",
       kind: "text",
       text: `${assistant.name} 没有「${missing.join("、")}」能力（只声明了 ${[...have].join("、") || "无"}），这活先不派给它。`,
@@ -4479,7 +4514,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     delete live.typing;
     postMessage(live, {
       channel,
-      author: "同舟",
+      author: "Arrow",
       role: "system",
       kind: "text",
       text: `${assistant.name} ${Math.round(REMOTE_TIMEOUT_MS / 1000)} 秒没有回话，可能卡住了。可以再叫一次，或让它重连。`,

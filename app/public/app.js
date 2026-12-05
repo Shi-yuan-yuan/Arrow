@@ -194,8 +194,8 @@ function renderSidebar() {
 
   el.sidebar.innerHTML = `
     <div class="brand">
-      <div class="brand-mark">舟</div>
-      <strong>同舟</strong>
+      <div class="brand-mark">A</div>
+      <strong>Arrow</strong>
       <span>团队协作台</span>
     </div>
 
@@ -567,8 +567,8 @@ function guideHtml() {
   return `
     <div class="guide-card">
       <div class="guide-top">
-        ${avatar("同舟", "#2f6f5e", "avatar-xs")}
-        <strong>同舟</strong>
+        ${avatar("Arrow", "#2f6f5e", "avatar-xs")}
+        <strong>Arrow</strong>
         <span>刚刚</span>
         <button data-action="toggle-guide">收起</button>
       </div>
@@ -968,7 +968,8 @@ function pageHead(title, meta, actions = "") {
 
 function planHtml(p) {
   const me = state.data?.me?.name ?? "我";
-  const mine = (p.plan ?? []).filter((item) => item.owner === me);
+  const archived = Boolean(state.planArchive);
+  const mine = (p.plan ?? []).filter((item) => item.owner === me && Boolean(item.archived) === archived);
   const done = mine.filter((item) => item.state === "done").length;
   const pct = mine.length ? Math.round((done / mine.length) * 100) : 0;
   const mineRows = mine.length
@@ -981,52 +982,35 @@ function planHtml(p) {
             <div class="plan-title">${esc(item.title)}</div>
             <span>${item.state === "done" ? "已完成" : "在做"}</span>
           </div>
+          ${item.state === "done"
+            ? `<button class="icon-btn" data-action="archive-plan" data-item="${item.id}" data-on="${item.archived ? "0" : "1"}" title="${item.archived ? "移出归档" : "归档"}">${ico("folder", "ico-sm")}</button>`
+            : ""}
         </div>`,
         )
         .join("")
-    : `<div class="plan-empty">还没有计划项。计划是给自己列的，做完打勾，别人能看到你的进度。</div>`;
-
-  const others = [...new Set((p.plan ?? []).map((item) => item.owner))].filter((name) => name !== me);
-  const otherRows = others.length
-    ? others
-        .map((name) => {
-          const list = p.plan.filter((item) => item.owner === name);
-          const ok = list.filter((item) => item.state === "done").length;
-          const width = list.length ? Math.round((ok / list.length) * 100) : 0;
-          return `
-            <div class="member-progress">
-              <div class="mp-head">${avatar(name, "#4b5a6b", "avatar-xs")}<strong>${esc(name)}</strong><span>${ok}/${list.length}</span></div>
-              <div class="mp-bar"><i style="width:${width}%"></i></div>
-              <div class="progress-tasks">${list
-                .slice(0, 3)
-                .map((item) => `<span class="pt ${item.state}">${esc(item.title)}</span>`)
-                .join("")}</div>
-            </div>`;
-        })
-        .join("")
-    : `<p class="page-hint">还没有其他成员列计划。</p>`;
+    : `<div class="plan-empty">${archived ? "归档里还没有计划。" : "还没有计划项。计划是给自己列的，做完打勾。"}</div>`;
 
   el.main.innerHTML = `
     <div class="view-page">
-      ${pageHead("计划", "给自己列的事", "")}
-      <div class="page-note">${ico("info", "ico-sm")}计划是个人清单：自己列、自己打勾，其他成员看得到你的进度。要给别人派活，去「任务」。</div>
+      ${pageHead(
+        archived ? "计划归档" : "计划",
+        "只自己可见",
+        `<button class="btn btn-ghost btn-sm" data-action="toggle-plan-archive">${archived ? "回到计划" : "看归档"}</button>`,
+      )}
+      <div class="page-note">${ico("info", "ico-sm")}计划是个人清单：只有你自己能看、能勾。别人看不到你的计划，也改不了。</div>
       <section class="panel">
         <div class="panel-head">
           <div>
             <h3>我的计划</h3>
             <span>${done}/${mine.length} 完成</span>
           </div>
-          <div class="panel-actions">
+          ${archived ? "" : `<div class="panel-actions">
             <input id="planInput" class="inline-input" placeholder="加一条计划，回车即可" autocomplete="off" />
             <button class="btn btn-dark btn-sm" data-action="create-plan">${ico("plus", "ico-sm")}加上</button>
-          </div>
+          </div>`}
         </div>
         <div class="plan-progress"><i style="width:${pct}%"></i></div>
         <div class="plan-list">${mineRows}</div>
-      </section>
-      <section class="panel">
-        <div class="panel-head"><div><h3>其他成员的进度</h3><span>只读</span></div></div>
-        <div class="member-progress-list">${otherRows}</div>
       </section>
     </div>`;
 
@@ -1040,12 +1024,17 @@ function planHtml(p) {
 }
 
 function taskCard(task) {
+  const me = state.data?.me?.name ?? "我";
   const done = task.state === "done";
+  const mine = task.owner === me;
   return `
-    <article class="task-card ${task.state}">
+    <article class="task-card ${task.state} ${task.archived ? "archived" : ""}">
       <div class="task-card-top">
-        <button class="plan-check ${done ? "on" : ""}" data-action="toggle-task" data-task="${task.id}" aria-label="${done ? "改回待做" : "标记完成"}">${ico("check", "ico-sm")}</button>
+        ${mine
+          ? `<button class="plan-check ${done ? "on" : ""}" data-action="toggle-task" data-task="${task.id}" aria-label="${done ? "改回待做" : "标记完成"}">${ico("check", "ico-sm")}</button>`
+          : `<span class="plan-check locked" title="由 ${esc(task.owner)} 自己勾完成">${ico("check", "ico-sm")}</span>`}
         <strong>${esc(task.title)}</strong>
+        ${done ? `<button class="icon-btn task-archive" data-action="archive-task" data-task="${task.id}" data-on="${task.archived ? "0" : "1"}" title="${task.archived ? "移出归档" : "归档"}">${ico("folder", "ico-sm")}</button>` : ""}
       </div>
       <div class="task-meta">
         <span class="task-owner">${avatar(task.owner, task.kind === "agent" ? "#3f5a48" : "#4b5a6b", "avatar-xs")}${esc(task.owner)}</span>
@@ -1061,23 +1050,30 @@ function taskCard(task) {
 }
 
 function tasksHtml(p) {
+  const archived = Boolean(state.taskArchive);
+  const all = (p.tasks ?? []).filter((t) => Boolean(t.archived) === archived);
+  // 只留两列：进行中会和「成员动态」重复，任务本身只有「没做完 / 做完」。
   const groups = [
-    { state: "todo", label: "待做" },
-    { state: "running", label: "进行中" },
-    { state: "done", label: "已完成" },
+    { key: "open", label: "待做", match: (t) => t.state !== "done" },
+    { key: "done", label: "已完成", match: (t) => t.state === "done" },
   ];
   el.main.innerHTML = `
     <div class="view-page">
-      ${pageHead("任务", `${(p.tasks ?? []).length} 件事`, `<button class="btn btn-dark btn-sm" data-action="assign-task">${ico("plus", "ico-sm")}派任务</button>`)}
-      <div class="page-note">${ico("info", "ico-sm")}任务是派给别人的（人或 Agent）：写清负责人、截止和来源。谁打勾完成，就会出现在「成员动态」。</div>
+      ${pageHead(
+        archived ? "任务归档" : "任务",
+        `${all.length} 件事`,
+        `<button class="btn btn-ghost btn-sm" data-action="toggle-task-archive">${archived ? "回到任务" : "看归档"}</button>
+         ${archived ? "" : `<button class="btn btn-dark btn-sm" data-action="assign-task">${ico("plus", "ico-sm")}派任务</button>`}`,
+      )}
+      <div class="page-note">${ico("info", "ico-sm")}任务是派给别人的（人或 Agent）：只有负责人自己能勾完成，别人代勾会被拒绝。</div>
       <div class="task-board">
         ${groups
           .map((group) => {
-            const list = (p.tasks ?? []).filter((t) => t.state === group.state);
+            const list = all.filter(group.match);
             return `
               <section class="task-col">
                 <h3>${group.label}<span>${list.length}</span></h3>
-                ${list.length ? list.map((task) => taskCard(task)).join("") : `<div class="task-empty">暂无</div>`}
+                ${list.length ? list.map((task) => taskCard(task)).join("") : `<div class="task-empty">${archived ? "归档里还没有任务" : "暂无"}</div>`}
               </section>`;
           })
           .join("")}
@@ -1166,10 +1162,10 @@ function activityHtml(p) {
       if (!list.length) return "";
       const done = list.filter((task) => task.state === "done").length;
       return `
-        <div class="progress-row">
+        <div class="progress-row" data-action="member-progress" data-name="${esc(person.name)}" title="点开看这位的具体任务">
           ${avatar(person.name, person.color ?? "#4b5a6b", "avatar-xs")}
           <div class="progress-main">
-            <div class="progress-head"><strong>${esc(person.name)}</strong><span>${done}/${list.length}</span></div>
+            <div class="progress-head"><strong>${esc(person.name)}</strong><span>${list.length ? Math.round((done / list.length) * 100) : 0}% · ${done}/${list.length}</span></div>
             <div class="mp-bar"><i style="width:${list.length ? Math.round((done / list.length) * 100) : 0}%"></i></div>
             <div class="progress-tasks">${list
               .slice(0, 3)
@@ -1575,12 +1571,20 @@ function renderRail() {
 
 /* ---------- 总渲染 ---------- */
 
+let lastViewKey = "";
+
 function render() {
   document.querySelector(".app")?.classList.toggle("rail-collapsed", state.railCollapsed);
+  // 轮询刷新会把 innerHTML 重写一遍，滚动位置得自己留住，否则页面老是跳回顶部。
+  const viewKey = `${state.activeId ?? ""}|${state.view ?? ""}|${state.taskArchive ? 1 : 0}${state.planArchive ? 1 : 0}`;
+  const keepTop = viewKey === lastViewKey ? el.main?.scrollTop ?? 0 : 0;
+  lastViewKey = viewKey;
+
   renderSidebar();
   renderTopbar();
   if (project()) renderView();
   else renderHome();
+  if (keepTop && el.main) el.main.scrollTop = keepTop;
   renderRail();
 }
 
@@ -1667,9 +1671,31 @@ async function changeConfig(method, section, extra = {}) {
 async function toggleTask(taskId) {
   const task = project()?.tasks.find((t) => t.id === taskId);
   if (!task) return;
+  const me = state.data?.me?.name ?? "我";
+  if (task.owner !== me) return toast(`这活是派给 ${task.owner} 的，得 ${task.owner} 自己勾。`);
   try {
     await api(`/api/tasks/${taskId}`, { method: "PATCH", body: { done: task.state !== "done" } });
     await loadState();
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function archiveTask(taskId, on) {
+  try {
+    await api(`/api/tasks/${taskId}`, { method: "PATCH", body: { archived: on } });
+    await loadState();
+    toast(on ? "已归档，在「看归档」里能找到" : "已移出归档");
+  } catch (error) {
+    toast(error.message);
+  }
+}
+
+async function archivePlan(itemId, on) {
+  try {
+    await api(`/api/plan/${itemId}`, { method: "PATCH", body: { archived: on } });
+    await loadState();
+    toast(on ? "已归档" : "已移出归档");
   } catch (error) {
     toast(error.message);
   }
@@ -2068,7 +2094,7 @@ function renderAgentSettings() {
     </div>
     <div class="gateway-box">
       <div class="gateway-head">
-        <strong>把同舟当成一个 Agent 接入</strong>
+        <strong>把 Arrow 当成一个 Agent 接入</strong>
         <span>外部脚本或别的编排器可以直接调它干活</span>
       </div>
       <div class="gateway-token">
@@ -2815,7 +2841,42 @@ document.addEventListener("click", async (event) => {
   if (action === "confirm") return answer(target.dataset.message, target.dataset.option);
   if (action === "stop") return messageAction("stop", target.dataset.message);
   if (action === "revert") return messageAction("revert", target.dataset.message);
+  if (action === "member-progress") {
+    const name = target.dataset.name;
+    const p = project();
+    if (!p || !name) return;
+    const list = (p.tasks ?? []).filter((task) => task.owner === name);
+    const doneCount = list.filter((task) => task.state === "done").length;
+    const pct = list.length ? Math.round((doneCount / list.length) * 100) : 0;
+    const rows = list.length
+      ? list
+          .map(
+            (task) => `<div class="plan-row ${task.state}">
+              <span class="plan-check ${task.state === "done" ? "on" : ""}">${ico("check", "ico-sm")}</span>
+              <div class="plan-main"><div class="plan-title">${esc(task.title)}</div><span>${task.state === "done" ? "已完成" : task.state === "running" ? "在做" : "还没做"}</span></div>
+            </div>`,
+          )
+          .join("")
+      : `<p class="page-hint">这位还没有任务。</p>`;
+    openModal(
+      `${name} 的进度`,
+      `<p class="modal-note">完成 ${doneCount}/${list.length}，${pct}%</p>
+       <div class="plan-progress"><i style="width:${pct}%"></i></div>
+       <div class="plan-list" style="margin-top:12px">${rows}</div>`,
+    );
+    return;
+  }
   if (action === "toggle-task") return toggleTask(target.dataset.task);
+  if (action === "archive-task") return archiveTask(target.dataset.task, target.dataset.on === "1");
+  if (action === "archive-plan") return archivePlan(target.dataset.item, target.dataset.on === "1");
+  if (action === "toggle-task-archive") {
+    state.taskArchive = !state.taskArchive;
+    return render();
+  }
+  if (action === "toggle-plan-archive") {
+    state.planArchive = !state.planArchive;
+    return render();
+  }
 
   if (action === "login-help") return openLoginModal();
   if (action === "login-start") return startLogin();

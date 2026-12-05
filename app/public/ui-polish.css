@@ -351,3 +351,19 @@ html[data-theme="dark"] .mention-pop {
     scroll-behavior: auto !important;
   }
 }
+
+/* 任务/计划：负责人才能勾；归档入口 */
+.plan-check.locked {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+.task-archive {
+  margin-left: auto;
+  color: var(--faint);
+}
+
+.task-card.archived,
+.plan-row.archived {
+  opacity: 0.78;
+}
