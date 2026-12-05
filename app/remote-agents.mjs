@@ -208,6 +208,14 @@ export function mountRemoteAgents(server, options = {}) {
           // 服务端认得出主人（接入码）时以服务端为准，认不出才用 Agent 自报的。
           owner: String(verdict.owner ?? message.owner ?? "").slice(0, 24),
           capabilities: Array.isArray(message.capabilities) ? message.capabilities.slice(0, 12) : [],
+          // Agent 自己报上来的模型清单：服务端只负责展示和选用，不猜。
+          models: Array.isArray(message.models)
+            ? message.models
+                .map((item) => (typeof item === "string" ? { id: item, label: item } : { id: String(item?.id ?? ""), label: String(item?.label ?? item?.id ?? "") }))
+                .filter((item) => item.id)
+                .slice(0, 12)
+            : [],
+          defaultModel: String(message.defaultModel ?? "").slice(0, 60),
           projects: verdict.projectId ? [verdict.projectId] : Array.isArray(message.projects) ? message.projects.slice(0, 20) : [],
           socket,
           state,

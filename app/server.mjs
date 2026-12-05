@@ -4458,6 +4458,10 @@ const remoteHub = mountRemoteAgents(server, {
         existing.online = true;
         existing.name = link.name;
         existing.owner = link.owner || existing.owner;
+        if (Array.isArray(link.models) && link.models.length) {
+          existing.models = link.models;
+          existing.model = link.defaultModel || existing.model || link.models[0].id;
+        }
         admitted += 1;
         continue;
       }
@@ -4472,6 +4476,8 @@ const remoteHub = mountRemoteAgents(server, {
         transport: "remote",
         remoteId: link.agentId,
         online: true,
+        models: Array.isArray(link.models) ? link.models : [],
+        model: link.defaultModel || link.models?.[0]?.id || "",
       });
       admitted += 1;
     }

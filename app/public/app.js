@@ -1479,17 +1479,22 @@ function renderMembers(p) {
     .join("");
 
   const bots = p.assistants
-    .map(
-      (a) => `
+    .map((a) => {
+      const models = Array.isArray(a.models) ? a.models : [];
+      const modelLine = models.length
+        ? `模型：<b>${esc(a.model || models[0].label || models[0].id || "默认")}</b>${models.length > 1 ? ` · 可选 ${models.slice(0, 4).map((m) => esc(m.label || m.id)).join("、")}` : ""}`
+        : "";
+      return `
       <div class="assistant-row">
         ${avatar(a.name, a.color)}
         <div class="who">
           <strong>${esc(a.name)}</strong><em>${esc(a.role)}</em>
           <span>${esc(a.note ?? "")} · 由 ${esc(a.owner)} 的账号运行</span>
+          ${modelLine ? `<span class="member-model">${modelLine}</span>` : ""}
         </div>
         <i class="live ${a.status === "ready" ? "on" : ""}"></i>
-      </div>`,
-    )
+      </div>`;
+    })
     .join("");
 
   el.rail.innerHTML = `
@@ -1567,12 +1572,36 @@ function renderRail() {
             .map((person) => {
               // 远端 Agent 掉线只置灰，不从名单里消失：知道它属于谁，也知道它现在不在。
               const offline = person.transport === "remote" && person.online === false;
-              const title = offline ? `${person.name}（离线，跑在 ${person.owner ?? "别人"} 的电脑上）` : person.name;
+              const models = Array.isArray(person.models) ? person.models : [];
+              const modelHint = models.length
+                ? ` · 模型 ${person.model || models[0].label || models[0].id}${models.length > 1 ? `（可选 ${models.map((m) => m.label || m.id).join("、")}）` : ""}`
+                : "";
+              const title = offline
+                ? `${person.name}（离线，跑在 ${person.owner ?? "别人"} 的电脑上）${modelHint}`
+                : `${person.name}${modelHint}`;
               return `<span title="${esc(title)}" class="${offline ? "is-offline" : ""}">${avatar(person.name, person.color ?? "#3a3a40", "avatar-xs")}</span>`;
             })
             .join("")}
           <span class="member-more">${p.members.length + p.assistants.length} 人</span>
         </div>
+        ${
+          (() => {
+            const reported = (p.assistants ?? []).filter((a) => Array.isArray(a.models) && a.models.length);
+            if (!reported.length) return "";
+            return `<div class="rail-models">
+              <div class="rail-models-head">Agent 自报的模型</div>
+              ${reported
+                .map(
+                  (a) => `<div class="rail-model-row">
+                    <strong>${esc(a.name)}</strong>
+                    <span>在用 ${esc(a.model || a.models[0].label || a.models[0].id)}</span>
+                    <small>可选 ${a.models.map((m) => esc(m.label || m.id)).join(" · ")}</small>
+                  </div>`,
+                )
+                .join("")}
+            </div>`;
+          })()
+        }
       </div>
     </div>`;
 }

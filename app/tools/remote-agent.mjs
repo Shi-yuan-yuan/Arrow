@@ -20,6 +20,11 @@ const capabilities = arg("caps", "chat,read").split(",").map((item) => item.trim
 const projects = arg("projects", "").split(",").map((item) => item.trim()).filter(Boolean);
 const reply = arg("reply", "");
 const dump = arg("dump", "");
+const models = arg("models", "")
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+const defaultModel = arg("model", models[0] ?? "");
 const artifacts = arg("artifacts", "")
   .split(",")
   .map((item) => item.trim())
@@ -74,6 +79,8 @@ function connect() {
         version: "0.1.0",
         capabilities,
         projects,
+        models: models.map((id) => ({ id, label: id })),
+        defaultModel,
       }),
     );
   });
