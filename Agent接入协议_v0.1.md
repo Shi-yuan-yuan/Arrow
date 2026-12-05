@@ -33,13 +33,15 @@ Agent 进程  ──(wss://host/agent/ws?token=<接入码>)──▶  同舟服�
 
 | 消息 | 方向 | 必填字段 |
 | --- | --- | --- |
-| `hello` | Agent → 服务 | `agentId`、`name`、`version`、`capabilities[]`、`projects[]`；有接入码时 `owner` 可省 |
+| `hello` | Agent → 服务 | `agentId`、`name`、`version`、`capabilities[]`、`projects[]`、`models[]`、`defaultModel`；有接入码时 `owner` 可省 |
 | `welcome` | 服务 → Agent | `sessionId`、`serverTime`、`heartbeatSec` |
 | `ping` / `pong` | 双向 | 无（30s 一次，两次没回应判离线） |
 
 **断线重连**：客户端应在 1s、2s、4s…（上限 10s）内重连，最多 10 次；服务端按 `remoteId` 复用原记录，不重复入册。
 
 **回话超时**：服务端默认 60 秒（`TZ_REMOTE_TIMEOUT_SEC` 可调），超时在会话里说明「N 秒没有回话」，不留假"正在输入"。
+
+`models[]` 是 Agent 自报的可用模型（字符串或 `{id,label}`），`defaultModel` 是它默认用的那个；服务端只展示与转交，不替它决定。
 
 `capabilities` 取值先定这几个，够用再扩：
 `chat`（能对话）、`read`（能读资料）、`write`（能改文件）、`tool`（能调工具）、`dispatch`（能当主 Agent 拆活）。
