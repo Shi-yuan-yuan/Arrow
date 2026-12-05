@@ -367,8 +367,11 @@ function settingsMarkup() {
               <div><span>访问地址</span><strong id="tz-host-origin" class="mono">—</strong></div>
             </div>
             <p class="tz-set-desc">模式只决定「怎么登录」，不决定服务跑在哪；实际地址看上面的「访问地址」。</p>
-            <div class="tz-path-row" id="tz-host-lan-row" hidden>
-              <code id="tz-host-lan">—</code>
+            <div class="tz-set-section" id="tz-host-lan-block">
+              <p class="tz-set-label">把地址发给别人</p>
+              <p class="tz-set-desc">别人当主机时，地址由他那台电脑决定：让他打开这一页，把这里列出的地址发给你；你们要在同一个网络里。</p>
+              <div class="tz-lan-list" id="tz-host-lan-list"></div>
+              <p class="tz-set-desc">同一个 WiFi / 同一网段才能连；手机连不上，多半是防火墙没放行 Node，或校园网开了设备隔离。</p>
             </div>
             <div class="tz-form-status" id="tz-host-status" hidden></div>
           </div>
@@ -643,12 +646,32 @@ async function loadHost() {
           : "切到云端后，所有人要登录"
         : "只有主机本人或最早注册的账号能切换";
     }
-    const lan = settingsEl.querySelector("#tz-host-lan");
-    const lanRow = settingsEl.querySelector("#tz-host-lan-row");
-    if (lan && lanRow) {
-      const urls = data.lanUrls ?? [];
-      lanRow.hidden = !urls.length;
-      lan.textContent = urls.join("   ");
+    const list = settingsEl.querySelector("#tz-host-lan-list");
+    if (list) {
+      const items = data.lanInterfaces ?? [];
+      const pairNote = data.pairing ? `?join=${encodeURIComponent(data.pairCode ?? "")}` : "";
+      if (!items.length) {
+        list.innerHTML = `<p class="tz-set-desc">这台机器没有可用的局域网地址（可能没连网，或只连了 VPN）。</p>`;
+      } else {
+        list.innerHTML = items
+          .map(
+            (item) => `
+          <div class="tz-lan-row">
+            <div class="tz-lan-copy">
+              <code class="mono">${escHtml(item.url)}</code>
+              <small>${escHtml(item.name)} · ${escHtml(item.address)}</small>
+            </div>
+            <button class="btn btn-ghost btn-sm" type="button" data-tz-copy="${escHtml(item.url)}">复制</button>
+          </div>`,
+          )
+          .join("");
+      }
+      if (pairNote) {
+        list.insertAdjacentHTML(
+          "beforeend",
+          `<p class="tz-set-desc">配对码 <b>${escHtml(data.pairCode ?? "")}</b>，手机扫码或打开地址后输入即可。</p>`,
+        );
+      }
     }
     const status = settingsEl.querySelector("#tz-host-status");
     if (status) {
@@ -971,6 +994,22 @@ function boot() {
 
   document.addEventListener("click", (event) => {
     if (event.target.closest("[data-tz-settings]")) openSettings();
+    const copy = event.target.closest("[data-tz-copy]");
+    if (copy) {
+      const text = copy.dataset.tzCopy ?? "";
+      navigator.clipboard?.writeText(text).then(
+        () => {
+          copy.textContent = "已复制";
+          setTimeout(() => {
+            copy.textContent = "复制";
+          }, 1200);
+        },
+        () => {
+          copy.textContent = "复制失败";
+        },
+      );
+      return;
+    }
     // 存储路径「更改」用文档级委托：即使设置弹层被重建，也不会出现点了没反应。
     if (event.target.closest("[data-tz-workspace-save]")) {
       event.preventDefault();

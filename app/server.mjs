@@ -490,6 +490,10 @@ async function bootstrap() {
     console.error("读取状态失败：", error?.message ?? error);
   }
   db = migrateDb(raw);
+  // 配对码只在缺失时生成一次，生成后立刻落库；否则每次重启都换码，别人刚记下的就失效了。
+  if (raw && db && !raw.net?.code && db.net?.code) {
+    await store.save(db).catch(() => {});
+  }
   if (!db) {
     db = migrateDb(seed()) ?? seed();
     db.acpSessions = {};
@@ -538,19 +542,23 @@ function readCookies(req) {
 }
 
 // 局域网地址：只列真实网卡，跳过回环与虚拟网桥里的常见干扰项。
-function lanUrls() {
-  const seen = new Set();
+function lanInterfaces() {
   const out = [];
-  for (const list of Object.values(NodeOs.networkInterfaces())) {
+  const seen = new Set();
+  for (const [name, list] of Object.entries(NodeOs.networkInterfaces())) {
     for (const item of list ?? []) {
       if (item.family !== "IPv4" || item.internal) continue;
       if (!/^192\.168\.|^10\.|^172\.(1[6-9]|2\d|3[01])\./.test(item.address)) continue;
       if (seen.has(item.address)) continue;
       seen.add(item.address);
-      out.push(`http://${item.address}:${PORT}`);
+      out.push({ name, address: item.address, url: `http://${item.address}:${PORT}` });
     }
   }
   return out;
+}
+
+function lanUrls() {
+  return lanInterfaces().map((item) => item.url);
 }
 
 // ---------- 账号与会话 ----------
@@ -725,9 +733,17 @@ function devices() {
 
 const clients = new Map(); // res -> { personId, ip, at }
 
+let broadcastTimer = null;
+
 function broadcast() {
-  const payload = `data: ${JSON.stringify({ type: "state", online: devices().length, at: now() })}\n\n`;
-  for (const client of clients.values()) client.res.write(payload);
+  if (!clients.size || broadcastTimer) return;
+  // 一次 Agent 输出可能连着改好几次状态，合并成一次推送，避免前端跟着连刷。
+  broadcastTimer = setTimeout(() => {
+    broadcastTimer = null;
+    if (!clients.size) return;
+    const payload = `data: ${JSON.stringify({ type: "state", online: devices().length, at: now() })}\n\n`;
+    for (const client of clients.values()) client.res.write(payload);
+  }, 120);
 }
 
 // 定向推送：只有被点到名字的那几个人收得到，用于 @ 和派活提醒。
@@ -3188,7 +3204,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         host: { mode: hostMode, storage: store.mode, pairing: hostMode === "local" },
         online: Math.max(live.length, 1),
         devices: live,
-        net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: hostMode === "local" ? lanUrls() : [], port: PORT },
+        net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: hostMode === "local" ? lanUrls() : [], interfaces: hostMode === "local" ? lanInterfaces() : [], port: PORT },
         mentionUnread: projects.reduce((sum, p) => sum + (p.mentionUnread ?? 0), 0),
         executions: executionList,
         avatars: db.avatars ?? {},
@@ -3236,6 +3252,8 @@ const server = NodeHttp.createServer(async (req, res) => {
         port: PORT,
         machine: db.net?.machine ?? MACHINE,
         lanUrls: lanUrls(),
+        lanInterfaces: lanInterfaces(),
+        pairCode: db.net?.code ?? "",
         origin: `${proto}://${host}`,
       });
     }

@@ -143,17 +143,23 @@ function prose(text) {
 
 /* ---------- 数据 ---------- */
 
+let lastStateRaw = "";
+
 async function loadState() {
   const active = document.activeElement?.id;
   const typing = active === "composer" || active === "homeInput";
   const data = await api("/api/state");
+  // 内容没变就不重绘：轮询和 SSE 都可能很频繁，整页 innerHTML 重写一次很贵。
+  const raw = JSON.stringify(data);
+  const changed = raw !== lastStateRaw;
+  lastStateRaw = raw;
   state.data = data;
   if (state.activeId && !data.projects.some((p) => p.id === state.activeId)) state.activeId = null;
-  render();
+  if (changed) render();
   syncAuthGate();
   // 局域网里没认过身份的访问，先请他用配对码加入，不要默认成「我」。
   if (data.needsJoin && $("#joinGate")?.hidden) openJoinGate(joinCodeFromUrl());
-  if (typing) {
+  if (changed && typing) {
     const box = active === "homeInput" ? $("#homeInput") : $("#composer");
     if (box) {
       box.focus();
@@ -2403,7 +2409,12 @@ function inviteModal() {
     </div>
     ${
       links.length
-        ? links.map((link) => `<span class="invite-label">在另一台机器打开</span><div class="invite-link" id="inviteLink">${esc(link)}</div>`).join("")
+        ? links
+            .map(
+              (link, index) =>
+                `<span class="invite-label">在另一台机器打开${links.length > 1 ? `（地址 ${index + 1}）` : ""}</span><div class="invite-link" data-invite-link>${esc(link)}</div>`,
+            )
+            .join("")
         : `<div class="invite-empty">没找到局域网地址。先确认两台机器连的是同一个网络，或直接用上面的配对码手动加入。</div>`
     }
     <div class="modal-actions">
@@ -2789,9 +2800,29 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "copy-invite") {
-    const link = $("#inviteLink")?.textContent || $("#inviteCode")?.textContent || "";
-    if (navigator.clipboard?.writeText) navigator.clipboard.writeText(link).catch(() => {});
-    toast("邀请信息已复制");
+    const links = [...document.querySelectorAll("[data-invite-link]")]
+      .map((node) => node.textContent.trim())
+      .filter(Boolean);
+    const code = $("#inviteCode")?.textContent?.trim() || "";
+    const text = [
+      "加入 Arrow 协作台（需要在同一局域网）",
+      ...links,
+      code ? `配对码：${code}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (!text) {
+      toast("还没有可复制的地址或配对码");
+      return;
+    }
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(text)
+        .then(() => toast("邀请已复制，发给同事就行"))
+        .catch(() => toast("复制失败，请手动选中地址"));
+    } else {
+      toast("浏览器不支持自动复制，请手动选中地址");
+    }
     return;
   }
   if (action === "rotate-code") {
@@ -3062,6 +3093,17 @@ window.addEventListener("resize", () => {
 
 /* ---------- 实时 ---------- */
 
+let reloadTimer = null;
+
+// 把短时间内的多次变更合并成一次拉取；已经有排队就不再重置，避免消息多时一直不刷新。
+function scheduleReload(delay = 260) {
+  if (document.hidden || reloadTimer) return;
+  reloadTimer = setTimeout(() => {
+    reloadTimer = null;
+    loadState().catch(() => {});
+  }, delay);
+}
+
 function connectEvents() {
   state.events?.close?.();
   const source = new EventSource("/api/events");
@@ -3069,11 +3111,11 @@ function connectEvents() {
   source.onmessage = (event) => {
     try {
       const payload = JSON.parse(event.data);
-      if (payload.type === "state") loadState().catch(() => {});
+      if (payload.type === "state") scheduleReload();
       if (payload.type === "notify" && payload.kind === "mention") {
         const where = payload.channel === "team" ? "团队群" : "协作群";
         toast(`${payload.author} 在${where} @ 了你`);
-        loadState().catch(() => {});
+        scheduleReload(150);
       }
     } catch {
       /* 忽略脏消息 */
@@ -3266,7 +3308,10 @@ loadState()
     if (joinCodeFromUrl()) openJoinGate(joinCodeFromUrl());
     setInterval(() => {
       if (!document.hidden) loadState().catch(() => {});
-    }, 15_000);
+    }, 30_000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) loadState().catch(() => {});
+    });
   })
   .catch(() => {
     el.main.innerHTML = `<div class="empty"><div class="big">连不上服务</div><p>确认服务已经启动，然后刷新这一页。</p></div>`;
