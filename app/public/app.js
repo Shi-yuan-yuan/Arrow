@@ -1302,27 +1302,57 @@ function relatedHtml(p) {
 }
 
 function assetsHtml(p) {
-  const cards = p.files.length
-    ? p.files
-        .map(
-          (file) => `
+  const files = p.files ?? [];
+  const folders = Array.isArray(p.assetFolders) && p.assetFolders.length ? [...p.assetFolders] : ["未分类"];
+  for (const file of files) {
+    const folder = file.folder || "未分类";
+    if (!folders.includes(folder)) folders.push(folder);
+  }
+  const groups = folders.map((folder) => ({
+    folder,
+    items: files.filter((file) => (file.folder || "未分类") === folder),
+  }));
+
+  const card = (file) => `
         <article class="asset-card">
           <span class="asset-icon">${ico("file")}</span>
           <div class="asset-copy">
             <strong title="${esc(file.name)}">${esc(file.name)}</strong>
             <span>${esc(file.by)} · ${timeLabel(file.at)} · ${esc(file.size)}</span>
           </div>
-          ${ico("chevron", "ico-sm")}
-        </article>`,
-        )
-        .join("")
-    : `<div class="empty"><div class="art">${ico("folder", "ico-lg")}</div><div class="big">资产区还是空的</div><p>把报告、表格和访谈记录放进来，助手才读得到。</p></div>`;
+          ${
+            file.path || file.key
+              ? `<button class="icon-btn asset-del" data-action="delete-file" data-id="${esc(file.id)}" title="删除文件">${ico("x")}</button>
+                 <a class="asset-open" href="/api/projects/${encodeURIComponent(p.id)}/files/${encodeURIComponent(file.id)}/download" title="打开 / 下载">${ico("chevron", "ico-sm")}</a>`
+              : `<span class="asset-demo">示例</span>`
+          }
+        </article>`;
 
   el.main.innerHTML = `
     <div class="view-page">
-      ${pageHead("资产", `${p.files.length} 份资料`, `<button class="btn btn-ghost btn-sm" data-action="add-file">${ico("plus", "ico-sm")}添加资料</button>`)}
-      <div class="asset-grid">${cards}</div>
-      <div class="asset-drop">${ico("upload")}<span>把文件拖到这里（预览版先登记名字）</span></div>
+      ${pageHead(
+        "资产",
+        `${files.length} 份资料`,
+        `<select class="asset-folder-pick" id="assetFolderPick" title="上传到哪个文件夹">
+           ${folders.map((folder) => `<option value="${esc(folder)}">${esc(folder)}</option>`).join("")}
+         </select>
+         <button class="btn btn-ghost btn-sm" data-action="new-folder">新建文件夹</button>
+         <button class="btn btn-ghost btn-sm" data-action="upload-file">${ico("upload", "ico-sm")}上传文件</button>`,
+      )}
+      <input type="file" id="assetFile" multiple hidden />
+      ${groups
+        .map(
+          ({ folder, items }) => `
+        <section class="asset-folder">
+          <div class="asset-folder-head"><strong>${esc(folder)}</strong><span>${items.length} 份</span></div>
+          ${
+            items.length
+              ? `<div class="asset-grid">${items.map(card).join("")}</div>`
+              : `<p class="page-hint">这个文件夹还是空的。</p>`
+          }
+        </section>`,
+        )
+        .join("")}
     </div>`;
 }
 
@@ -2844,6 +2874,40 @@ document.addEventListener("click", async (event) => {
     return;
   }
 
+  if (action === "upload-file") {
+    $("#assetFile")?.click();
+    return;
+  }
+
+  if (action === "delete-file") {
+    const p = project();
+    if (!p) return;
+    if (!window.confirm("删除这份资料？工作区里的文件也会一起删掉。")) return;
+    try {
+      await api(`/api/projects/${p.id}/files/${target.dataset.id}`, { method: "DELETE", body: {} });
+      await loadState();
+      toast("已删除");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
+  if (action === "new-folder") {
+    const p = project();
+    if (!p) return;
+    const name = window.prompt("新建文件夹名字");
+    if (!name?.trim()) return;
+    try {
+      await api(`/api/projects/${p.id}/folders`, { method: "POST", body: { name: name.trim() } });
+      await loadState();
+      toast("文件夹建好了");
+    } catch (error) {
+      toast(error.message);
+    }
+    return;
+  }
+
   if (action === "create-file") {
     const name = $("#fileName")?.value.trim();
     const p = project();
@@ -2871,6 +2935,41 @@ document.addEventListener("click", async (event) => {
       toast(error.message);
     }
   }
+});
+
+async function uploadAssets(files) {
+  const p = project();
+  if (!p || !files.length) return;
+  const folder = $("#assetFolderPick")?.value || "未分类";
+  let done = 0;
+  for (const file of files) {
+    try {
+      const response = await fetch(`/api/projects/${p.id}/files/upload`, {
+        method: "POST",
+        headers: {
+          "x-file-name": encodeURIComponent(file.name),
+          "x-file-folder": encodeURIComponent(folder),
+          "content-type": file.type || "application/octet-stream",
+        },
+        body: file,
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "上传失败");
+      done += 1;
+    } catch (error) {
+      toast(`${file.name} 上传失败：${error.message}`);
+    }
+  }
+  if (done) {
+    toast(`已上传 ${done} 个文件到「${folder}」`);
+    await loadState();
+  }
+  const input = $("#assetFile");
+  if (input) input.value = "";
+}
+
+document.addEventListener("change", (event) => {
+  if (event.target?.id === "assetFile") uploadAssets([...(event.target.files ?? [])]);
 });
 
 document.addEventListener("keydown", (event) => {
