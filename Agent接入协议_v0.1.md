@@ -54,12 +54,14 @@ Agent 进程  ──(wss://host/agent/ws?token=<接入码>)──▶  同舟服�
 
 | 消息 | 方向 | 说明 |
 | --- | --- | --- |
-| `task.assigned` | 服务 → Agent | `taskId`、`projectId`、`channel`、`text`、`context[]`（最近消息/资料）、`permissions{}`、`deadline` |
+| `task.assigned` | 服务 → Agent | `taskId`、`projectId`、`channel`、`text`、`context[]`（最近消息/资料）、`permissions{}`、`folders[]`（项目现有文件夹）、`artifactFolder`（默认落点）、`deadline` |
 | `message.delta` | Agent → 服务 | `taskId`、`text`（增量） |
 | `tool_call` | Agent → 服务 | `taskId`、`name`、`input`、`status`（started/finished） |
 | `permission.request` | Agent → 服务 | `taskId`、`action`、`detail`、`options[]`；服务转成选项卡，人选完回 `permission.result` |
-| `task.done` | Agent → 服务 | `taskId`、`summary`、`artifacts[]`（文件名/摘要）、`usage{tokens}` |
+| `task.done` | Agent → 服务 | `taskId`、`summary`、`artifacts[]`（文件名/摘要，可带 `folder` 指定文件夹）、`usage{tokens}` |
 | `task.error` | Agent → 服务 | `taskId`、`code`、`message` |
+
+产物分类由服务端统一处理：优先用 `artifact.folder` 或 Agent 配置的产物文件夹；没指定就按扩展名推断（报表／代码／图片／文档／Agent 产物）。项目里没有的文件夹会**自动新建**；`folder` 必须过安全文件名校验，防路径穿越。
 
 **结果落库由服务端做**，Agent 只发增量。这样多端看到的是同一份消息，也方便审计。
 
