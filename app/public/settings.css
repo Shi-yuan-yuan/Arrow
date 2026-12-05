@@ -836,3 +836,52 @@ html[data-theme="dark"] .tz-form-status.bad {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* 模型表单：Key 输入框内的显示/隐藏 */
+.tz-key-input {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: block;
+}
+
+.tz-key-input input {
+  width: 100%;
+  padding-right: 38px;
+}
+
+.tz-key-eye {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 4px;
+  border-radius: 6px;
+}
+
+.tz-key-eye:hover {
+  background: var(--surface-2, rgba(0, 0, 0, 0.06));
+}
+
+/* 表单字段之间留出呼吸 */
+#tz-model-form .tz-form-field {
+  margin-top: 12px;
+}
+
+/* 表单底部按钮贴在滚动区底部，不用翻到最后才看见 */
+#tz-model-form .tz-form-actions {
+  position: sticky;
+  bottom: -2px;
+  padding: 10px 0 4px;
+  background: var(--surface);
+}
+
+#tz-model-form .tz-form-actions {
+  border-top: 1px solid var(--line-soft);
+}

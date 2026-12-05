@@ -240,32 +240,33 @@ function settingsMarkup() {
 
           <div class="tz-set-section" id="tz-model-form" hidden>
             <p class="tz-set-label" id="tz-model-form-title">添加模型</p>
-            <div class="tz-form-grid">
-              <label class="tz-form-field">供应商预设
-                <select data-tz-model-field="provider">
-                  <option value="openai">OpenAI</option>
-                  <option value="deepseek">DeepSeek</option>
-                  <option value="custom">自定义</option>
-                </select>
-              </label>
-              <label class="tz-form-field">显示名称
-                <input data-tz-model-field="name" placeholder="例如：我的 GPT-4o" autocomplete="off" />
-              </label>
-            </div>
+            <label class="tz-form-field">供应商（仅支持 OpenAI 兼容协议 API）
+              <select data-tz-model-field="provider">
+                <option value="custom">自定义</option>
+                <option value="openai">OpenAI</option>
+                <option value="deepseek">DeepSeek</option>
+              </select>
+            </label>
             <label class="tz-form-field">接口地址
-              <input data-tz-model-field="baseUrl" placeholder="https://api.example.com/v1" autocomplete="off" />
+              <input data-tz-model-field="baseUrl" placeholder="https://api.example.com/v1/chat/completions" autocomplete="off" />
             </label>
             <label class="tz-form-field">API Key
               <span class="tz-key-row">
-                <input type="password" data-tz-model-field="apiKey" placeholder="输入你的 API Key" autocomplete="off" />
-                <button class="btn btn-ghost btn-sm" data-tz-model-test>测试连接</button>
+                <span class="tz-key-input">
+                  <input type="password" data-tz-model-field="apiKey" placeholder="输入你的 API Key" autocomplete="off" />
+                  <button type="button" class="tz-key-eye" data-tz-key-toggle aria-label="显示或隐藏 Key" title="显示或隐藏">👁</button>
+                </span>
+                <button class="btn btn-ghost" data-tz-model-test>测试连接</button>
               </span>
             </label>
             <label class="tz-form-field">模型名称
-              <input data-tz-model-field="model" placeholder="例如：gpt-4o 或 openai/gpt-4o" autocomplete="off" />
+              <input data-tz-model-field="model" placeholder="输入模型参数值，例如 gpt-4o 或 openai/gpt-4o" autocomplete="off" />
             </label>
             <div class="tz-advanced">
               <p class="tz-set-label">高级配置</p>
+              <label class="tz-form-field">显示名称（可选）
+                <input data-tz-model-field="name" placeholder="不填就用模型名" autocomplete="off" />
+              </label>
               <div class="tz-checks">
                 <label><input type="checkbox" data-tz-adv="tools" />工具调用</label>
                 <label><input type="checkbox" data-tz-adv="image" />图片输入</label>
@@ -557,7 +558,7 @@ async function testCustomModel() {
 
 async function saveCustomModel() {
   const body = readModelForm();
-  if (!body.name) return setModelStatus("给它起个名字，方便在 Agent 设置里认出来", "bad");
+  if (!body.name) body.name = body.model || "自定义模型";
   if (!/^https?:\/\//i.test(body.baseUrl)) return setModelStatus("接口地址要以 http:// 或 https:// 开头", "bad");
   if (!body.model) return setModelStatus("先填模型名称", "bad");
   const button = settingsEl?.querySelector("[data-tz-model-save]");
@@ -856,6 +857,16 @@ function ensureSettingsModal() {
     if (modelEdit) openModelForm(modelCache.find((item) => item.id === modelEdit.dataset.tzModelEdit) ?? null);
     const modelDelete = event.target.closest("[data-tz-model-del]");
     if (modelDelete) deleteCustomModel(modelDelete.dataset.tzModelDel);
+    const keyToggle = event.target.closest("[data-tz-key-toggle]");
+    if (keyToggle) {
+      const input = settingsEl.querySelector('[data-tz-model-field="apiKey"]');
+      if (input) {
+        const show = input.type === "password";
+        input.type = show ? "text" : "password";
+        keyToggle.textContent = show ? "🙈" : "👁";
+      }
+      return;
+    }
     const modelTest = event.target.closest("[data-tz-model-test]");
     if (modelTest) testCustomModel();
     const modelSave = event.target.closest("[data-tz-model-save]");
