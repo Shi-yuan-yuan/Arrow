@@ -75,7 +75,7 @@ button {
 
 .app {
   display: grid;
-  grid-template-columns: 264px minmax(0, 1fr) 384px;
+  grid-template-columns: 264px minmax(0, 1fr) var(--rail-w, 384px);
   /* 行高必须显式锁成一屏，否则中栏会被消息撑高，滚动条就没了。 */
   grid-template-rows: minmax(0, 1fr);
   height: 100vh;
@@ -1113,6 +1113,7 @@ button {
 /* ---------- 右栏 ---------- */
 
 .rail {
+  position: relative;
   background: var(--surface);
   border-left: 1px solid var(--line);
   display: flex;
@@ -4395,4 +4396,46 @@ html[data-theme="dark"] .member-row {
 
 .join-skip:hover {
   color: var(--ink-2);
+}
+
+/* 右栏可拖拽调宽 */
+.app {
+  position: relative;
+}
+
+.rail-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: calc(var(--rail-w, 384px) - 4px);
+  width: 9px;
+  cursor: col-resize;
+  z-index: 30;
+  touch-action: none;
+}
+
+.rail-grip::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 1px;
+  background: var(--line);
+  transition: background 0.15s ease;
+}
+
+.rail-grip:hover::after,
+.rail-grip.dragging::after {
+  background: var(--ink);
+}
+
+.app.rail-collapsed .rail-grip {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .rail-grip {
+    display: none;
+  }
 }

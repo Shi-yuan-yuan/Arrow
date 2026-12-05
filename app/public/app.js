@@ -3197,6 +3197,54 @@ try {
   /* 隐私模式忽略 */
 }
 
+/* 右栏宽度：拖左边缘调整，双击复位；按浏览器记住。 */
+const RAIL_WIDTH_KEY = "tz.railWidth";
+
+function setRailWidth(px) {
+  document.documentElement.style.setProperty("--rail-w", `${px}px`);
+  try {
+    localStorage.setItem(RAIL_WIDTH_KEY, String(px));
+  } catch {
+    /* 隐私模式忽略 */
+  }
+}
+
+(function initRailGrip() {
+  try {
+    const saved = Number(localStorage.getItem(RAIL_WIDTH_KEY));
+    if (saved >= 280) document.documentElement.style.setProperty("--rail-w", `${saved}px`);
+  } catch {
+    /* 隐私模式忽略 */
+  }
+  const grip = document.getElementById("railGrip");
+  if (!grip) return;
+  let dragging = false;
+  grip.addEventListener("pointerdown", (event) => {
+    event.preventDefault();
+    dragging = true;
+    grip.classList.add("dragging");
+    grip.setPointerCapture(event.pointerId);
+  });
+  grip.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    const width = Math.min(Math.max(window.innerWidth - event.clientX, 300), 680);
+    document.documentElement.style.setProperty("--rail-w", `${Math.round(width)}px`);
+  });
+  const finish = (event) => {
+    if (!dragging) return;
+    dragging = false;
+    grip.classList.remove("dragging");
+    const current = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--rail-w")) || 384;
+    setRailWidth(Math.round(current));
+    if (event && event.pointerId !== undefined && grip.hasPointerCapture(event.pointerId)) {
+      grip.releasePointerCapture(event.pointerId);
+    }
+  };
+  grip.addEventListener("pointerup", finish);
+  grip.addEventListener("pointercancel", finish);
+  grip.addEventListener("dblclick", () => setRailWidth(384));
+})();
+
 loadState()
   .then(() => {
     const requested = new URLSearchParams(location.search).get("project");

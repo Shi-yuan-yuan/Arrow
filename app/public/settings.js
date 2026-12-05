@@ -342,7 +342,7 @@ function settingsMarkup() {
 
         <section class="tz-set-pane" data-tz-pane="host" hidden>
           <div class="tz-set-section">
-            <p class="tz-set-label">当前主机</p>
+            <p class="tz-set-label">当前模式</p>
             <div class="tz-row">
               <div class="tz-row-copy">
                 <strong id="tz-host-mode">读取中…</strong>
@@ -352,12 +352,12 @@ function settingsMarkup() {
             </div>
             <div class="tz-row">
               <div class="tz-row-copy">
-                <strong>运行模式</strong>
+                <strong>登录方式</strong>
                 <small id="tz-host-switch-note">切换后立即生效</small>
               </div>
-              <div class="tz-host-switch" id="tz-host-switch" role="group" aria-label="运行模式">
-                <button type="button" data-tz-host-set="local" aria-pressed="false">本机</button>
-                <button type="button" data-tz-host-set="cloud" aria-pressed="false">云端</button>
+              <div class="tz-host-switch" id="tz-host-switch" role="group" aria-label="登录方式">
+                <button type="button" data-tz-host-set="local" aria-pressed="false">配对码</button>
+                <button type="button" data-tz-host-set="cloud" aria-pressed="false">账号</button>
               </div>
             </div>
             <div class="tz-host-grid">
@@ -366,20 +366,21 @@ function settingsMarkup() {
               <div><span>配对码</span><strong id="tz-host-pairing">—</strong></div>
               <div><span>访问地址</span><strong id="tz-host-origin" class="mono">—</strong></div>
             </div>
+            <p class="tz-set-desc">模式只决定「怎么登录」，不决定服务跑在哪；实际地址看上面的「访问地址」。</p>
             <div class="tz-path-row" id="tz-host-lan-row" hidden>
               <code id="tz-host-lan">—</code>
             </div>
             <div class="tz-form-status" id="tz-host-status" hidden></div>
           </div>
           <div class="tz-set-section">
-            <p class="tz-set-label">两种主机</p>
+            <p class="tz-set-label">两种登录方式</p>
             <div class="tz-host-option">
-              <strong>本机 / 局域网主机</strong>
-              <p>服务跑在自己的电脑上，数据也在本机；同一局域网的人用配对码加入，不用注册账号。适合自己用或小团队现场协作。</p>
+              <strong>配对码模式（免登录）</strong>
+              <p>不开账号登录，凭配对码加入；适合自己电脑或同一局域网内现场协作。如果这个地址在公网上，关掉登录后拿到配对码的人都能进，不建议这么用。</p>
             </div>
             <div class="tz-host-option">
-              <strong>云端主机</strong>
-              <p>服务跑在云服务器，数据存云数据库；任何人用账号登录，关掉电脑也能访问。需要配置数据库与账号体系。</p>
+              <strong>账号模式（需登录）</strong>
+              <p>所有人用邮箱账号登录；适合公网、多人、跨团队。服务仍然跑在当前访问地址，不会因为切模式搬到别的机器。</p>
             </div>
             <p class="tz-set-desc">可以直接用上面的开关切换，立即生效并只作用于当前实例；也可以用环境变量 <code>HOST_MODE=local</code> 或 <code>HOST_MODE=cloud</code> 固定默认值。云端模式需要 Supabase；本机和云端共用一份数据时，请只开一边编辑，避免整份快照互相覆盖。</p>
           </div>
@@ -412,7 +413,7 @@ function settingsMarkup() {
             <dl class="tz-about-list">
               <div><dt>应用</dt><dd>Arrow · 团队协作台</dd></div>
               <div><dt>版本</dt><dd>v1.0 · UI 1.2</dd></div>
-              <div><dt>数据</dt><dd>本机 app/data/db.json</dd></div>
+              <div><dt>数据</dt><dd>云端 Postgres（未配置时落本机 db.json）</dd></div>
               <div><dt>发送消息</dt><dd><span class="tz-set-kbd">Enter</span> 发送，<span class="tz-set-kbd">Shift</span> + <span class="tz-set-kbd">Enter</span> 换行</dd></div>
               <div><dt>提及</dt><dd>输入 <span class="tz-set-kbd">@</span> 选择人或 Agent</dd></div>
               <div><dt>刷新</dt><dd><span class="tz-set-kbd">Ctrl</span> + <span class="tz-set-kbd">F5</span> 强制刷新</dd></div>
@@ -613,15 +614,15 @@ async function loadHost() {
   try {
     const data = await apiJson("/api/host");
     const cloud = data.mode === "cloud";
-    mode.textContent = cloud ? "云端主机" : "本机 / 局域网主机";
+    mode.textContent = cloud ? "账号模式（需登录）" : "配对码模式（免登录）";
     const badge = settingsEl.querySelector("#tz-host-badge");
     if (badge) {
-      badge.textContent = cloud ? "cloud" : "local";
+      badge.textContent = cloud ? "需登录" : "免登录";
       badge.dataset.mode = data.mode;
     }
     settingsEl.querySelector("#tz-host-detail").textContent = cloud
-      ? "别人用账号登录访问，关掉这台电脑也能用"
-      : "只在这台电脑或同一局域网内可用，用配对码加入";
+      ? "所有人用账号登录；服务跑在当前访问地址"
+      : "凭配对码加入，不用注册；服务跑在当前访问地址";
     settingsEl.querySelector("#tz-host-storage").textContent = data.storage === "supabase" ? "云端 Postgres" : "本地 db.json";
     settingsEl.querySelector("#tz-host-auth").textContent = data.authRequired ? "必须登录" : "可不登录";
     settingsEl.querySelector("#tz-host-pairing").textContent = data.pairing ? "启用" : "停用";
@@ -668,7 +669,9 @@ async function setHostMode(next) {
   const box = settingsEl?.querySelector("#tz-host-switch");
   if (!box || box.dataset.disabled === "1" || box.dataset.busy === "1") return;
   if (box.dataset.mode === next) return;
-  if (next === "cloud" && !confirm("切到云端后必须用账号登录才能访问，确定切换？")) return;
+  if (next === "cloud" && !confirm("切到账号模式后必须登录才能访问，确定切换？")) return;
+  const localHost = ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname);
+  if (next === "local" && !localHost && !confirm("当前不是本机地址，切到配对码模式会关闭登录，拿到配对码的人都能进，确定切换？")) return;
   box.dataset.busy = "1";
   try {
     await apiJson("/api/host/mode", { method: "POST", body: JSON.stringify({ mode: next }) });
