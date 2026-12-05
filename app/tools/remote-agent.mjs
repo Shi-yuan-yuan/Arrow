@@ -2,6 +2,7 @@
 // 用法：node tools/remote-agent.mjs --url http://localhost:4930 --token <网关 token> --name 小王的助手 --owner 小王
 
 import * as NodeProcess from "node:process";
+import * as NodeFs from "node:fs";
 
 const args = NodeProcess.argv.slice(2);
 function arg(name, fallback = "") {
@@ -17,6 +18,8 @@ const agentId = arg("id", `remote_${Buffer.from(name).toString("hex").slice(0, 8
 const capabilities = arg("caps", "chat,read").split(",").map((item) => item.trim()).filter(Boolean);
 const projects = arg("projects", "").split(",").map((item) => item.trim()).filter(Boolean);
 const reply = arg("reply", "");
+// 验收用：把收到的任务原样落盘，证明服务端到底给了什么。
+const dump = arg("dump", "");
 
 const endpoint = `${base.replace(/^http/, "ws").replace(/\/+$/, "")}/agent/ws?token=${encodeURIComponent(token)}`;
 
@@ -60,6 +63,13 @@ socket.addEventListener("message", (event) => {
 
   if (message.type === "task.assigned") {
     log(`收到任务 ${message.taskId}：${String(message.text ?? "").slice(0, 60)}`);
+    if (dump) {
+      try {
+        NodeFs.writeFileSync(dump, JSON.stringify(message, null, 2));
+      } catch {
+        /* 落盘失败不影响回话 */
+      }
+    }
     const text = reply || `我是 ${name}，收到你说的「${String(message.text ?? "").slice(0, 40)}」。这一步我能接，先把结论写在下面。`;
     const chunks = text.match(/.{1,12}/g) ?? [text];
     let index = 0;

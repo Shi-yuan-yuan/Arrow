@@ -82,8 +82,8 @@ async function main() {
   record("取到网关 token", Boolean(token), `${token.slice(0, 6)}…`);
 
   console.log("— 起两个远端 Agent 进程 —");
-  spawnAgent({ name: "小王的助手", owner: "小王", token });
-  spawnAgent({ name: "小李的助手", owner: "小李", token });
+  spawnAgent({ name: "陈老师的助手", owner: "陈老师", token });
+  spawnAgent({ name: "小赵的助手", owner: "小赵", token });
 
   const state = await waitFor("两个 Agent 上线", async () => {
     const data = await get("/api/state");
@@ -105,11 +105,11 @@ async function main() {
   console.log("— @ 在线 Agent —");
   const before = state.data.projects.find((item) => item.id === "p_water").messages.length;
   const replyStart = Date.now();
-  await post("/api/projects/p_water/messages", { text: "@小王的助手 汇报一下今天的进度", channel: "collab" });
+  await post("/api/projects/p_water/messages", { text: "@陈老师的助手 汇报一下今天的进度", channel: "collab" });
   const replied = await waitFor("远端 Agent 回话", async () => {
     const data = await get("/api/state");
     const project = data.projects.find((item) => item.id === "p_water");
-    const message = project.messages.find((item) => item.author === "小王的助手");
+    const message = project.messages.find((item) => item.author === "陈老师的助手");
     return message ? { data, project, message } : null;
   });
   const replyMs = Date.now() - replyStart;
@@ -117,30 +117,30 @@ async function main() {
   record("回话落进会话且带内容", replied.project.messages.length > before + 1, `消息数 ${before} → ${replied.project.messages.length}`);
 
   console.log("— 另一个 Agent 不受影响 —");
-  await post("/api/projects/p_water/messages", { text: "@小李的助手 你也说一句", channel: "collab" });
+  await post("/api/projects/p_water/messages", { text: "@小赵的助手 你也说一句", channel: "collab" });
   const second = await waitFor("第二个 Agent 回话", async () => {
     const data = await get("/api/state");
     const project = data.projects.find((item) => item.id === "p_water");
-    const mine = project.messages.filter((item) => item.author === "小王的助手").length;
-    const other = project.messages.find((item) => item.author === "小李的助手");
+    const mine = project.messages.filter((item) => item.author === "陈老师的助手").length;
+    const other = project.messages.find((item) => item.author === "小赵的助手");
     return other ? { mine, other } : null;
   });
-  record("两个 Agent 各回各的", second.mine === 1, `小王=${second.mine} 条，小李=1 条`);
+  record("两个 Agent 各回各的", second.mine === 1, `陈老师=${second.mine} 条，小赵=1 条`);
 
   console.log("— 杀掉一个，验证离线 —");
-  const target = agents.find((item) => item.name === "小王的助手");
+  const target = agents.find((item) => item.name === "陈老师的助手");
   const offlineStart = Date.now();
   target.child.kill();
   const offline = await waitFor("离线状态", async () => {
     const data = await get("/api/state");
     const project = data.projects.find((item) => item.id === "p_water");
-    const agent = (project.assistants ?? []).find((item) => item.name === "小王的助手");
+    const agent = (project.assistants ?? []).find((item) => item.name === "陈老师的助手");
     return agent && agent.online === false ? agent : null;
   });
   record("进程退出后置灰", offline.online === false, `online=false，${Date.now() - offlineStart}ms 内识别`);
 
   const beforeOffline = (await get("/api/state")).projects.find((item) => item.id === "p_water").messages.length;
-  await post("/api/projects/p_water/messages", { text: "@小王的助手 你还在吗", channel: "collab" });
+  await post("/api/projects/p_water/messages", { text: "@陈老师的助手 你还在吗", channel: "collab" });
   const notice = await waitFor("@ 离线 Agent 有提示", async () => {
     const data = await get("/api/state");
     const project = data.projects.find((item) => item.id === "p_water");
@@ -148,7 +148,7 @@ async function main() {
     return project.messages.length > beforeOffline && /不在线/.test(String(message.text)) ? message : null;
   });
   record("@ 离线 Agent 明确提示", /不在线/.test(notice.text), notice.text.slice(0, 40));
-  record("离线时不会假装有人回话", !notice.author.includes("小王的助手"), `作者=${notice.author}`);
+  record("离线时不会假装有人回话", !notice.author.includes("陈老师的助手"), `作者=${notice.author}`);
 
   console.log("— 浏览器侧视角 —");
   const final = await get("/api/state");

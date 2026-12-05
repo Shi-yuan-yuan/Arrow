@@ -5,7 +5,8 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeEvents from "node:events";
 
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const HEARTBEAT_SEC = 30;
+// 心跳间隔可按环境调小，验收时不用真等 30 秒。
+const HEARTBEAT_SEC = Math.max(1, Number(process.env.TZ_HEARTBEAT_SEC ?? 30) || 30);
 const OFFLINE_AFTER_MS = HEARTBEAT_SEC * 2 * 1000;
 
 function acceptKey(key) {

@@ -4219,14 +4219,19 @@ const remoteTasks = new Map();
 const remoteHub = mountRemoteAgents(server, {
   authorize: (token) => ({ ok: Boolean(token) && token === db.gateway?.token }),
   onOnline: (link) => {
+    // 规则一：Agent 的权限跟着主人走。主人不在这个项目的成员里，它就不该被派活。
+    let admitted = 0;
     for (const project of db.projects ?? []) {
       if (link.projects.length && !link.projects.includes(project.id)) continue;
+      const isMember = (project.members ?? []).some((member) => member.name === link.owner);
+      if (!isMember) continue;
       project.assistants = Array.isArray(project.assistants) ? project.assistants : [];
       const existing = project.assistants.find((a) => a.transport === "remote" && a.remoteId === link.agentId);
       if (existing) {
         existing.online = true;
         existing.name = link.name;
         existing.owner = link.owner || existing.owner;
+        admitted += 1;
         continue;
       }
       project.assistants.push({
@@ -4240,6 +4245,14 @@ const remoteHub = mountRemoteAgents(server, {
         transport: "remote",
         remoteId: link.agentId,
         online: true,
+      });
+      admitted += 1;
+    }
+    if (!admitted) {
+      remoteHub.send(link.agentId, {
+        type: "error",
+        code: "not_a_member",
+        message: `「${link.owner || "这位"}」不在这些项目的成员里，先让组长把人加进来，再接 Agent。`,
       });
     }
     save();
@@ -4275,6 +4288,18 @@ const remoteHub = mountRemoteAgents(server, {
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
       });
+      recordAudit({
+        projectId: entry.projectId,
+        taskId: message.taskId,
+        agentId: link.agentId,
+        agentName: link.name,
+        owner: link.owner,
+        channel: entry.channel,
+        dispatchedBy: entry.dispatchedBy,
+        tokens: Number(message.usage?.tokens ?? 0) || null,
+        chars: (entry.text || "").length,
+        status: "done",
+      });
       return;
     }
     if (message.type === "task.error") {
@@ -4287,9 +4312,38 @@ const remoteHub = mountRemoteAgents(server, {
         kind: "text",
         text: `${link.name} 那边出错了：${message.message ?? message.code ?? "未知原因"}`,
       });
+      recordAudit({
+        projectId: entry.projectId,
+        taskId: message.taskId,
+        agentId: link.agentId,
+        agentName: link.name,
+        owner: link.owner,
+        channel: entry.channel,
+        dispatchedBy: entry.dispatchedBy,
+        chars: (entry.text || "").length,
+        status: "error",
+        error: String(message.message ?? message.code ?? "").slice(0, 120),
+      });
     }
   },
 });
+
+// 规则四：审计只记事实，不记正文。谁派的、谁干的、花了多少。
+function recordAudit(entry) {
+  db.audits = Array.isArray(db.audits) ? db.audits : [];
+  db.audits.unshift({ id: uid("au"), at: now(), ...entry });
+  if (db.audits.length > 200) db.audits.length = 200;
+  save();
+}
+
+// 规则二：一句话里出现「写/保存/导出」这类动作，就要求 write 能力；要看文件要 read。
+function requiredCapabilities(text) {
+  const need = new Set(["chat"]);
+  const raw = String(text ?? "");
+  if (/写|保存|导出|生成文件|改文件|修改文件/.test(raw)) need.add("write");
+  if (/读一下|读取|看看这份|打开附件|查文件|资料/.test(raw)) need.add("read");
+  return [...need];
+}
 
 // 远端 Agent 领活：投递出去，等它流式回话；超时就把话说清楚，别一直转圈。
 function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
@@ -4308,16 +4362,39 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     return;
   }
 
+  // 规则二：没声明对应能力的活不派，并说清楚缺哪一项。
+  const required = requiredCapabilities(userText);
+  const have = new Set(online.capabilities ?? []);
+  const missing = required.filter((cap) => !have.has(cap));
+  if (missing.length) {
+    postMessage(project, {
+      channel,
+      author: "同舟",
+      role: "system",
+      kind: "text",
+      text: `${assistant.name} 没有「${missing.join("、")}」能力（只声明了 ${[...have].join("、") || "无"}），这活先不派给它。`,
+    });
+    return;
+  }
+
   setTyping(project, assistant.name);
   const taskId = uid("rt");
-  remoteTasks.set(taskId, { projectId, channel, text: "", agentId: assistant.remoteId });
+  const lastHuman = [...(project.messages ?? [])].reverse().find((m) => m.role === "human");
+  remoteTasks.set(taskId, {
+    projectId,
+    channel,
+    text: "",
+    agentId: assistant.remoteId,
+    dispatchedBy: options.dispatchedBy ?? lastHuman?.author ?? "我",
+  });
   const sent = remoteHub.assign(assistant.remoteId, {
     taskId,
     projectId,
     channel,
     text: userText,
+    requiredCapabilities: required,
     context: (project.messages ?? []).slice(-6).map((m) => ({ author: m.author, text: String(m.text ?? "").slice(0, 300) })),
-    permissions: { canWrite: false },
+    permissions: { canWrite: required.includes("write") },
   });
   if (!sent) {
     remoteTasks.delete(taskId);
