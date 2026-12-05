@@ -881,6 +881,15 @@ function dispatchAgentMentions(project, message) {
   }
 }
 
+function isReadOnlyPermission(params) {
+  const pieces = [params?.message, params?.toolName, params?.name];
+  for (const option of params?.options ?? []) pieces.push(option.name, option.label);
+  const text = pieces.filter(Boolean).join(" ").toLowerCase();
+  const writeish = /写|修改|编辑|删除|移动|新建|创建|执行|运行|bash|exec|command|write|edit|delete|remove|rename|move|create|shell|terminal|patch|apply|install/;
+  const readish = /读|查看|列|搜索|检索|读取|read|view|list|search|cat|ls|grep|glob|find|show|get/;
+  return readish.test(text) && !writeish.test(text);
+}
+
 function postMessage(project, message) {
   const full = { id: uid("m"), at: now(), ...message };
   if (full.role === "assistant") delete project.typing;
@@ -1161,12 +1170,27 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       };
       client.onPermission = (params) =>
         new Promise((resolve) => {
-          const options = (params.options ?? []).map((option, index) => ({
+          // 别遮蔽外层的派活 options（dispatchedBy 要从那里取）。
+          const taskOptions = options;
+          if (process.env.DEBUG_LOGIN) console.error("[acp permission]", JSON.stringify(params).slice(0, 1200));
+          const choices = (params.options ?? []).map((option, index) => ({
             id: String(option.optionId ?? index),
             letter: String.fromCharCode(65 + index),
             label: option.name ?? option.label ?? `选项 ${index + 1}`,
             detail: option.kind ?? "",
           }));
+          // Agent 接力来的活：只读工具自动批准；写文件/执行命令仍要人确认。
+          if (taskOptions.dispatchedBy && isReadOnlyPermission(params)) {
+            const allowed = choices.find((item) => /allow|允许|同意|接受|yes|ok/i.test(item.label)) ?? choices[0];
+            const autoEx = executions.get(run.id);
+            if (autoEx) {
+              autoEx.step = "只读操作已自动批准";
+              autoEx.updatedAt = now();
+            }
+            broadcast();
+            resolve({ outcome: "selected", optionId: allowed?.id ?? "allow" });
+            return;
+          }
           const question = postMessage(live, {
             channel: "collab",
             author: assistant.name,
@@ -1175,14 +1199,14 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             title: "需要你定一下",
             text: params.message ?? "助手需要你确认一件事。",
             consequence: "你的选择会直接回传给助手，后面的步骤按它继续。",
-            options,
+            options: choices,
             reason: "",
             answer: null,
             acpRequestId: true,
             runId: run.id,
             instanceId,
             sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
-            dispatchedBy: options.dispatchedBy ?? null,
+            dispatchedBy: taskOptions.dispatchedBy ?? null,
           });
           client.activeQuestionId = question.id;
           const ex = executions.get(run.id);
