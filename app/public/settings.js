@@ -58,6 +58,66 @@ function escHtml(value) {
   })[ch]);
 }
 
+const MODEL_CHEVRON =
+  '<svg class="ico ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>';
+
+function modelBrand(model) {
+  if (typeof window.arrowModelBrand === "function") return window.arrowModelBrand(model);
+  return { key: "custom", mark: String(model?.label ?? model?.id ?? "?").slice(0, 1).toUpperCase() };
+}
+
+function modelMark(model) {
+  const brand = modelBrand(model);
+  return `<span class="model-mark brand-${brand.key}">${brand.svg ?? `<span>${escHtml(brand.mark)}</span>`}</span>`;
+}
+
+function modelMenuRows(choices, current, attr) {
+  return choices
+    .map((choice) => {
+      const active = (choice.id || "") === (current || "");
+      return `<button class="model-row ${active ? "active" : ""}" type="button" role="option" aria-selected="${active}" ${attr}="${escHtml(choice.id)}">
+        ${modelMark(choice)}
+        <span class="model-copy"><strong>${escHtml(choice.label)}</strong><small>${escHtml(choice.note ?? "")}</small></span>
+        ${active ? '<span class="model-check">✓</span>' : ""}
+      </button>`;
+    })
+    .join("");
+}
+
+function applyPickChoice(pick, row, value) {
+  const hidden = pick?.querySelector(".tz-model-value");
+  if (hidden) hidden.value = value ?? "";
+  const trigger = pick?.querySelector(".model-trigger");
+  if (trigger && row) {
+    const mark = row.querySelector(".model-mark");
+    const triggerMark = trigger.querySelector(".model-mark");
+    if (mark && triggerMark) {
+      triggerMark.className = mark.className;
+      triggerMark.innerHTML = mark.innerHTML;
+    }
+    const label = row.querySelector(".model-copy strong")?.textContent ?? "";
+    const note = row.querySelector(".model-copy small")?.textContent ?? "";
+    const triggerLabel = trigger.querySelector(".model-trigger-copy strong");
+    const triggerNote = trigger.querySelector(".model-trigger-copy small");
+    if (triggerLabel) triggerLabel.textContent = label;
+    if (triggerNote) triggerNote.textContent = note;
+  }
+  pick?.querySelectorAll("[data-tz-model-set], [data-tz-team-set]").forEach((item) => {
+    const active = item === row;
+    item.classList.toggle("active", active);
+    item.setAttribute("aria-selected", String(active));
+    item.querySelector(".model-check")?.remove();
+    if (active) item.insertAdjacentHTML("beforeend", '<span class="model-check">✓</span>');
+  });
+}
+
+function closeModelMenus() {
+  settingsEl?.querySelectorAll("[data-tz-model-menu], [data-tz-team-menu]").forEach((menu) => {
+    menu.hidden = true;
+    menu.closest(".tz-model-pick")?.querySelector(".model-trigger")?.setAttribute("aria-expanded", "false");
+  });
+}
+
 function readNotify() {
   try {
     return JSON.parse(localStorage.getItem(NOTIFY_KEY) || "{}");
@@ -231,7 +291,14 @@ function settingsMarkup() {
             <p class="tz-set-label">团队助手用哪个模型</p>
             <p class="tz-set-desc">谁 @ 团队助手，都用这一个模型。不选就只给本机摘要（不消耗任何额度）。</p>
             <div class="tz-team-model">
-              <select id="tz-team-model-select" class="tz-model-select"></select>
+              <div class="tz-model-pick tz-team-pick" id="tz-team-model-pick">
+                <button class="model-trigger tz-model-trigger" type="button" data-tz-team-toggle aria-haspopup="listbox" aria-expanded="false" disabled>
+                  ${modelMark({ label: "·" })}
+                  <span class="model-trigger-copy"><strong>读取中…</strong><small></small></span>
+                  ${MODEL_CHEVRON}
+                </button>
+                <div class="model-menu tz-model-menu" data-tz-team-menu role="listbox" hidden></div>
+              </div>
               <span class="tz-set-desc" id="tz-team-model-hint">读取中…</span>
             </div>
           </div>
@@ -459,31 +526,35 @@ function setModelStatus(text, tone = "") {
 }
 
 async function loadTeamModel() {
-  const select = settingsEl?.querySelector("#tz-team-model-select");
+  const pick = settingsEl?.querySelector("#tz-team-model-pick");
+  const trigger = pick?.querySelector(".model-trigger");
+  const menu = pick?.querySelector("[data-tz-team-menu]");
   const hint = settingsEl?.querySelector("#tz-team-model-hint");
-  if (!select) return;
+  if (!pick || !trigger) return;
   try {
     const data = await apiJson("/api/settings/team");
     const list = data.providers ?? [];
     if (!list.length) {
-      select.innerHTML = '<option value="">还没有可用的 API 模型</option>';
-      select.disabled = true;
+      trigger.disabled = true;
+      trigger.innerHTML = `${modelMark({ label: "·" })}<span class="model-trigger-copy"><strong>还没有可用的 API 模型</strong><small>先在下面添加一个</small></span>${MODEL_CHEVRON}`;
+      if (menu) menu.innerHTML = "";
       if (hint) hint.textContent = "先在下面「自定义模型」里加一个 OpenAI 兼容模型。";
       return;
     }
-    select.disabled = false;
-    select.innerHTML =
-      '<option value="">不配置（只用本机摘要）</option>' +
-      list
-        .map(
-          (item) =>
-            `<option value="${escHtml(item.id)}"${item.id === data.providerId ? " selected" : ""}>${escHtml(item.name || item.model)} · ${escHtml(item.model)}${item.hasKey ? "" : "（缺 Key）"}</option>`,
-        )
-        .join("");
-    if (hint) {
-      const current = list.find((item) => item.id === data.providerId);
-      hint.textContent = current ? `当前：${current.name || current.model}` : "当前未指定，将退回本机摘要。";
+    const choices = [{ id: "", label: "不配置", note: "只用本机摘要，不消耗额度" }];
+    for (const item of list) {
+      choices.push({
+        id: item.id,
+        label: item.name || item.model,
+        note: `${item.model}${item.hasKey ? "" : " · 缺 Key"}`,
+      });
     }
+    const current = data.providerId || "";
+    const active = choices.find((choice) => choice.id === current) ?? choices[0];
+    trigger.disabled = false;
+    trigger.innerHTML = `${modelMark(active)}<span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong><small>${escHtml(active.note ?? "")}</small></span>${MODEL_CHEVRON}`;
+    if (menu) menu.innerHTML = modelMenuRows(choices, current, "data-tz-team-set");
+    if (hint) hint.textContent = current ? `当前：${active.label}` : "当前未指定，将退回本机摘要。";
   } catch {
     if (hint) hint.textContent = "读不到团队模型设置。";
   }
@@ -933,8 +1004,52 @@ function ensureSettingsModal() {
     if (event.target.closest("[data-tz-avatar-clear]")) clearAvatar();
     const addAgent = event.target.closest("[data-tz-agent-add]");
     if (addAgent) registerAgent(addAgent.dataset.tzAgentAdd, addAgent.dataset.tzAgentLabel, addAgent.dataset.tzAgentModel || "");
+    const modelToggle = event.target.closest("[data-tz-model-toggle]");
+    if (modelToggle) {
+      const pick = modelToggle.closest("[data-tz-model-pick]");
+      const menu = pick?.querySelector("[data-tz-model-menu]");
+      const willOpen = Boolean(menu?.hidden);
+      closeModelMenus();
+      if (menu) menu.hidden = !willOpen;
+      modelToggle.setAttribute("aria-expanded", String(willOpen));
+      return;
+    }
+    const modelSet = event.target.closest("[data-tz-model-set]");
+    if (modelSet) {
+      const pick = modelSet.closest("[data-tz-model-pick]");
+      if (!pick) return;
+      applyPickChoice(pick, modelSet, modelSet.dataset.tzModelSet || "");
+      closeModelMenus();
+      changeAgentModel(pick);
+      return;
+    }
+    const teamToggle = event.target.closest("[data-tz-team-toggle]");
+    if (teamToggle) {
+      const menu = settingsEl.querySelector("[data-tz-team-menu]");
+      const willOpen = Boolean(menu?.hidden);
+      closeModelMenus();
+      if (menu) menu.hidden = !willOpen;
+      teamToggle.setAttribute("aria-expanded", String(willOpen));
+      return;
+    }
+    const teamSet = event.target.closest("[data-tz-team-set]");
+    if (teamSet) {
+      const pick = teamSet.closest("#tz-team-model-pick");
+      if (!pick) return;
+      const value = teamSet.dataset.tzTeamSet || "";
+      applyPickChoice(pick, teamSet, value);
+      closeModelMenus();
+      saveTeamModel(value);
+      return;
+    }
     const hostSet = event.target.closest("[data-tz-host-set]");
     if (hostSet) setHostMode(hostSet.dataset.tzHostSet);
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!settingsEl || settingsEl.hidden) return;
+    if (event.target.closest("[data-tz-model-pick], #tz-team-model-pick")) return;
+    closeModelMenus();
   });
 
   settingsEl.addEventListener("input", (event) => {
@@ -944,14 +1059,6 @@ function ensureSettingsModal() {
   });
 
   settingsEl.addEventListener("change", (event) => {
-    if (event.target.id === "tz-team-model-select") {
-      saveTeamModel(event.target.value);
-      return;
-    }
-    if (event.target.matches("[data-tz-agent-select]")) {
-      changeAgentModel(event.target);
-      return;
-    }
     if (event.target.id === "tz-avatar-file") {
       onAvatarFile(event.target.files?.[0] ?? null);
       return;
@@ -1049,15 +1156,16 @@ async function loadDetected() {
         .map((item) => {
           const preset = catalog.agents?.[item.id]?.models ?? [];
           const current = item.savedModel || item.configuredModel || "";
-          const options = [...preset];
-          for (const extra of [item.configuredModel, item.savedModel]) {
-            if (extra && !options.some((option) => option.id === extra)) options.push({ id: extra, label: `${extra}（本机/${item.savedModel === extra ? "已保存" : "配置"}）` });
+          const choices = [{ id: "", label: "跟随默认", note: "用这个 CLI 自己的默认模型" }];
+          for (const option of preset) {
+            if (!option?.id || choices.some((choice) => choice.id === option.id)) continue;
+            choices.push({ id: option.id, label: option.label || option.id, note: option.note || "" });
           }
-          const optionHtml =
-            `<option value="">跟随默认</option>` +
-            options
-              .map((option) => `<option value="${escHtml(option.id)}"${option.id === current ? " selected" : ""}>${escHtml(option.label || option.id)}</option>`)
-              .join("");
+          for (const extra of [item.configuredModel, item.savedModel]) {
+            if (!extra || choices.some((choice) => choice.id === extra)) continue;
+            choices.push({ id: extra, label: extra, note: item.savedModel === extra ? "本机 · 已保存" : "本机配置" });
+          }
+          const active = choices.find((choice) => choice.id === current) ?? choices[0];
           return `
       <div class="tz-agent-row">
         <span class="tz-agent-copy">
@@ -1070,9 +1178,17 @@ async function loadDetected() {
           }</small>
         </span>
         <div class="tz-agent-actions">
-          <select class="tz-model-select" data-tz-agent-select data-agent-id="${escHtml(item.agentId || "")}" data-agent-name="${escHtml(item.savedName || item.label)}" data-instance="${escHtml(item.id)}" title="给这个 Agent 指定模型">
-            ${optionHtml}
-          </select>
+          <div class="tz-model-pick" data-tz-model-pick data-agent-id="${escHtml(item.agentId || "")}" data-agent-name="${escHtml(item.savedName || item.label)}" data-instance="${escHtml(item.id)}">
+            <button class="model-trigger tz-model-trigger" type="button" data-tz-model-toggle aria-haspopup="listbox" aria-expanded="false" title="给这个 Agent 指定模型">
+              ${modelMark(active)}
+              <span class="model-trigger-copy"><strong>${escHtml(active.label)}</strong><small>${escHtml(active.note ?? "")}</small></span>
+              ${MODEL_CHEVRON}
+            </button>
+            <input type="hidden" class="tz-model-value" value="${escHtml(current)}" />
+            <div class="model-menu tz-model-menu" data-tz-model-menu role="listbox" hidden>
+              ${modelMenuRows(choices, current, "data-tz-model-set")}
+            </div>
+          </div>
           ${
             item.registered
               ? `<span class="tz-ok-tag">已接入</span>`
@@ -1088,9 +1204,8 @@ async function loadDetected() {
 }
 
 async function registerAgent(instanceId, label) {
-  const row = settingsEl?.querySelector(`[data-instance="${instanceId}"]`);
-  const select = row?.closest(".tz-agent-row")?.querySelector("[data-tz-agent-select]");
-  const model = select?.value || "";
+  const pick = settingsEl?.querySelector(`[data-tz-model-pick][data-instance="${instanceId}"]`);
+  const model = pick?.querySelector(".tz-model-value")?.value || "";
   try {
     await apiJson("/api/settings/agents", {
       method: "POST",
@@ -1103,22 +1218,23 @@ async function registerAgent(instanceId, label) {
   }
 }
 
-async function changeAgentModel(select) {
-  const agentId = select.dataset.agentId;
-  if (!agentId) return;
+async function changeAgentModel(pick) {
+  const agentId = pick.dataset.agentId;
+  if (!agentId) return; // 还没接入，等点「接入」时一起保存
+  const model = pick.querySelector(".tz-model-value")?.value || "";
   try {
     await apiJson("/api/settings/agents", {
       method: "POST",
       body: JSON.stringify({
         id: agentId,
-        name: select.dataset.agentName,
-        instanceId: select.dataset.instance,
-        model: select.value,
+        name: pick.dataset.agentName,
+        instanceId: pick.dataset.instance,
+        model,
       }),
     });
-    select.blur();
   } catch (error) {
     alert(`改模型失败：${error.message}`);
+    await loadDetected();
   }
 }
 

@@ -1603,6 +1603,35 @@ function renderRail() {
           })()
         }
       </div>
+      ${(() => {
+        const tasks = p.tasks ?? [];
+        const files = p.files ?? [];
+        const recent = (p.messages ?? []).slice(-3).reverse();
+        const todo = tasks.filter((task) => task.status !== "done" && task.status !== "archived").length;
+        return `
+        <div class="rail-extra">
+          <div class="rail-extra-head">项目速览</div>
+          <div class="rail-goal">${esc(p.goal || "还没写项目目标")}</div>
+          <div class="rail-stats">
+            <div><strong>${todo}</strong><span>待办任务</span></div>
+            <div><strong>${files.length}</strong><span>资料文件</span></div>
+            <div><strong>${p.assistants.length}</strong><span>接入助手</span></div>
+          </div>
+          <div class="rail-extra-head">最近动态 <button data-view="activity">查看全部</button></div>
+          ${
+            recent.length
+              ? recent
+                  .map(
+                    (m) => `<div class="rail-activity">
+                      <strong>${esc(m.author || "系统")}</strong>
+                      <span>${esc(String(m.text ?? "").replace(/\s+/g, " ").slice(0, 46))}</span>
+                    </div>`,
+                  )
+                  .join("")
+              : `<div class="rail-activity"><span>还没有动态。</span></div>`
+          }
+        </div>`;
+      })()}
     </div>`;
 }
 
@@ -2166,6 +2195,53 @@ function refreshAgentFormScan(items) {
   select.dispatchEvent(new Event("change"));
 }
 
+function modelListFor(instanceId) {
+  const provider = (state.agentSettings?.models?.providers ?? []).find((item) => item.instanceId === instanceId);
+  const list = provider?.models ?? [];
+  return [{ id: "", label: "跟随默认", note: "用这个 CLI 自己的默认模型" }, ...list];
+}
+
+function modelTriggerHtml(instanceId, modelId) {
+  const list = modelListFor(instanceId);
+  const model = list.find((item) => (item.id || "") === (modelId || "")) ?? list[0];
+  const brand = modelBrand(model);
+  return `<span class="model-mark brand-${brand.key}" id="agModelMark">${brand.svg ?? `<span>${esc(brand.mark)}</span>`}</span>
+    <span class="model-trigger-copy"><strong id="agModelLabel">${esc(model.label ?? model.id ?? "跟随默认")}</strong><small id="agModelNote">${esc(model.note ?? "")}</small></span>`;
+}
+
+function modelMenuHtml(instanceId, modelId) {
+  return modelListFor(instanceId)
+    .map((model) => {
+      const brand = modelBrand(model);
+      const active = (model.id || "") === (modelId || "");
+      return `<button class="model-row ${active ? "active" : ""}" type="button" data-ag-model="${esc(model.id ?? "")}">
+        <span class="model-mark brand-${brand.key}">${brand.svg ?? `<span>${esc(brand.mark)}</span>`}</span>
+        <span class="model-copy"><strong>${esc(model.label ?? model.id ?? "跟随默认")}</strong><small>${esc(model.note ?? "")}</small></span>
+        ${active ? '<span class="model-check">✓</span>' : ""}
+      </button>`;
+    })
+    .join("");
+}
+
+function refreshAgentModelPicker(instanceId, modelId) {
+  const hidden = $("#agModel");
+  if (hidden) hidden.value = modelId ?? "";
+  const list = modelListFor(instanceId);
+  const model = list.find((item) => (item.id || "") === (modelId || "")) ?? list[0];
+  const brand = modelBrand(model);
+  const mark = $("#agModelMark");
+  const label = $("#agModelLabel");
+  const note = $("#agModelNote");
+  if (mark) {
+    mark.className = `model-mark brand-${brand.key}`;
+    mark.innerHTML = brand.svg ?? `<span>${esc(brand.mark)}</span>`;
+  }
+  if (label) label.textContent = model.label ?? model.id ?? "跟随默认";
+  if (note) note.textContent = model.note ?? "";
+  const menu = $("#agModelMenu");
+  if (menu) menu.innerHTML = modelMenuHtml(instanceId, modelId);
+}
+
 function renderAgentSettings() {
   const settings = state.agentSettings ?? { agents: [], scan: [], models: { providers: [], agents: [] } };
   const { agents, scan, models } = settings;
@@ -2180,6 +2256,9 @@ function renderAgentSettings() {
   const scanLoaded = settings.scanLoaded ?? false;
   const realScan = usableScans(scan);
   const selectedInstance = editing?.instanceId ?? realScan[0]?.instanceId ?? "";
+  const selectedModel = editing
+    ? modelInfo(editing).model || ""
+    : (models?.providers ?? []).find((item) => item.instanceId === selectedInstance)?.current || "";
   const options = instanceOptionsHtml(scan, selectedInstance, editingDemo, scanLoaded);
 
   const modelOptionsFor = (instanceId, selected = "") => {
@@ -2241,7 +2320,12 @@ function renderAgentSettings() {
       </div>
       <div class="field">
         <label>调用模型</label>
-        <select id="agModel">${modelOptionsFor(selectedInstance, editing ? modelInfo(editing).model : "")}</select>
+        <button class="model-trigger" type="button" id="agModelBtn" aria-haspopup="listbox" aria-expanded="false">
+          ${modelTriggerHtml(selectedInstance, selectedModel)}
+          ${ico("chevron", "ico-sm")}
+        </button>
+        <input type="hidden" id="agModel" value="${esc(selectedModel)}" />
+        <div class="model-menu" id="agModelMenu" hidden>${modelMenuHtml(selectedInstance, selectedModel)}</div>
         <div class="hint">只对这个 Agent 生效；换模型不会影响其他 Agent。</div>
       </div>
       <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>
@@ -2269,8 +2353,25 @@ function renderAgentSettings() {
 
   const instanceSelect = $("#agInstance");
   instanceSelect?.addEventListener("change", () => {
-    const modelSelect = $("#agModel");
-    if (modelSelect) modelSelect.innerHTML = modelOptionsFor(instanceSelect.value);
+    const provider = (state.agentSettings?.models?.providers ?? []).find((item) => item.instanceId === instanceSelect.value);
+    refreshAgentModelPicker(instanceSelect.value, provider?.current || "");
+  });
+
+  const modelBtn = $("#agModelBtn");
+  const modelMenu = $("#agModelMenu");
+  modelBtn?.addEventListener("click", (event) => {
+    event.stopPropagation();
+    if (!modelMenu) return;
+    const open = modelMenu.hidden;
+    modelMenu.hidden = !open;
+    modelBtn.setAttribute("aria-expanded", String(open));
+  });
+  modelMenu?.addEventListener("click", (event) => {
+    const row = event.target.closest("[data-ag-model]");
+    if (!row) return;
+    refreshAgentModelPicker($("#agInstance")?.value ?? "", row.dataset.agModel ?? "");
+    modelMenu.hidden = true;
+    modelBtn?.setAttribute("aria-expanded", "false");
   });
 }
 
@@ -2303,6 +2404,9 @@ function modelBrand(model) {
   if (text.includes("gpt") || text.includes("openai")) return { key: "openai", mark: "O" };
   return { key: "custom", mark: String(model?.label ?? model?.id ?? "?").slice(0, 1).toUpperCase() };
 }
+
+// 设置弹窗（settings.js）复用同一套品牌图标，避免两处映射各写一份。
+window.arrowModelBrand = modelBrand;
 
 function renderAgentModelPicker(agentId, customMode) {
   const settings = state.agentSettings;
@@ -2751,6 +2855,14 @@ async function callAgent(agentId) {
 /* ---------- 事件 ---------- */
 
 document.addEventListener("click", async (event) => {
+  // 模型菜单：点外面收起。
+  if (!event.target.closest("#agModelMenu, #agModelBtn")) {
+    const menu = $("#agModelMenu");
+    if (menu && !menu.hidden) {
+      menu.hidden = true;
+      $("#agModelBtn")?.setAttribute("aria-expanded", "false");
+    }
+  }
   // 身份卡：点卡片外面就收起（和 @ 补全浮层一个规矩）。
   if (state.identityOpen && !event.target.closest("#identityPop, [data-action=\"identity\"]")) {
     state.identityOpen = false;

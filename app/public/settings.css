@@ -893,3 +893,68 @@ html[data-theme="dark"] .tz-form-status.bad {
   margin-top: 8px;
   flex-wrap: wrap;
 }
+
+/* 检测到的 Agent / 团队模型：图标列表代替原生 select */
+.tz-model-pick {
+  position: relative;
+  flex: none;
+}
+
+.tz-model-trigger {
+  width: 196px;
+  min-height: 38px;
+  padding: 4px 8px;
+  gap: 8px;
+  border-radius: 9px;
+  border-color: var(--line);
+  font-size: 12px;
+}
+
+.tz-model-trigger .model-mark {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  border-radius: 8px;
+  font-size: 11px;
+}
+
+.tz-model-trigger .model-mark svg {
+  width: 16px;
+  height: 16px;
+}
+
+.tz-model-trigger .model-trigger-copy strong {
+  font-size: 12px;
+}
+
+.tz-model-trigger .model-trigger-copy small {
+  font-size: 10.5px;
+}
+
+.tz-model-trigger .ico {
+  width: 13px;
+  height: 13px;
+}
+
+.tz-model-menu {
+  left: auto;
+  right: 0;
+  width: 292px;
+  max-width: min(292px, 70vw);
+}
+
+#tz-team-model-pick {
+  width: 320px;
+  max-width: 100%;
+}
+
+#tz-team-model-pick .tz-model-trigger {
+  width: 100%;
+}
+
+#tz-team-model-pick .tz-model-menu {
+  left: 0;
+  right: auto;
+  width: 340px;
+  max-width: min(340px, 70vw);
+}
