@@ -1066,7 +1066,9 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
 
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
   const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
-  openAcpSession(instanceId, workspaceDir, agentModel(assistant))
+  // 同一个 CLI 实例下的不同 Agent 各自一个 ACP 会话，避免人设和上下文互相串。
+  const sessionScope = assistant.id || assistant.name || "";
+  openAcpSession(instanceId, workspaceDir, agentModel(assistant), sessionScope)
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
@@ -1086,7 +1088,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
         lines: ["接收任务", "调用助手", "等待回话"], stopped: false,
         instanceId,
-        sessionKey: sessionKeyFor(instanceId, workspaceDir),
+        sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
         worktree: workspaceDir,
         dispatchedBy: options.dispatchedBy ?? null,
         viaMention: Boolean(options.viaMention),
@@ -1151,7 +1153,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             acpRequestId: true,
             runId: run.id,
             instanceId,
-            sessionKey: sessionKeyFor(instanceId, workspaceDir),
+            sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
             dispatchedBy: options.dispatchedBy ?? null,
           });
           client.activeQuestionId = question.id;
@@ -1198,7 +1200,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         stopReason = result?.stopReason ?? "end_turn";
       } catch (error) {
         promptError = error?.message ?? String(error ?? "助手没有回应");
-        if (process.env.DEBUG_LOGIN) console.error("[acp prompt error]", promptError);
+        if (process.env.DEBUG_LOGIN) console.error("[acp prompt error]", error);
         stopReason = "cancelled";
       } finally {
         client.busy = false;
@@ -1224,7 +1226,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       const text = chunks.join("").trim();
 
       // 把这一轮写进会话账本，服务重启后靠它恢复上下文。
-      const ledger = ((db.acpSessions ??= {})[sessionKeyFor(instanceId, workspaceDir)] ??= { sessionId: client.sessionId, transcript: [] });
+      const ledger = ((db.acpSessions ??= {})[sessionKeyFor(instanceId, workspaceDir, sessionScope)] ??= { sessionId: client.sessionId, transcript: [] });
       ledger.sessionId = client.sessionId;
       ledger.transcript.push(`用户：${userText}`);
       if (text) ledger.transcript.push(`助手：${text}`);
@@ -2591,13 +2593,21 @@ function defaultModelFor(instanceId) {
 function agentModel(agent) {
   if (!agent) return null;
   const profile = agent.agentId ? db.agents?.find((item) => item.id === agent.agentId) : null;
-  return profile?.model || db.models?.[agent.instanceId] || defaultModelFor(agent.instanceId);
+  const picked = profile?.model || db.models?.[agent.instanceId] || defaultModelFor(agent.instanceId);
+  // CodeBuddy CLI 只认自己的模型目录；把 API 模型 id 塞给它，会在 session/prompt 报 Internal error。
+  if (providerKind(agent.instanceId) === "codebuddy" && picked && (String(picked).startsWith("custom-local:") || !CODEBUDDY_MODELS.some((item) => item.id === picked))) {
+    return defaultModelFor(agent.instanceId);
+  }
+  return picked;
 }
 
 function modelLaunchArgs(instanceId, instance, model) {
   if (!model) return [];
   const kind = providerKind(instanceId, instance);
-  if (kind === "codebuddy") return ["--model", model];
+  // CodeBuddy 只认自己的模型目录；把 API 模型 id 传进 CLI 会直接 Internal error。
+  if (kind === "codebuddy") {
+    return !String(model).startsWith("custom-local:") && CODEBUDDY_MODELS.some((item) => item.id === model) ? ["--model", model] : [];
+  }
   const template = instance?.config?.modelArgs;
   if (Array.isArray(template) && template.length) {
     return template.map((part) => String(part).replaceAll("{model}", model));
@@ -2659,8 +2669,8 @@ function cleanAcpEnvironment() {
   return env;
 }
 
-function sessionKeyFor(instanceId, workspaceDir) {
-  return `${instanceId}::${workspaceDir ?? ""}`;
+function sessionKeyFor(instanceId, workspaceDir, scope = "") {
+  return `${instanceId}::${workspaceDir ?? ""}${scope ? `::${scope}` : ""}`;
 }
 
 // ACP 原生模型控制：Codex 等适配器会在 session/new 返回 configOptions。
@@ -2703,8 +2713,8 @@ function applyModelToClient(client, model) {
   return Promise.resolve(false);
 }
 
-function openAcpSession(instanceId, workspaceDir = null, model = null) {
-  const cacheKey = sessionKeyFor(instanceId, workspaceDir);
+function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "") {
+  const cacheKey = sessionKeyFor(instanceId, workspaceDir, scope);
   const wantedModel = model || defaultModelFor(instanceId);
   // 同一助手在不同工作区各起一个会话，worktree 并行时才不会串。
   const existing = acpSessions.get(cacheKey);
@@ -2922,7 +2932,9 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
         });
         client.notify("notifications/initialized", {});
         const saved = db.acpSessions?.[cacheKey];
-        if (saved?.sessionId) {
+        // CodeBuddy 的模型跟会话绑死；模型变了就开新会话，避免把上次的无效模型带回来。
+        const keepSaved = providerKind(instanceId) === "codebuddy" ? wantedModel === saved?.model : true;
+        if (saved?.sessionId && keepSaved) {
           // 服务重启后恢复上下文：优先 session/load，失败则退回新会话。
           try {
             const resumed = await client.send("session/load", {
@@ -2945,11 +2957,14 @@ function openAcpSession(instanceId, workspaceDir = null, model = null) {
           client.sessionId = session.sessionId;
           client.configOptions = session.configOptions ?? null;
           client.models = session.models ?? null;
-          db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
+          db.acpSessions[cacheKey] = { sessionId: client.sessionId, model: wantedModel, transcript: [] };
           save();
         }
-        // Codex 这类适配器在会话里选模型；CodeBuddy 已经通过 --model 启动。
-        if (wantedModel) await applyModelToClient(client, wantedModel);
+        // Codex 这类适配器在会话里选模型；CodeBuddy 已经通过 --model 启动，
+        // 再发 session/set_model 会被它当成未知模型，直接 Internal error。
+        if (wantedModel && providerKind(instanceId, instance) !== "codebuddy") {
+          await applyModelToClient(client, wantedModel);
+        }
         finish(null, client);
       } catch (error) {
         finish(
