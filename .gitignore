@@ -10,6 +10,9 @@ app/data/*.json
 app/data/*.log
 app/data/*.pid
 data/
+# 本地密钥（Supabase 等），只留在机器上
+app/.env
+app/.env.local
 
 # 探测/原型的依赖副本
 tools/codebuddy-probe/

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "同舟 · 团队协作台预览版",
+  "description": "Arrow · 团队协作台预览版",
   "scripts": {
     "start": "node server.mjs --open",
     "shot": "node tools/shot.mjs"

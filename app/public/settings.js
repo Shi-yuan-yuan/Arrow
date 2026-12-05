@@ -382,7 +382,7 @@ function settingsMarkup() {
           <div class="tz-set-section">
             <p class="tz-set-label">关于</p>
             <dl class="tz-about-list">
-              <div><dt>应用</dt><dd>同舟 · 团队协作台</dd></div>
+              <div><dt>应用</dt><dd>Arrow · 团队协作台</dd></div>
               <div><dt>版本</dt><dd>v1.0 · UI 1.2</dd></div>
               <div><dt>数据</dt><dd>本机 app/data/db.json</dd></div>
               <div><dt>发送消息</dt><dd><span class="tz-set-kbd">Enter</span> 发送，<span class="tz-set-kbd">Shift</span> + <span class="tz-set-kbd">Enter</span> 换行</dd></div>
