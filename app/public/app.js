@@ -65,6 +65,8 @@ function initial(name) {
 }
 
 function avatar(name, color = "#1c1c20", cls = "") {
+  const src = state.data?.avatars?.[name];
+  if (src) return `<span class="avatar ${cls} has-img"><img src="${src}" alt="" /></span>`;
   return `<span class="avatar ${cls}" style="background:${color}">${esc(initial(name))}</span>`;
 }
 
@@ -927,13 +929,7 @@ function jumpToLatest() {
 
 /* ---------- 中栏：首页 ---------- */
 
-const SCENES = [
-  { label: "调研报告", hint: "帮我把资料理清楚，月底前交一份调研报告" },
-  { label: "竞赛材料", hint: "帮我按评审要点列一份提纲，再配图" },
-  { label: "数据分析", hint: "帮我把这批数据做成能看的结论" },
-  { label: "课程作业", hint: "帮我查资料、列结构、写初稿" },
-  { label: "团队内测", hint: "找 5 位同学试用，收一轮真实反馈" },
-];
+const SCENES = [];
 
 function renderHome() {
   el.main.innerHTML = `
@@ -947,10 +943,11 @@ function renderHome() {
           <button class="send" data-action="create-project" title="开始">${ico("send")}</button>
         </div>
       </div>
-      <div class="scenes">
-        ${SCENES.map((scene) => `<button class="scene" data-action="scene" data-text="${esc(scene.hint)}">${esc(scene.label)}</button>`).join("")}
-      </div>
-      <p class="fine">选一个场景也行，不选也能直接说。<br />建好之后，助手、步骤和资料都放在右边，随时能看它做到哪了。</p>
+      ${
+        SCENES.length
+          ? `<div class="scenes">${SCENES.map((scene) => `<button class="scene" data-action="scene" data-text="${esc(scene.hint)}">${esc(scene.label)}</button>`).join("")}</div>`
+          : ""
+      }
     </div>`;
 
   bindComposer("#homeInput", "homeDraft", createProject);
@@ -1065,7 +1062,6 @@ function tasksHtml(p) {
         `<button class="btn btn-ghost btn-sm" data-action="toggle-task-archive">${archived ? "回到任务" : "看归档"}</button>
          ${archived ? "" : `<button class="btn btn-dark btn-sm" data-action="assign-task">${ico("plus", "ico-sm")}派任务</button>`}`,
       )}
-      <div class="page-note">${ico("info", "ico-sm")}任务是派给别人的（人或 Agent）：只有负责人自己能勾完成，别人代勾会被拒绝。</div>
       <div class="task-board">
         ${groups
           .map((group) => {
@@ -2228,8 +2224,9 @@ function handoffModal(messageId, fromName, mode) {
   const p = project();
   if (!p) return;
   const isReview = mode === "review";
-  const others = p.assistants.filter((a) => a.name !== fromName);
-  if (!others.length) return toast("项目里只有这一位 Agent，先去设置里配一位");
+  const agents = p.assistants.filter((a) => a.name !== fromName);
+  const people = (p.members ?? []).filter((m) => m.name !== fromName && m.name !== "我");
+  if (!agents.length && !people.length) return toast("项目里没有别人，先加成员或接一位 Agent");
   state.handoffDraft = { messageId, fromName, mode };
   state.handoffTo = "";
   openModal(
@@ -2238,7 +2235,17 @@ function handoffModal(messageId, fromName, mode) {
     <div class="field">
       <label>${isReview ? "复核人" : "接手人"}</label>
       <div class="pick-list">
-        ${others
+        ${people
+          .map(
+            (m) => `
+          <button class="pick-row" data-action="handoff-to" data-id="member:${esc(m.name)}">
+            ${avatar(m.name, m.color ?? "#6b5a45", "avatar-xs")}
+            <span class="pick-name">${esc(m.name)}</span>
+            <span class="pick-desc">成员 · 会 @ 他本人</span>
+          </button>`,
+          )
+          .join("")}
+        ${agents
           .map(
             (a) => `
           <button class="pick-row" data-action="handoff-to" data-id="${a.id}">
@@ -2253,7 +2260,7 @@ function handoffModal(messageId, fromName, mode) {
     <div class="field">
       <label>${isReview ? "重点看什么" : "补充说明"}</label>
       <input id="handoffNote" placeholder="${isReview ? "例如：只看数据口径对不对" : "例如：接着写第三章，别改前面的"}" autocomplete="off" />
-      <div class="hint">${isReview ? "它会逐条挑问题，不会重写整份。" : "会把上一位的产出一起带过去。"}</div>
+      <div class="hint">${isReview ? "会 @ 他本人，逐条挑问题，不重写整份。" : "会 @ 接手的人，把上一位的产出一起带过去。"}</div>
     </div>
     <div class="modal-actions">
       <button class="btn btn-ghost" data-action="close-modal">取消</button>

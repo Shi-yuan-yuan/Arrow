@@ -367,3 +367,73 @@ html[data-theme="dark"] .mention-pop {
 .plan-row.archived {
   opacity: 0.78;
 }
+
+/* 头像：自定义图片 */
+.avatar.has-img {
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.tz-avatar-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 10px;
+}
+
+.tz-avatar-preview {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2, #ebe5db);
+  color: var(--ink);
+  font-size: 20px;
+  flex: none;
+}
+
+.tz-avatar-preview canvas,
+.tz-avatar-preview img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.tz-avatar-tools {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.tz-avatar-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tz-avatar-zoom input {
+  width: 110px;
+}
+
+.tz-avatar-status {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.tz-avatar-zoom[hidden] {
+  display: none;
+}

@@ -49,16 +49,27 @@ const T3_SETTINGS_FILE = NodePath.join(
 );
 const PORT = Number(process.env.PORT ?? 4930);
 // 主机模式：local = 自己电脑/局域网当主机（配对码加入，免登录）；
-// cloud = 云服务器（账号登录，数据走云端存储）。不显式指定时按环境自动判断。
+// cloud = 云服务器（账号登录，数据走云端存储）。默认按环境判断，可在运行时切换。
 const CLOUD_STORAGE = Boolean(process.env.SUPABASE_URL && process.env.SUPABASE_SERVICE_KEY);
-const HOST_MODE =
+const DEFAULT_HOST_MODE =
   (process.env.HOST_MODE ?? "").toLowerCase() === "cloud" ||
   (!process.env.HOST_MODE && (process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true" || CLOUD_STORAGE))
     ? "cloud"
     : "local";
-// 产品模式：必须登录才能调 API；本地/演示默认关闭，保持原来的免登录体验。
-const AUTH_REQUIRED =
-  HOST_MODE === "cloud" || process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true";
+// 产品模式：AUTH_REQUIRED=1 时强制登录；否则跟随当前主机模式。
+const FORCE_AUTH = process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true";
+// 运行时切换写在实例自己的数据目录里，不会串到另一台机器/另一个部署。
+const HOST_MODE_FILE = NodePath.join(DATA_DIR, "host-mode.json");
+let hostMode = (() => {
+  try {
+    const saved = JSON.parse(NodeFs.readFileSync(HOST_MODE_FILE, "utf8"));
+    if (saved?.mode === "local" || saved?.mode === "cloud") return saved.mode;
+  } catch {
+    /* 没有保存过就按环境默认 */
+  }
+  return DEFAULT_HOST_MODE;
+})();
+const authRequired = () => hostMode === "cloud" || FORCE_AUTH;
 // 默认监听全部网卡：同一个工作区可被局域网里的其他机器打开（跨机协同）。
 const HOST = process.env.HOST ?? "0.0.0.0";
 const MACHINE = (process.env.TZ_MACHINE ?? NodeOs.hostname() ?? "本机").slice(0, 24);
@@ -624,7 +635,7 @@ function personOf(req) {
     return { id: account.id, name: account.name, color: account.color ?? "#1c1c20", account: true };
   }
   // 云端只认账号：没登录就是访客，不存在「本机默认是我」这条兜底。
-  if (AUTH_REQUIRED) return { id: "guest", name: "访客", color: "#6b5a45", guest: true };
+  if (authRequired()) return { id: "guest", name: "访客", color: "#6b5a45", guest: true };
   const id = readCookies(req).tz_pid;
   const found = (db.people ?? []).find((p) => p.id === id);
   if (found) return found;
@@ -635,6 +646,26 @@ function personOf(req) {
 
 function setPersonCookie(res, id) {
   res.setHeader("Set-Cookie", `tz_pid=${encodeURIComponent(id)}; Path=/; Max-Age=${60 * 60 * 24 * 365}; SameSite=Lax`);
+}
+
+// 只有「主机本人」和「最早注册的账号」能切换运行模式，避免局域网访客或普通成员乱切。
+function isLocalOperator(req) {
+  if (req.headers["x-forwarded-for"] || req.headers["x-forwarded-host"]) return false;
+  const host = String(req.headers.host ?? "").toLowerCase();
+  const localHost = host.startsWith("localhost") || host.startsWith("127.0.0.1") || host.startsWith("[::1]");
+  const ip = String(req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+  return localHost && (ip === "127.0.0.1" || ip === "::1");
+}
+
+function hostOwner() {
+  const accounts = [...(db?.accounts ?? [])].sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+  return accounts[0] ?? null;
+}
+
+function canSwitchHost(req, account) {
+  if (isLocalOperator(req)) return true;
+  const owner = hostOwner();
+  return Boolean(account && owner && account.id === owner.id);
 }
 
 function upsertPerson(name, ip) {
@@ -3066,7 +3097,7 @@ const server = NodeHttp.createServer(async (req, res) => {
     pathname === "/api/host" ||
     pathname === "/api/net" ||
     pathname === "/api/session/join";
-  if (AUTH_REQUIRED && pathname.startsWith("/api/") && !openApi && !account) {
+  if (authRequired() && pathname.startsWith("/api/") && !openApi && !account) {
     return json(res, 401, { error: "请先登录" });
   }
 
@@ -3120,18 +3151,18 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (pathname === "/api/state" && req.method === "GET") {
       // 云端没登录、局域网还没用配对码加入：都只回空壳，项目、消息、任务一概不返回。
       const me = personOf(req);
-      if ((AUTH_REQUIRED && !account) || me.guest) {
+      if ((authRequired() && !account) || me.guest) {
         return json(res, 200, {
           projects: [],
           agents: [],
           me,
-          needsJoin: Boolean(me.guest) && HOST_MODE === "local",
-          needsLogin: Boolean(AUTH_REQUIRED && !account),
-          auth: { required: AUTH_REQUIRED, account: null },
-          host: { mode: HOST_MODE, storage: store.mode, pairing: HOST_MODE === "local" },
+          needsJoin: Boolean(me.guest) && hostMode === "local",
+          needsLogin: Boolean(authRequired() && !account),
+          auth: { required: authRequired(), account: null },
+          host: { mode: hostMode, storage: store.mode, pairing: hostMode === "local" },
           online: Math.max(devices().length, 1),
           devices: devices(),
-          net: { code: "", machine: MACHINE, urls: HOST_MODE === "local" ? lanUrls() : [], port: PORT },
+          net: { code: "", machine: MACHINE, urls: hostMode === "local" ? lanUrls() : [], port: PORT },
           mentionUnread: 0,
           executions: [],
           teamAssistant: { ...TEAM_ASSISTANT, platform: true },
@@ -3151,28 +3182,57 @@ const server = NodeHttp.createServer(async (req, res) => {
         projects,
         agents: db.agents,
         me,
-        needsJoin: Boolean(me.guest) && HOST_MODE === "local",
-        needsLogin: AUTH_REQUIRED && !account,
-        auth: { required: AUTH_REQUIRED, account: accountView(account) },
-        host: { mode: HOST_MODE, storage: store.mode, pairing: HOST_MODE === "local" },
+        needsJoin: Boolean(me.guest) && hostMode === "local",
+        needsLogin: authRequired() && !account,
+        auth: { required: authRequired(), account: accountView(account) },
+        host: { mode: hostMode, storage: store.mode, pairing: hostMode === "local" },
         online: Math.max(live.length, 1),
         devices: live,
-        net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: lanUrls(), port: PORT },
+        net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: hostMode === "local" ? lanUrls() : [], port: PORT },
         mentionUnread: projects.reduce((sum, p) => sum + (p.mentionUnread ?? 0), 0),
         executions: executionList,
+        avatars: db.avatars ?? {},
         teamAssistant: { ...TEAM_ASSISTANT, platform: true },
       });
+    }
+
+    // 头像：存成压缩后的 dataURL，跟着名字走，人和 Agent 都能用。
+    if (pathname === "/api/me/avatar" && req.method === "GET") {
+      const me = personOf(req);
+      return json(res, 200, { dataUrl: db.avatars?.[me.name] ?? "" });
+    }
+
+    if (pathname === "/api/me/avatar" && req.method === "POST") {
+      const body = await readBody(req);
+      const dataUrl = String(body.dataUrl ?? "");
+      const me = personOf(req);
+      if (body.clear) {
+        db.avatars = db.avatars ?? {};
+        delete db.avatars[me.name];
+        save();
+        broadcast();
+        return json(res, 200, { ok: true, cleared: true });
+      }
+      if (!/^data:image\/(png|jpeg|webp);base64,/.test(dataUrl)) return json(res, 400, { error: "只收 png/jpeg/webp 的图片" });
+      if (dataUrl.length > 400_000) return json(res, 413, { error: "图片太大，请换一张小一点的" });
+      db.avatars = db.avatars ?? {};
+      db.avatars[me.name] = dataUrl;
+      save();
+      broadcast();
+      return json(res, 200, { ok: true });
     }
 
     if (pathname === "/api/host" && req.method === "GET") {
       const proto = String(req.headers["x-forwarded-proto"] ?? "").split(",")[0].trim() || (req.socket.encrypted ? "https" : "http");
       const host = String(req.headers["x-forwarded-host"] ?? req.headers.host ?? `localhost:${PORT}`);
       return json(res, 200, {
-        mode: HOST_MODE,
+        mode: hostMode,
         storage: store.mode,
         blobs: blobs.mode,
-        authRequired: AUTH_REQUIRED,
-        pairing: HOST_MODE === "local",
+        authRequired: authRequired(),
+        pairing: hostMode === "local",
+        canSwitch: canSwitchHost(req, account),
+        defaultMode: DEFAULT_HOST_MODE,
         port: PORT,
         machine: db.net?.machine ?? MACHINE,
         lanUrls: lanUrls(),
@@ -3180,9 +3240,33 @@ const server = NodeHttp.createServer(async (req, res) => {
       });
     }
 
+    // 运行时切换主机模式：本机本人或最早注册的账号可以切；写进本实例的数据目录。
+    if (pathname === "/api/host/mode" && req.method === "POST") {
+      if (!canSwitchHost(req, account)) {
+        return json(res, 403, { error: "只有主机本人或最早注册的账号能切换模式" });
+      }
+      const body = await readBody(req);
+      const next = String(body.mode ?? "").toLowerCase();
+      if (next !== "local" && next !== "cloud") {
+        return json(res, 400, { error: "模式只能是 local 或 cloud" });
+      }
+      if (next === "cloud" && store.mode !== "supabase") {
+        return json(res, 400, { error: "切云端前先把数据存储配成 Supabase" });
+      }
+      hostMode = next;
+      try {
+        NodeFs.mkdirSync(DATA_DIR, { recursive: true });
+        NodeFs.writeFileSync(HOST_MODE_FILE, JSON.stringify({ mode: next }, null, 2));
+      } catch {
+        /* 临时目录不可写也不影响本次运行 */
+      }
+      broadcast();
+      return json(res, 200, { ok: true, mode: hostMode, canSwitch: canSwitchHost(req, account) });
+    }
+
     if (pathname === "/api/net" && req.method === "GET") {
       // 云端模式这些信息没有公开的理由：内网地址、配对码、人员名单都要收起来。
-      if (AUTH_REQUIRED && !account) {
+      if (authRequired() && !account) {
         return json(res, 200, { machine: MACHINE, code: "", urls: [], port: PORT, people: [], devices: [] });
       }
       return json(res, 200, {
@@ -3197,7 +3281,7 @@ const server = NodeHttp.createServer(async (req, res) => {
 
     // 换一台机器打开：凭配对码认人，认过之后靠 cookie 记住。
     if (pathname === "/api/session/join" && req.method === "POST") {
-      if (HOST_MODE === "cloud") return json(res, 403, { error: "云端主机请用账号登录加入" });
+      if (hostMode === "cloud") return json(res, 403, { error: "云端主机请用账号登录加入" });
       const body = await readBody(req);
       const code = String(body.code ?? "").trim().toUpperCase();
       const name = String(body.name ?? "").trim();
@@ -3499,8 +3583,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (action === "handoff" && req.method === "POST") {
         const body = await readBody(req);
         const mode = body.mode === "review" ? "review" : "handoff";
-        const to = project.assistants.find((a) => a.id === body.toId);
-        if (!to) return json(res, 400, { error: "先选一位接手的 Agent" });
+        const rawTo = String(body.toId ?? "");
+        const memberName = rawTo.startsWith("member:") ? rawTo.slice(7) : "";
+        const to = memberName ? null : project.assistants.find((a) => a.id === rawTo);
+        if (!to && !memberName) return json(res, 400, { error: "先选一位接手的人或 Agent" });
+        const toName = to?.name ?? memberName;
         const from = project.assistants.find((a) => a.id === body.fromId) ?? null;
         const fromName = from?.name ?? (String(body.fromName ?? "").trim() || "上一位");
         const source = body.sourceMessageId
@@ -3508,19 +3595,28 @@ const server = NodeHttp.createServer(async (req, res) => {
           : null;
         const note = String(body.note ?? "").trim();
         const brief = String(source?.text ?? "").trim().slice(0, 1500);
-        const headline = mode === "review" ? `${to.name} 复核 ${fromName} 的产出` : `${fromName} 交给 ${to.name} 接着做`;
+        const headline = mode === "review" ? `复核 ${fromName} 的产出` : `交给 ${toName} 接着做`;
 
+        // 协作群里靠 @ 派活：消息里必须带 @名字，人和 Agent 一样。
         postMessage(project, {
           channel: "collab",
           author: "Arrow",
           role: "system",
           kind: "text",
-          text: `${headline}${note ? `：${note}` : ""}`,
+          text: `@${toName} ${headline}${note ? `：${note}` : ""}`,
         });
 
         if (from) {
-          from.note = mode === "review" ? `等${to.name}复核` : `已交给${to.name}`;
+          from.note = mode === "review" ? `等${toName}复核` : `已交给${toName}`;
         }
+
+        if (!to) {
+          // 交给真人：只发 @ 消息，不派给 Agent。
+          save();
+          broadcast();
+          return json(res, 201, { ok: true, mode, target: "member" });
+        }
+
         to.note = mode === "review" ? `正在复核${fromName}` : `接手${fromName}的活`;
 
         const prompt = mode === "review"

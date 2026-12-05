@@ -185,6 +185,24 @@ function settingsMarkup() {
 
         <section class="tz-set-pane" data-tz-pane="appearance">
           <div class="tz-set-section">
+            <p class="tz-set-label">我的头像</p>
+            <p class="tz-set-desc">上传图片后可以缩放取景，存下来的是一张 128×128 的小图。</p>
+            <div class="tz-avatar-row">
+              <span class="tz-avatar-preview" id="tz-avatar-preview">我</span>
+              <div class="tz-avatar-tools">
+                <input type="file" id="tz-avatar-file" accept="image/*" hidden />
+                <button class="btn btn-ghost btn-sm" type="button" data-tz-avatar-pick>选择图片</button>
+                <label class="tz-avatar-zoom" hidden id="tz-avatar-zoom-wrap">
+                  <span>缩放</span>
+                  <input type="range" id="tz-avatar-zoom" min="1" max="2.5" step="0.05" value="1" />
+                </label>
+                <button class="btn btn-dark btn-sm" type="button" data-tz-avatar-save disabled id="tz-avatar-save">保存头像</button>
+                <button class="btn btn-ghost btn-sm" type="button" data-tz-avatar-clear>清除</button>
+                <span class="tz-avatar-status" id="tz-avatar-status"></span>
+              </div>
+            </div>
+          </div>
+          <div class="tz-set-section">
             <p class="tz-set-label">主题</p>
             <p class="tz-set-desc">跟随系统会随电脑外观自动切换。</p>
             <div class="tz-theme-grid">
@@ -332,6 +350,16 @@ function settingsMarkup() {
               </div>
               <span class="tz-host-badge" id="tz-host-badge">—</span>
             </div>
+            <div class="tz-row">
+              <div class="tz-row-copy">
+                <strong>运行模式</strong>
+                <small id="tz-host-switch-note">切换后立即生效</small>
+              </div>
+              <div class="tz-host-switch" id="tz-host-switch" role="group" aria-label="运行模式">
+                <button type="button" data-tz-host-set="local" aria-pressed="false">本机</button>
+                <button type="button" data-tz-host-set="cloud" aria-pressed="false">云端</button>
+              </div>
+            </div>
             <div class="tz-host-grid">
               <div><span>数据存放</span><strong id="tz-host-storage">—</strong></div>
               <div><span>登录要求</span><strong id="tz-host-auth">—</strong></div>
@@ -353,7 +381,7 @@ function settingsMarkup() {
               <strong>云端主机</strong>
               <p>服务跑在云服务器，数据存云数据库；任何人用账号登录，关掉电脑也能访问。需要配置数据库与账号体系。</p>
             </div>
-            <p class="tz-set-desc">切换方式：设置环境变量 <code>HOST_MODE=local</code> 或 <code>HOST_MODE=cloud</code> 后重启服务。云端模式还需 <code>SUPABASE_URL</code> 与 <code>SUPABASE_SERVICE_KEY</code>；本机模式不需要数据库，配对码只在本地生效。</p>
+            <p class="tz-set-desc">可以直接用上面的开关切换，立即生效并只作用于当前实例；也可以用环境变量 <code>HOST_MODE=local</code> 或 <code>HOST_MODE=cloud</code> 固定默认值。云端模式需要 Supabase；本机和云端共用一份数据时，请只开一边编辑，避免整份快照互相覆盖。</p>
           </div>
         </section>
 
@@ -598,6 +626,22 @@ async function loadHost() {
     settingsEl.querySelector("#tz-host-auth").textContent = data.authRequired ? "必须登录" : "可不登录";
     settingsEl.querySelector("#tz-host-pairing").textContent = data.pairing ? "启用" : "停用";
     settingsEl.querySelector("#tz-host-origin").textContent = data.origin || "—";
+    const box = settingsEl.querySelector("#tz-host-switch");
+    const note = settingsEl.querySelector("#tz-host-switch-note");
+    if (box) {
+      box.dataset.mode = data.mode;
+      box.dataset.disabled = data.canSwitch ? "0" : "1";
+      box.querySelectorAll("[data-tz-host-set]").forEach((button) => {
+        button.setAttribute("aria-pressed", String(button.dataset.tzHostSet === data.mode));
+      });
+    }
+    if (note) {
+      note.textContent = data.canSwitch
+        ? cloud
+          ? "切回本机后，局域网用配对码加入"
+          : "切到云端后，所有人要登录"
+        : "只有主机本人或最早注册的账号能切换";
+    }
     const lan = settingsEl.querySelector("#tz-host-lan");
     const lanRow = settingsEl.querySelector("#tz-host-lan-row");
     if (lan && lanRow) {
@@ -617,6 +661,26 @@ async function loadHost() {
   } catch (error) {
     mode.textContent = "读取失败";
     settingsEl.querySelector("#tz-host-detail").textContent = error.message;
+  }
+}
+
+async function setHostMode(next) {
+  const box = settingsEl?.querySelector("#tz-host-switch");
+  if (!box || box.dataset.disabled === "1" || box.dataset.busy === "1") return;
+  if (box.dataset.mode === next) return;
+  if (next === "cloud" && !confirm("切到云端后必须用账号登录才能访问，确定切换？")) return;
+  box.dataset.busy = "1";
+  try {
+    await apiJson("/api/host/mode", { method: "POST", body: JSON.stringify({ mode: next }) });
+    location.reload();
+  } catch (error) {
+    const status = settingsEl.querySelector("#tz-host-status");
+    if (status) {
+      status.hidden = false;
+      status.className = "tz-form-status bad";
+      status.textContent = error.message;
+    }
+    box.dataset.busy = "";
   }
 }
 
@@ -642,6 +706,97 @@ async function saveWorkspacePath() {
     await loadStorage();
   } catch (error) {
     setStorageStatus(`更改失败：${error.message}`, "bad");
+  }
+}
+
+let avatarImage = null;
+let avatarZoom = 1;
+
+async function loadAvatar() {
+  try {
+    const data = await apiJson("/api/me/avatar");
+    paintAvatar(data.dataUrl || "");
+  } catch {
+    /* 拿不到就显示首字 */
+  }
+}
+
+function paintAvatar(dataUrl) {
+  const box = settingsEl?.querySelector("#tz-avatar-preview");
+  if (!box) return;
+  box.innerHTML = dataUrl ? `<img src="${dataUrl}" alt="" />` : "我";
+}
+
+function avatarStatus(text) {
+  const node = settingsEl?.querySelector("#tz-avatar-status");
+  if (node) node.textContent = text;
+}
+
+function pickAvatar() {
+  settingsEl?.querySelector("#tz-avatar-file")?.click();
+}
+
+function drawAvatarPreview() {
+  const box = settingsEl?.querySelector("#tz-avatar-preview");
+  if (!avatarImage || !box) return;
+  const canvas = document.createElement("canvas");
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  const side = Math.min(avatarImage.width, avatarImage.height) / avatarZoom;
+  const sx = (avatarImage.width - side) / 2;
+  const sy = (avatarImage.height - side) / 2;
+  ctx.drawImage(avatarImage, sx, sy, side, side, 0, 0, 128, 128);
+  box.innerHTML = "";
+  box.appendChild(canvas);
+}
+
+function onAvatarFile(file) {
+  if (!file) return;
+  if (!/^image\//.test(file.type)) return avatarStatus("请选一张图片");
+  const image = new Image();
+  image.onload = () => {
+    avatarImage = image;
+    avatarZoom = 1;
+    const zoom = settingsEl.querySelector("#tz-avatar-zoom");
+    if (zoom) zoom.value = "1";
+    const wrap = settingsEl.querySelector("#tz-avatar-zoom-wrap");
+    if (wrap) wrap.hidden = false;
+    const save = settingsEl.querySelector("#tz-avatar-save");
+    if (save) save.disabled = false;
+    avatarStatus("拖动缩放，满意后点保存");
+    drawAvatarPreview();
+  };
+  image.onerror = () => avatarStatus("这张图读不出来，换一张试试");
+  image.src = URL.createObjectURL(file);
+}
+
+async function saveAvatar() {
+  const canvas = settingsEl?.querySelector("#tz-avatar-preview canvas");
+  if (!canvas) return;
+  try {
+    await apiJson("/api/me/avatar", {
+      method: "POST",
+      body: JSON.stringify({ dataUrl: canvas.toDataURL("image/png") }),
+    });
+    avatarStatus("已保存，各处会立刻换成新头像");
+  } catch (error) {
+    avatarStatus(`保存失败：${error.message}`);
+  }
+}
+
+async function clearAvatar() {
+  try {
+    await apiJson("/api/me/avatar", { method: "POST", body: JSON.stringify({ clear: true }) });
+    avatarImage = null;
+    paintAvatar("");
+    const wrap = settingsEl.querySelector("#tz-avatar-zoom-wrap");
+    if (wrap) wrap.hidden = true;
+    const save = settingsEl.querySelector("#tz-avatar-save");
+    if (save) save.disabled = true;
+    avatarStatus("已恢复成文字头像");
+  } catch (error) {
+    avatarStatus(`清除失败：${error.message}`);
   }
 }
 
@@ -683,11 +838,24 @@ function ensureSettingsModal() {
     }
     const openDir = event.target.closest("[data-tz-open]");
     if (openDir) openStorageDir(openDir.dataset.tzOpen);
-    const workspaceSave = event.target.closest("[data-tz-workspace-save]");
-    if (workspaceSave) saveWorkspacePath();
+    if (event.target.closest("[data-tz-avatar-pick]")) pickAvatar();
+    if (event.target.closest("[data-tz-avatar-save]")) saveAvatar();
+    if (event.target.closest("[data-tz-avatar-clear]")) clearAvatar();
+    const hostSet = event.target.closest("[data-tz-host-set]");
+    if (hostSet) setHostMode(hostSet.dataset.tzHostSet);
+  });
+
+  settingsEl.addEventListener("input", (event) => {
+    if (event.target.id !== "tz-avatar-zoom") return;
+    avatarZoom = Number(event.target.value) || 1;
+    drawAvatarPreview();
   });
 
   settingsEl.addEventListener("change", (event) => {
+    if (event.target.id === "tz-avatar-file") {
+      onAvatarFile(event.target.files?.[0] ?? null);
+      return;
+    }
     if (!event.target.matches('[data-tz-model-field="provider"]')) return;
     const presets = {
       openai: "https://api.openai.com/v1",
@@ -705,6 +873,7 @@ function ensureSettingsModal() {
   settingsEl.querySelectorAll("[data-tz-notify]").forEach((button) => {
     setSwitch(button, Boolean(notifyState[button.dataset.tzNotify]));
   });
+  loadAvatar();
   return settingsEl;
 }
 
@@ -766,7 +935,7 @@ function openSettings() {
   ensureSettingsModal();
   lastFocus = document.activeElement;
   const theme = localStorage.getItem(THEME_KEY) || "dark";
-  const size = localStorage.getItem(SIZE_KEY) || "default";
+  const size = localStorage.getItem(SIZE_KEY) || "xlarge";
   syncChoice("theme", theme);
   syncChoice("size", size);
   settingsEl.hidden = false;
@@ -785,7 +954,7 @@ function closeSettings() {
 
 function boot() {
   const theme = localStorage.getItem(THEME_KEY) || "dark";
-  const size = localStorage.getItem(SIZE_KEY) || "default";
+  const size = localStorage.getItem(SIZE_KEY) || "xlarge";
   applyTheme(theme, false);
   applySize(size, false);
 
@@ -799,6 +968,11 @@ function boot() {
 
   document.addEventListener("click", (event) => {
     if (event.target.closest("[data-tz-settings]")) openSettings();
+    // 存储路径「更改」用文档级委托：即使设置弹层被重建，也不会出现点了没反应。
+    if (event.target.closest("[data-tz-workspace-save]")) {
+      event.preventDefault();
+      saveWorkspacePath();
+    }
   }, true);
 
   document.addEventListener("click", (event) => {
