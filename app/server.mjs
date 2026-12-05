@@ -465,6 +465,12 @@ async function bootstrap() {
     await store.save(db);
   }
   if (store.mode !== "file") console.log(`状态存储: ${store.mode}`);
+  // 服务刚起来时还没有任何远端连接，把上次残留的「在线」清掉，避免名单里挂着幽灵。
+  for (const project of db.projects ?? []) {
+    for (const assistant of project.assistants ?? []) {
+      if (assistant.transport === "remote") assistant.online = false;
+    }
+  }
   server.listen(PORT, HOST, () => {
     console.log(`同舟 · 团队协作台 已启动: http://localhost:${PORT}`);
     const urls = lanUrls();
