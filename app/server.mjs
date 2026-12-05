@@ -856,6 +856,31 @@ function findProject(id) {
   return db.projects.find((p) => p.id === id);
 }
 
+// Agent 回话里 @ 到别的 Agent，就接着派下去；用 chain + 深度防止互相 @ 打转。
+function dispatchAgentMentions(project, message) {
+  if (!project || message?.role !== "assistant") return;
+  if (!["text", "result"].includes(message.kind)) return;
+  const depth = Number(message.handoffDepth ?? 0);
+  if (depth >= 3) return;
+  const chain = Array.isArray(message.handoffChain) ? message.handoffChain : [];
+  const targets = (project.assistants ?? []).map((a) => ({ ...a, kind: "agent" }));
+  const mentions = parseMentions(String(message.text ?? ""), targets).filter(
+    (m) => m.name !== message.author && !chain.includes(m.name),
+  );
+  if (!mentions.length) return;
+  const seen = new Set();
+  for (const target of mentions) {
+    if (seen.has(target.id)) continue;
+    seen.add(target.id);
+    scheduleRealReply(project.id, String(message.text ?? ""), target, {
+      viaMention: true,
+      dispatchedBy: message.author,
+      handoffDepth: depth + 1,
+      handoffChain: [...chain, message.author],
+    });
+  }
+}
+
 function postMessage(project, message) {
   const full = { id: uid("m"), at: now(), ...message };
   if (full.role === "assistant") delete project.typing;
@@ -863,6 +888,9 @@ function postMessage(project, message) {
   if (project.messages.length > 400) project.messages.splice(0, project.messages.length - 400);
   save();
   broadcast();
+  if (full.role === "assistant" && ["text", "result"].includes(full.kind)) {
+    queueMicrotask(() => dispatchAgentMentions(project, full));
+  }
   return full;
 }
 
@@ -1268,6 +1296,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         dispatchedBy: options.dispatchedBy ?? null,
       });
       delete target.lines;
+      queueMicrotask(() => dispatchAgentMentions(after, target));
 
       if (plan) {
         const deliveries = [];
