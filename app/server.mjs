@@ -110,9 +110,8 @@ const CODEBUDDY_MODELS = [
   { id: "gpt-5.5", label: "GPT-5.5", note: "稳定版" },
   { id: "gpt-5.4", label: "GPT-5.4", note: "旧版" },
   { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", note: "快速" },
-  { id: "custom-local:DeepSeek-V4.1-Flash", label: "自定义 DeepSeek V4.1 Flash", note: "本机自定义模型" },
-  { id: "custom-local:deepseek-v4-flash", label: "自定义 DeepSeek V4 Flash", note: "本机自定义模型" },
 ];
+// 自定义模型的 id 由 CLI 自己分配（带 custom-local: 前缀），只能从它的配置里读，不能猜。
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
 // 兼容旧代码：默认按 CodeBuddy 的清单显示。
 const MODEL_CATALOG = CODEBUDDY_MODELS;
@@ -423,9 +422,9 @@ function migrateDb(raw) {
       raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
       raw.models = raw.models && typeof raw.models === "object" ? raw.models : { codebuddy: raw.llm.model ?? DEFAULT_MODEL };
       // 旧数据里可能存着 CLI 根本不认识的模型 ID，读入时清掉。
-      if (!CODEBUDDY_MODELS.some((model) => model.id === raw.models.codebuddy)) raw.models.codebuddy = DEFAULT_MODEL;
+      if (!codebuddyModels().some((model) => model.id === raw.models.codebuddy)) raw.models.codebuddy = DEFAULT_MODEL;
       for (const agent of raw.agents) {
-        if (agent.instanceId === "codebuddy" && agent.model && !CODEBUDDY_MODELS.some((model) => model.id === agent.model)) {
+        if (agent.instanceId === "codebuddy" && agent.model && !codebuddyModels().some((model) => model.id === agent.model)) {
           delete agent.model;
         }
       }
@@ -543,6 +542,25 @@ function repairLegacyAssistantFiles() {
   }
 }
 
+// 版本升级时漏掉的清理：CodeBuddy 的模型 id 里可能存着 CLI 并不认识的条目。
+// 不清理的后果很隐蔽——CLI 会静默换成 auto，然后扣 CodeBuddy 官方额度。
+function repairInvalidModels(state) {
+  if (!state) return 0;
+  const valid = new Set(codebuddyModels().map((item) => item.id));
+  let fixed = 0;
+  if (state.models?.codebuddy && !valid.has(state.models.codebuddy)) {
+    state.models.codebuddy = DEFAULT_MODEL;
+    fixed += 1;
+  }
+  for (const agent of state.agents ?? []) {
+    if (agent.instanceId === "codebuddy" && agent.model && !valid.has(agent.model)) {
+      delete agent.model;
+      fixed += 1;
+    }
+  }
+  return fixed;
+}
+
 async function bootstrap() {
   let raw = null;
   try {
@@ -553,7 +571,14 @@ async function bootstrap() {
     console.error("读取状态失败：", error?.message ?? error);
   }
   db = migrateDb(raw);
-  if (db) repairLegacyAssistantFiles();
+  if (db) {
+    const fixedModels = repairInvalidModels(db);
+    if (fixedModels) {
+      console.log(`清理了 ${fixedModels} 个本机 CLI 不认识的模型配置`);
+      await store.save(db).catch(() => {});
+    }
+    repairLegacyAssistantFiles();
+  }
   // 配对码只在缺失时生成一次，生成后立刻落库；否则每次重启都换码，别人刚记下的就失效了。
   if (raw && db && !raw.net?.code && db.net?.code) {
     await store.save(db).catch(() => {});
@@ -1114,7 +1139,17 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
   const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
   // 同一个 CLI 实例下的不同 Agent 各自一个 ACP 会话，避免人设和上下文互相串。
   const sessionScope = assistant.id || assistant.name || "";
-  openAcpSession(instanceId, workspaceDir, agentModel(assistant), sessionScope)
+  const pickedModel = agentModel(assistant);
+  // 配的模型在本机不存在时，agentModel 会回落到默认模型：必须说出来，不能让人以为在用自定义模型。
+  if (assistant.modelFallback) {
+    const note = assistant.modelFallback;
+    delete assistant.modelFallback;
+    postMessage(project, {
+      channel: "collab", author: "Arrow", role: "system", kind: "text",
+      text: `「${assistant.name}」配的模型 ${note.from} 在本机 CodeBuddy 里不存在，这次改用 ${note.to}。`,
+    });
+  }
+  openAcpSession(instanceId, workspaceDir, pickedModel, sessionScope)
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
@@ -2617,24 +2652,49 @@ function providerKind(instanceId, instance = null) {
 }
 
 // Codex 的模型清单以本机 models.json 为准，不自己编。
-function codebuddyCustomModelIds() {
-  const file = NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codebuddy", "models.json");
-  try {
-    const data = JSON.parse(NodeFs.readFileSync(file, "utf8"));
-    return new Set(
-      (Array.isArray(data.models) ? data.models : [])
-        .filter((item) => item?.id && item?.url)
-        .map((item) => String(item.id)),
-    );
-  } catch {
-    return new Set();
-  }
+// CLI 是 WorkBuddy 产品形态启动的，读的是 WORKBUDDY_CONFIG_DIR/models.json；
+// 没有这个环境变量时才是 ~/.codebuddy/models.json。读错文件会看到一堆不存在的模型。
+function codebuddyModelsFile() {
+  const wb = String(process.env.WORKBUDDY_CONFIG_DIR ?? "").trim();
+  const home = process.env.USERPROFILE || process.env.HOME || "";
+  return wb ? NodePath.join(wb, "models.json") : NodePath.join(home, ".codebuddy", "models.json");
 }
 
-// 我们目录里给自定义模型加了 custom-local: 前缀，CodeBuddy 自己只认裸 id。
+// 返回 CLI 原生 id：自定义模型在 ACP 里就带 custom-local: 前缀，原样传，绝不剥。
+function codebuddyCustomModels() {
+  let raw;
+  try {
+    raw = JSON.parse(NodeFs.readFileSync(codebuddyModelsFile(), "utf8"));
+  } catch {
+    return [];
+  }
+  const entries = Array.isArray(raw?.models)
+    ? raw.models
+    : Array.isArray(raw)
+      ? raw
+      : Object.values(raw ?? {}).filter((item) => item && typeof item === "object");
+  const out = [];
+  const seen = new Set();
+  for (const item of entries) {
+    const id = String(item?.id ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    if (!(item?.url || item?.baseUrl)) continue;
+    if (!item?.apiKey) continue;
+    seen.add(id);
+    out.push({ id: `custom-local:${id}`, label: String(item.name ?? id), note: "本机自定义模型（走你自己的 Key）" });
+  }
+  return out;
+}
+
+function codebuddyModels() {
+  const custom = codebuddyCustomModels();
+  const known = new Set(CODEBUDDY_MODELS.map((item) => item.id));
+  return [...CODEBUDDY_MODELS, ...custom.filter((item) => !known.has(item.id))];
+}
+
+// 自定义模型的 ACP id 本来就带前缀，保持原样。
 function codebuddyModelId(model) {
-  const raw = String(model ?? "");
-  return raw.startsWith("custom-local:") ? raw.slice("custom-local:".length) : raw;
+  return String(model ?? "").trim();
 }
 
 function codexModelCatalog() {
@@ -2664,7 +2724,7 @@ function modelCatalogFor(instanceId) {
   const custom = customModelForInstance(instanceId);
   if (custom) return customCatalog(custom);
   const kind = providerKind(instanceId);
-  if (kind === "codebuddy") return CODEBUDDY_MODELS;
+  if (kind === "codebuddy") return codebuddyModels();
   if (kind === "codex") return codexModelCatalog();
   return null;
 }
@@ -2682,11 +2742,16 @@ function agentModel(agent) {
   if (!agent) return null;
   const profile = agent.agentId ? db.agents?.find((item) => item.id === agent.agentId) : null;
   const picked = profile?.model || db.models?.[agent.instanceId] || defaultModelFor(agent.instanceId);
-  // CodeBuddy CLI 只认自己的模型目录；把 API 模型 id 塞给它，会在 session/prompt 报 Internal error。
+  // CodeBuddy 只认它自己清单里的 id；传个它不认识的会被静默换成 auto，
+  // 于是悄悄走 CodeBuddy 官方额度（这正是“自定义模型却提示没额度”的原因）。
   if (providerKind(agent.instanceId) === "codebuddy" && picked) {
     const realId = codebuddyModelId(picked);
-    const ok = CODEBUDDY_MODELS.some((item) => item.id === realId) || codebuddyCustomModelIds().has(realId);
-    if (!ok) return defaultModelFor(agent.instanceId);
+    const ok = codebuddyModels().some((item) => item.id === realId);
+    if (!ok) {
+      const fallback = defaultModelFor(agent.instanceId);
+      if (agent && !agent.modelFallback) agent.modelFallback = { from: picked, to: fallback };
+      return fallback;
+    }
   }
   return picked;
 }
@@ -2697,7 +2762,7 @@ function modelLaunchArgs(instanceId, instance, model) {
   // CodeBuddy 只认自己的模型目录；把 API 模型 id 传进 CLI 会直接 Internal error。
   if (kind === "codebuddy") {
     const realId = codebuddyModelId(model);
-    const ok = CODEBUDDY_MODELS.some((item) => item.id === realId) || codebuddyCustomModelIds().has(realId);
+    const ok = codebuddyModels().some((item) => item.id === realId);
     return ok ? ["--model", realId] : [];
   }
   const template = instance?.config?.modelArgs;
@@ -4649,13 +4714,13 @@ const server = NodeHttp.createServer(async (req, res) => {
 
     // 旧接口保留，默认改的是 CodeBuddy 的模型。
     if (pathname === "/api/settings/llm" && req.method === "GET") {
-      return json(res, 200, { models: CODEBUDDY_MODELS, current: db.models?.codebuddy ?? DEFAULT_MODEL });
+      return json(res, 200, { models: codebuddyModels(), current: db.models?.codebuddy ?? DEFAULT_MODEL });
     }
 
     if (pathname === "/api/settings/llm" && req.method === "PATCH") {
       const body = await readBody(req);
       const model = String(body.model ?? "").trim();
-      if (!CODEBUDDY_MODELS.some((m) => m.id === model)) return json(res, 400, { error: "这个助手不支持这个模型" });
+      if (!codebuddyModels().some((m) => m.id === model)) return json(res, 400, { error: "这个助手不支持这个模型" });
       for (const [key, client] of acpSessions) {
         if (!key.startsWith("codebuddy::")) continue;
         if (client?.busy) return json(res, 409, { error: "这个助手正在干活，等这一轮结束再换模型" });
