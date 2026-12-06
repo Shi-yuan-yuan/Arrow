@@ -3410,6 +3410,76 @@ function runScan() {
   });
 }
 
+// 本机各家 CLI 的模型配置：格式各不相同，能读就读，读不到就留空，绝不猜。
+function readTextSafe(file, limit = 200_000) {
+  try {
+    const info = NodeFs.statSync(file);
+    if (!info.isFile() || info.size > limit) return "";
+    return NodeFs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function cliModels(id) {
+  const home = NodeOs.homedir();
+  const found = [];
+  const push = (model, source) => {
+    const name = String(model ?? "").trim();
+    if (!name || name.length > 80) return;
+    if (!found.some((item) => item.id === name)) found.push({ id: name, label: name, source });
+  };
+
+  if (id === "codex") {
+    const file = NodePath.join(home, ".codex", "config.toml");
+    const raw = readTextSafe(file);
+    if (raw) {
+      for (const match of raw.matchAll(/^\s*model\s*=\s*["']([^"']+)["']/gm)) push(match[1], "~/.codex/config.toml");
+    }
+  }
+
+  if (id === "claude") {
+    for (const file of [NodePath.join(home, ".claude", "settings.json"), NodePath.join(home, ".claude.json")]) {
+      const raw = readTextSafe(file);
+      if (!raw) continue;
+      try {
+        const json = JSON.parse(raw);
+        push(json.model, file.endsWith(".claude.json") ? "~/.claude.json" : "~/.claude/settings.json");
+        push(json.env?.ANTHROPIC_MODEL, "环境配置 ANTHROPIC_MODEL");
+      } catch {
+        /* 不是合法 JSON 就别勉强 */
+      }
+    }
+    push(process.env.ANTHROPIC_MODEL, "服务进程环境变量");
+  }
+
+  if (id === "gemini" || id === "qwen") {
+    const dir = id === "gemini" ? ".gemini" : ".qwen";
+    const file = NodePath.join(home, dir, "settings.json");
+    const raw = readTextSafe(file);
+    if (raw) {
+      try {
+        const json = JSON.parse(raw);
+        const model = typeof json.model === "string" ? json.model : json.model?.name;
+        push(model, `~/${dir}/settings.json`);
+      } catch {
+        /* 忽略 */
+      }
+    }
+  }
+
+  if (id === "aider") {
+    for (const file of [NodePath.join(home, ".aider.conf.yml"), NodePath.join(APP_DIR, ".aider.conf.yml")]) {
+      const raw = readTextSafe(file);
+      if (!raw) continue;
+      const match = raw.match(/^\s*model\s*:\s*["']?([^"'\n#]+)/m);
+      if (match) push(match[1], file === NodePath.join(home, ".aider.conf.yml") ? "~/.aider.conf.yml" : ".aider.conf.yml");
+    }
+  }
+
+  return found;
+}
+
 // ---------- 路由 ----------
 
 const server = NodeHttp.createServer(async (req, res) => {
@@ -4604,75 +4674,6 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
 
-// 本机各家 CLI 的模型配置：格式各不相同，能读就读，读不到就留空，绝不猜。
-function readTextSafe(file, limit = 200_000) {
-  try {
-    const info = NodeFs.statSync(file);
-    if (!info.isFile() || info.size > limit) return "";
-    return NodeFs.readFileSync(file, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-function cliModels(id) {
-  const home = NodeOs.homedir();
-  const found = [];
-  const push = (model, source) => {
-    const name = String(model ?? "").trim();
-    if (!name || name.length > 80) return;
-    if (!found.some((item) => item.id === name)) found.push({ id: name, label: name, source });
-  };
-
-  if (id === "codex") {
-    const file = NodePath.join(home, ".codex", "config.toml");
-    const raw = readTextSafe(file);
-    if (raw) {
-      for (const match of raw.matchAll(/^\s*model\s*=\s*["']([^"']+)["']/gm)) push(match[1], "~/.codex/config.toml");
-    }
-  }
-
-  if (id === "claude") {
-    for (const file of [NodePath.join(home, ".claude", "settings.json"), NodePath.join(home, ".claude.json")]) {
-      const raw = readTextSafe(file);
-      if (!raw) continue;
-      try {
-        const json = JSON.parse(raw);
-        push(json.model, file.endsWith(".claude.json") ? "~/.claude.json" : "~/.claude/settings.json");
-        push(json.env?.ANTHROPIC_MODEL, "环境配置 ANTHROPIC_MODEL");
-      } catch {
-        /* 不是合法 JSON 就别勉强 */
-      }
-    }
-    push(process.env.ANTHROPIC_MODEL, "服务进程环境变量");
-  }
-
-  if (id === "gemini" || id === "qwen") {
-    const dir = id === "gemini" ? ".gemini" : ".qwen";
-    const file = NodePath.join(home, dir, "settings.json");
-    const raw = readTextSafe(file);
-    if (raw) {
-      try {
-        const json = JSON.parse(raw);
-        const model = typeof json.model === "string" ? json.model : json.model?.name;
-        push(model, `~/${dir}/settings.json`);
-      } catch {
-        /* 忽略 */
-      }
-    }
-  }
-
-  if (id === "aider") {
-    for (const file of [NodePath.join(home, ".aider.conf.yml"), NodePath.join(APP_DIR, ".aider.conf.yml")]) {
-      const raw = readTextSafe(file);
-      if (!raw) continue;
-      const match = raw.match(/^\s*model\s*:\s*["']?([^"'\n#]+)/m);
-      if (match) push(match[1], file === NodePath.join(home, ".aider.conf.yml") ? "~/.aider.conf.yml" : ".aider.conf.yml");
-    }
-  }
-
-  return found;
-}
 
     // 候选模型清单：只给界面做下拉提示，不改任何 Agent 的实际配置。
     if (pathname === "/api/models/catalog" && req.method === "GET") {
