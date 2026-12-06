@@ -3802,6 +3802,21 @@ const server = NodeHttp.createServer(async (req, res) => {
         return json(res, 200, { enabled: project.parallel });
       }
 
+      // 仅调试模式：手动模拟一条 Agent 回话，用来验证 @ 接力关系。
+      if (action === "debug" && rest[3] === "agent-reply" && req.method === "POST" && process.env.DEBUG_LOGIN) {
+        const body = await readBody(req);
+        const msg = postMessage(project, {
+          channel: "collab",
+          author: String(body.author ?? "模拟助手"),
+          role: "assistant",
+          kind: "result",
+          text: String(body.text ?? ""),
+          ...(body.handoffDepth !== undefined ? { handoffDepth: Number(body.handoffDepth) } : {}),
+          ...(Array.isArray(body.handoffChain) ? { handoffChain: body.handoffChain.map(String) } : {}),
+        });
+        return json(res, 200, { ok: true, id: msg.id });
+      }
+
       if (action === "messages" && req.method === "POST") {
         const body = await readBody(req);
         const text = String(body.text ?? "").trim();
