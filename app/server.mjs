@@ -1013,7 +1013,6 @@ function describePermissionRequest(params = {}) {
   else if (explained?.danger) effects.push(explained.danger);
   else if (explained && explained.harmless === null) effects.push("没法自动判断它对文件做了什么，建议先看下面的原始命令");
   if (target) effects.push(`涉及文件：${target}`);
-  if (description) effects.push(description);
 
   const lines = [];
   if (explained?.what) lines.push(`它会做：${explained.what}`);
