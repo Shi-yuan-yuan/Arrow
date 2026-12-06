@@ -857,6 +857,15 @@ function findProject(id) {
 }
 
 // Agent 回话里 @ 到别的 Agent，就接着派下去；用 chain + 深度防止互相 @ 打转。
+function handoffMeta(options = {}) {
+  const depth = Number(options.handoffDepth ?? 0);
+  return {
+    dispatchedBy: options.dispatchedBy ?? null,
+    handoffDepth: Number.isFinite(depth) ? depth : 0,
+    handoffChain: Array.isArray(options.handoffChain) ? options.handoffChain.map(String) : [],
+  };
+}
+
 function dispatchAgentMentions(project, message) {
   if (!project || message?.role !== "assistant") return;
   if (!["text", "result"].includes(message.kind)) return;
@@ -1097,8 +1106,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
   if (assistant.transport === "remote") return scheduleRemoteReply(projectId, userText, assistant, options);
   const instanceId = assistant.instanceId || "demo";
   // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
-  if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant);
-  if (providerKind(instanceId) === "custom") return scheduleCustomReply(projectId, userText, assistant);
+  if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant, options);
+  if (providerKind(instanceId) === "custom") return scheduleCustomReply(projectId, userText, assistant, options);
   setTyping(findProject(projectId), assistant.name);
 
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
@@ -1318,6 +1327,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         text: plan ? plan.cleaned || `已拆成 ${plan.tasks.length} 条派下去，下面各自开工。` : text || "这一步做完了。",
         files: [],
         dispatchedBy: options.dispatchedBy ?? null,
+        ...handoffMeta(options),
       });
       delete target.lines;
       queueMicrotask(() => dispatchAgentMentions(after, target));
@@ -1401,7 +1411,7 @@ function codexCliPath() {
   return candidates.find((file) => NodeFs.existsSync(file)) ?? null;
 }
 
-function scheduleCodexReply(projectId, userText, assistant) {
+function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
   if (!project) return;
   const cli = codexCliPath();
@@ -1500,8 +1510,11 @@ function scheduleCodexReply(projectId, userText, assistant) {
       minutes: "刚刚",
       text: finalText.trim() || "这一步做完了。",
       files: [],
+      dispatchedBy: options.dispatchedBy ?? null,
+      ...handoffMeta(options),
     });
     delete target.lines;
+    queueMicrotask(() => dispatchAgentMentions(live, target));
     if (ex) {
       ex.status = "done";
       ex.step = "完成";
@@ -1816,7 +1829,7 @@ async function customChat(provider, model, messages, controller, options = {}) {
   }
 }
 
-function scheduleCustomReply(projectId, userText, assistant) {
+function scheduleCustomReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
   const provider = customModelForInstance(assistant.instanceId);
   if (!project || !provider) return;
@@ -1882,14 +1895,14 @@ function scheduleCustomReply(projectId, userText, assistant) {
       broadcast();
     },
   })
-    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null))
+    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null, handoffMeta(options)))
     .catch((error) => {
       const stopped = customRuns.get(run.id)?.stopped;
-      finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error);
+      finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error, handoffMeta(options));
     });
 }
 
-function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error) {
+function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}) {
   const live = findProject(projectId);
   const target = live?.messages.find((message) => message.id === runId);
   const ex = executions.get(runId);
@@ -1917,8 +1930,10 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     minutes: "刚刚",
     text: text || "这一步做完了。",
     files: [],
+    ...handoff,
   });
   delete target.lines;
+  queueMicrotask(() => dispatchAgentMentions(live, target));
   if (ex) {
     ex.status = "done";
     ex.step = "完成";
@@ -4949,6 +4964,9 @@ const remoteHub = mountRemoteAgents(server, {
         kind: "text",
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
+        dispatchedBy: entry.dispatchedBy ?? null,
+        handoffDepth: entry.handoffDepth ?? 0,
+        handoffChain: entry.handoffChain ?? [],
       });
       // 远端交回的产物按规则分类，谁交的写在 by 上。
       const artifactNames = [];
@@ -5074,6 +5092,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     text: "",
     agentId: assistant.remoteId,
     dispatchedBy: options.dispatchedBy ?? lastHuman?.author ?? "我",
+    ...handoffMeta(options),
   });
   const sent = remoteHub.assign(assistant.remoteId, {
     taskId,
