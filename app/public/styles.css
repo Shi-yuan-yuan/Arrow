@@ -778,6 +778,55 @@ button {
   margin: 7px 0 2px;
   font-size: 13px;
   color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* 「会不会动文件」这一行是用户真正要看的，给它一点存在感 */
+.ask .ask-effects {
+  margin: 4px 0 6px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+  border-left: 2px solid var(--muted);
+  border-radius: 4px;
+  padding: 6px 9px;
+  line-height: 1.55;
+}
+
+/* 原始命令默认收起，想看再点 */
+.ask .ask-raw {
+  margin: 6px 0 8px;
+  font-size: 12px;
+}
+
+.ask .ask-raw summary {
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+  padding: 2px 0;
+}
+
+.ask .ask-raw summary:hover {
+  color: var(--ink-2);
+}
+
+.ask .ask-raw pre {
+  margin: 6px 0 0;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.1));
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-x: auto;
+}
+
+.ask .btn[disabled] {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .ask .ask-cons {

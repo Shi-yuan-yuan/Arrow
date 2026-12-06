@@ -1145,7 +1145,7 @@ async function loadDetected() {
     const [data, catalog] = await Promise.all([apiJson("/api/agents/detect"), apiJson("/api/models/catalog")]);
     const found = (data.agents ?? []).filter((item) => item.found);
     if (!found.length) {
-      box.innerHTML = `<p class="tz-set-desc">这台电脑上没扫到常见的命令行 Agent（codex / claude / gemini / aider / cursor-agent）。装了之后重新点这一页即可。</p>`;
+      box.innerHTML = `<p class="tz-set-desc">这台电脑上没扫到可用的命令行 Agent。目前只检测 CodeBuddy Code、Codex、Trae CLI、Claude Code 这几家；其他工具请用「模型」页的 OpenAI 兼容接口接入。</p>`;
       return;
     }
     const catalogNote = catalog.note ? `<p class="tz-set-desc">${escHtml(catalog.note)}${catalog.updatedAt ? `（清单更新于 ${escHtml(catalog.updatedAt)}）` : ""}</p>` : "";

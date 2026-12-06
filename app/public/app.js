@@ -399,8 +399,13 @@ function loginCard(message) {
 function askCard(message) {
   const answered = Boolean(message.answer);
   const cancelled = Boolean(message.answer?.cancelled);
+  // 不再默认预选推荐项：没有明确推荐的就不选，避免「没点选项就按这个」误拒。
+  // 只有 agent 自己标了 recommend 的才预选。
   const picked = state.picks[message.id] ?? message.options?.find((o) => o.recommend)?.id ?? null;
   const pickedOption = (message.options ?? []).find((o) => o.id === picked);
+  // ACP 权限请求必须选一个，没选就不让提交——否则会把「空选择」当成拒绝发给助手。
+  const isPermission = Boolean(message.acpRequestId);
+  const canConfirm = !isPermission || Boolean(picked);
 
   const options = (message.options ?? [])
     .map(
@@ -428,6 +433,12 @@ function askCard(message) {
         <span class="ask-title">${esc(message.title ?? "")}</span>
       </div>
       <p class="ask-text">${esc(message.text)}</p>
+      ${message.effects ? `<p class="ask-effects">${esc(message.effects)}</p>` : ""}
+      ${message.command ? `
+        <details class="ask-raw">
+          <summary>看原始命令</summary>
+          <pre>${esc(message.command)}</pre>
+        </details>` : ""}
       ${message.consequence ? `<p class="ask-cons">${esc(message.consequence)}</p>` : ""}
       ${answered ? "" : `<div class="opts">${options}</div>`}
       ${answered ? "" : message.reason ? `<p class="reason">分析理由：${esc(message.reason.replace(/^推荐\s*[A-Z]：/, ""))}</p>` : ""}
@@ -437,9 +448,9 @@ function askCard(message) {
             ? `<div class="picked-line">这一步已经停止，这个选择不用再管了。</div>`
             : `<div class="picked-line">${ico("check", "ico-sm")}你选了「<b>${esc(message.answer.label)}</b>」，后面的步骤都按它做。</div>`
           : `
-            <p class="decide">按 ${esc(pickedOption?.letter ?? "它")} 定下来（之后每一步都按它做）</p>
-            <button class="btn btn-dark" data-action="confirm" data-message="${message.id}" data-option="${picked ?? ""}">就按这个</button>
-            <p class="hint">也可以直接在下面回一句，比如「选 B」。</p>`
+            <p class="decide">${pickedOption ? `按 ${esc(pickedOption.letter)} 回复助手` : "先在上面选一个"}</p>
+            <button class="btn btn-dark" data-action="confirm" data-message="${message.id}" data-option="${picked ?? ""}" ${canConfirm ? "" : "disabled"}>就按这个</button>
+            <p class="hint">${isPermission ? "这是助手在等你授权，必须选一个选项才能继续。" : "也可以直接在下面回一句，比如「选 B」。"}</p>`
       }
     </div>`;
 }
@@ -1707,6 +1718,11 @@ async function createProject() {
 async function answer(messageId, optionId) {
   const p = project();
   if (!p || !optionId) return toast("先点一个选项");
+  // ACP 权限请求一旦发出去就是「选了某项」，空值会被助手当成拒绝，所以这里硬挡一道。
+  const target = (p.messages ?? []).find((m) => m.id === messageId);
+  if (target?.acpRequestId && !target.options?.some((o) => o.id === optionId)) {
+    return toast("先在上面选一个选项，再点「就按这个」");
+  }
   state.stickBottom = true;
   try {
     await api(`/api/projects/${p.id}/answers`, { method: "POST", body: { messageId, optionId } });
@@ -2087,30 +2103,57 @@ async function openAgentSettings() {
   await loadAgentSettings();
 }
 
-async function scanAgents() {
+async function scanAgents(force = false) {
   // 8 秒没回来就当失败：宁可让用户点“重新检测”，也别一直转。
   const scan = await Promise.race([
-    api("/api/agents/scan"),
+    api(force ? "/api/agents/scan?refresh=1" : "/api/agents/scan"),
     new Promise((_, reject) => setTimeout(() => reject(new Error("检测超时")), 8000)),
   ]);
   return scan.items ?? [];
 }
 
+// 「重新检测」的真身：跳过缓存扫一遍本机助手，同时重读模型清单。
+// 只扫助手是不够的——新加的模型写在 models.json 里，跟助手探测完全是两条路，
+// 不重读模型的话用户点完看不到任何变化，就会以为按钮是装饰。
 async function rescanAgents() {
   if (!state.agentSettings) return;
-  state.agentSettings.scanLoaded = false;
+  const button = $('[data-action="agent-rescan"]');
   const select = $("#agInstance");
-  if (select) select.innerHTML = instanceOptionsHtml([], "", false, false);
   const hint = $("#agInstanceHint");
-  if (hint) hint.textContent = "正在检测本机助手，稍等一下…";
+  const before = countModelEntries(state.agentSettings.models);
+
+  if (button) button.disabled = true;
+  state.agentSettings.scanLoaded = false;
+  if (hint) hint.textContent = "正在检测本机助手并重读模型清单，稍等一下…";
+
+  let scanOk = true;
   try {
-    state.agentSettings.scan = await scanAgents();
-  } catch {
-    state.agentSettings.scan = [];
-    toast("检测失败或超时，请确认本机服务在跑");
+    const [items, models] = await Promise.all([
+      scanAgents(true).catch((error) => {
+        scanOk = false;
+        return null;
+      }),
+      api("/api/settings/models?refresh=1").catch(() => null),
+    ]);
+    if (items) state.agentSettings.scan = items;
+    if (models) state.agentSettings.models = models;
+  } finally {
+    state.agentSettings.scanLoaded = true;
+    if (button) button.disabled = false;
   }
-  state.agentSettings.scanLoaded = true;
+
+  const after = countModelEntries(state.agentSettings.models);
+  const assistants = usableScans(state.agentSettings.scan).length;
   refreshAgentFormScan(state.agentSettings.scan);
+
+  if (!scanOk) toast("助手检测失败或超时，模型清单已重新读取");
+  else if (after && after !== before) toast(`重新检测完成 · ${assistants} 个助手 · 模型清单 ${after} 条（有更新）`);
+  else if (after) toast(`重新检测完成 · ${assistants} 个助手 · 模型清单 ${after} 条，无变化`);
+  else toast(`重新检测完成 · ${assistants} 个助手 · 没有读到自定义模型`);
+}
+
+function countModelEntries(models) {
+  return (models?.providers ?? []).reduce((sum, provider) => sum + (provider.models?.length ?? 0), 0);
 }
 
 async function loadAgentSettings() {
@@ -2162,8 +2205,11 @@ function usableScans(items) {
 function unavailableHint(items) {
   const rest = (items ?? []).filter((item) => (item.instanceId ?? item.name) !== "demo" && item.status !== "configured");
   if (!rest.length) return "";
-  return `未找到 / 不可用：${rest
-    .map((item) => `${item.name || item.instanceId}（${item.status === "not_acp" ? "不是 ACP" : "未找到"}）`)
+  return `不可用：${rest
+    .map((item) => {
+      const detail = item.message ? ` · ${item.message}` : "";
+      return `${item.name || item.instanceId}（${describeStatus(item.status)}${detail}）`;
+    })
     .join("、")}`;
 }
 
@@ -2190,13 +2236,39 @@ function instanceHintText(items, editingDemo = false, scanLoaded = true) {
   }
   return state.data?.host?.mode === "cloud"
     ? "云端实例没有本机 CLI。请先在「模型」页添加 API 模型，或从电脑接入远端 Agent。"
-    : "没检测到可用的本机助手。先安装/登录 CodeBuddy Code 或 Codex，或在「模型」页添加 API 模型。";
+    : `没检测到可用的本机助手${missingExecutorHint(items)}。`;
 }
 
-function emptyExecutorText() {
+// 提示语里别写死「装 CodeBuddy 或 Codex」——换台电脑扫到的可能完全不一样。
+// 优先列出这次真正扫到、但还不可用的那些，扫不到任何东西时才给通用建议。
+function missingExecutorHint(items) {
+  const pending = (items ?? []).filter(
+    (item) => (item.instanceId ?? item.name) !== "demo" && item.status !== "configured",
+  );
+  if (!pending.length) return "。先安装或登录一个命令行 Agent，或在「模型」页添加 API 模型";
+  const names = pending
+    .slice(0, 3)
+    .map((item) => `${item.name || item.instanceId}（${describeStatus(item.status)}）`)
+    .join("、");
+  return `：${names}。修好其中任意一个，或在「模型」页添加 API 模型`;
+}
+
+function describeStatus(status) {
+  const map = {
+    needs_install: "需要安装",
+    needs_login: "需要登录",
+    not_found: "没找到",
+    not_acp: "不是 ACP 接口",
+    failed: "检测失败",
+    unknown: "状态未知",
+  };
+  return map[status] ?? status ?? "未知";
+}
+
+function emptyExecutorText(items) {
   return state.data?.host?.mode === "cloud"
-    ? "Trae 云端没有本机 CLI。要真跑：添加一个 OpenAI 兼容 API 模型，或改用本机 localhost:4930 上的 Codex / CodeBuddy。"
-    : "没检测到本机 CLI。先安装/登录 CodeBuddy Code 或 Codex，或在「模型」页添加 API 模型。";
+    ? "云端实例没有本机 CLI。要真跑：添加一个 OpenAI 兼容 API 模型，或改用本机 localhost:4930 上的 Codex / CodeBuddy。"
+    : `没检测到本机 CLI${missingExecutorHint(items)}。`;
 }
 
 // 扫描慢，回来时只补下拉框，不重绘整张表单，免得把已经输入的名字/身份冲掉。
@@ -2222,7 +2294,7 @@ function refreshAgentFormScan(items) {
   if (empty) {
     empty.hidden = !scanLoaded || usableScans(items).length > 0;
     const text = $("#agInstanceEmptyText");
-    if (text) text.textContent = emptyExecutorText();
+    if (text) text.textContent = emptyExecutorText(items);
   }
   select.dispatchEvent(new Event("change"));
 }
@@ -2239,6 +2311,20 @@ function modelTriggerHtml(instanceId, modelId) {
   const brand = modelBrand(model);
   return `<span class="model-mark brand-${brand.key}" id="agModelMark">${brand.svg ?? `<span>${esc(brand.mark)}</span>`}</span>
     <span class="model-trigger-copy"><strong id="agModelLabel">${esc(model.label ?? model.id ?? "跟随默认")}</strong></span>`;
+}
+
+// 这个助手的模型清单为什么是空的：直接用服务端报回的真实原因，不猜。
+function providerEntry(instanceId) {
+  return (state.agentSettings?.models?.providers ?? []).find((item) => item.instanceId === instanceId) ?? null;
+}
+
+function modelReasonText(instanceId) {
+  const provider = providerEntry(instanceId);
+  if (!provider) return "";
+  const hasModels = (provider.models ?? []).length > 0;
+  if (hasModels) return provider.reason ? `注意：${provider.reason}` : "";
+  const label = provider.label ?? instanceId;
+  return `${label} 没有检测到可用模型${provider.reason ? `：${provider.reason}` : ""}。选中后会回落到该 CLI 的默认模型。`;
 }
 
 function modelMenuHtml(instanceId, modelId) {
@@ -2269,6 +2355,12 @@ function refreshAgentModelPicker(instanceId, modelId) {
   if (label) label.textContent = model.label ?? model.id ?? "跟随默认";
   const menu = $("#agModelMenu");
   if (menu) menu.innerHTML = modelMenuHtml(instanceId, modelId);
+  const reason = $("#agModelReason");
+  if (reason) {
+    const text = modelReasonText(instanceId);
+    reason.textContent = text;
+    reason.hidden = !text;
+  }
 }
 
 function renderAgentSettings() {
@@ -2346,7 +2438,7 @@ function renderAgentSettings() {
         <div class="hint tz-dim" id="agInstanceMore"${unavailableHint(scan) ? "" : " hidden"}>${esc(unavailableHint(scan))}</div>
         <div class="agent-empty" id="agInstanceEmpty"${scanLoaded && !realScan.length ? "" : " hidden"}>
           <strong>这个实例没有可用的执行器</strong>
-          <p id="agInstanceEmptyText">${esc(emptyExecutorText())}</p>
+          <p id="agInstanceEmptyText">${esc(emptyExecutorText(scan))}</p>
           <button class="btn btn-dark btn-sm" type="button" data-action="open-models-settings">去添加 API 模型</button>
         </div>
       </div>
@@ -2358,6 +2450,7 @@ function renderAgentSettings() {
         </button>
         <input type="hidden" id="agModel" value="${esc(selectedModel)}" />
         <div class="model-menu" id="agModelMenu" hidden>${modelMenuHtml(selectedInstance, selectedModel)}</div>
+        <div class="hint" id="agModelReason" ${modelReasonText(selectedInstance) ? "" : "hidden"}>${esc(modelReasonText(selectedInstance))}</div>
         <div class="hint">只对这个 Agent 生效；换模型不会影响其他 Agent。</div>
       </div>
       <label class="checkline"><input type="checkbox" id="agPrimary" ${editing?.primary ? "checked" : ""} />设为主 Agent</label>

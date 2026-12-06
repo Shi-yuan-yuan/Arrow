@@ -92,29 +92,11 @@ const minutesAgo = (m) => now() - m * 60_000;
 
 const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules"];
 
-// CodeBuddy Code 真正支持的模型（逐个来自 CLI --help，不能凭印象编）。
-const CODEBUDDY_MODELS = [
-  { id: "deepseek-v4.1-flash", label: "DeepSeek V4.1 Flash", note: "快、省额度，日常推荐", tags: ["推荐"] },
-  { id: "hy3", label: "混元 3", note: "腾讯自研，通用任务" },
-  { id: "hy4-preview", label: "混元 4 预览", note: "预览版，能力更强" },
-  { id: "glm-5.3-flash", label: "GLM 5.3 Flash", note: "轻量快速" },
-  { id: "glm-5.3", label: "GLM 5.3", note: "综合能力均衡" },
-  { id: "glm-5.2", label: "GLM 5.2", note: "上一代稳定版" },
-  { id: "kimi-k3", label: "Kimi K3", note: "长上下文见长" },
-  { id: "kimi-k2.6", label: "Kimi K2.6", note: "上一代稳定版" },
-  { id: "kimi-k2.8-preview", label: "Kimi K2.8 预览", note: "预览版" },
-  { id: "gpt-6-astra", label: "GPT-6 Astra", note: "通用能力" },
-  { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", note: "代码见长" },
-  { id: "gpt-5.6-terra", label: "GPT-5.6 Terra", note: "均衡" },
-  { id: "gpt-5.6-luna", label: "GPT-5.6 Luna", note: "轻量" },
-  { id: "gpt-5.5", label: "GPT-5.5", note: "稳定版" },
-  { id: "gpt-5.4", label: "GPT-5.4", note: "旧版" },
-  { id: "gemini-3.5-flash", label: "Gemini 3.5 Flash", note: "快速" },
-];
+// CodeBuddy 的官方模型清单不在这里写死：运行时从 `codebuddy --help` 里解析（见 codebuddyOfficialModels）。
+// 手抄清单出过严重事故——混进过 gpt-6-astra、gemini-3.5-flash 这类 CLI 根本不认的 id，
+// 选中后 CLI 静默回落 auto，悄悄花平台额度。
 // 自定义模型的 id 由 CLI 自己分配（带 custom-local: 前缀），只能从它的配置里读，不能猜。
 const DEFAULT_MODEL = "deepseek-v4.1-flash";
-// 兼容旧代码：默认按 CodeBuddy 的清单显示。
-const MODEL_CATALOG = CODEBUDDY_MODELS;
 
 function normalizeConfig(config = {}) {
   const result = {};
@@ -916,12 +898,141 @@ function dispatchAgentMentions(project, message) {
 }
 
 function isReadOnlyPermission(params) {
-  const pieces = [params?.message, params?.toolName, params?.name];
+  // CodeBuddy 不传 message，动作类型在 toolCall.kind / rawInput 里；只看 message 会永远判成“不可自动批准”。
+  const toolCall = params?.toolCall ?? params?.subject?.toolCall ?? null;
+  const raw = toolCall?.rawInput ?? {};
+  const pieces = [
+    params?.message, params?.toolName, params?.name, params?.title, params?.description,
+    toolCall?.title, toolCall?.kind, toolCall?._meta?.["codebuddy.ai/toolName"],
+    raw.command, raw.cmd, raw.description, raw.file_path, raw.filePath, raw.path,
+    params?.subject?.type === "command" ? params.subject.command : "",
+  ];
   for (const option of params?.options ?? []) pieces.push(option.name, option.label);
   const text = pieces.filter(Boolean).join(" ").toLowerCase();
   const writeish = /写|修改|编辑|删除|移动|新建|创建|执行|运行|bash|exec|command|write|edit|delete|remove|rename|move|create|shell|terminal|patch|apply|install/;
   const readish = /读|查看|列|搜索|检索|读取|read|view|list|search|cat|ls|grep|glob|find|show|get/;
   return readish.test(text) && !writeish.test(text);
+}
+
+// CodeBuddy 的权限请求没有现成的说明文字：要干什么在 toolCall（或 subject.command）里。
+// 以前只读 params.message，卡片永远显示「助手需要你确认一件事」，用户只能对着 allow / reject 盲选。
+const PERMISSION_OPTION_TEXT = {
+  allow_once: { label: "只允许这一次", detail: "" },
+  allow_always: { label: "本次会话都允许", detail: "同类操作之后不再询问" },
+  reject_once: { label: "拒绝这一次", detail: "" },
+  reject_always: { label: "本次会话都拒绝", detail: "同类操作之后直接拒绝" },
+};
+
+// 把 shell 命令翻译成一句人话：正常用户不该被迫读代码才知道要不要点允许。
+// 认不准就老实说「无法判断它对文件做了什么」，不要硬编一个看起来很像的解释。
+function explainCommand(command = "") {
+  const cmd = String(command).trim();
+  if (!cmd) return null;
+
+  // 只查哪些程序装没装：遍历若干个名字查可执行文件，不执行它们。
+  if (/^(?:for\s+\w+\s+in\s+[\w\s.\-]+;\s*do\s+)?(?:command\s+-v|which|where)\b/i.test(cmd) ||
+      /^Get-Command\b/i.test(cmd) ||
+      (/command\s+-v|Get-Command|where\.exe/i.test(cmd) && !/\|\s*(?:rm|del|mv|cp|curl|wget)/i.test(cmd))) {
+    const names = cmd.match(/\b(python3?|py|node|npm|pandoc|soffice|git|java|go|rustc|dotnet|ffmpeg)\b/gi) ?? [];
+    const uniq = [...new Set(names.map((n) => n.toLowerCase()))];
+    return {
+      what: uniq.length ? `查看这台电脑装了哪些开发工具（${uniq.join("、")}）` : "查看这台电脑装了哪些可执行程序",
+      harmless: true,
+      readOnly: true,
+    };
+  }
+  // 单纯看版本号
+  if (/^\S+\s+(--version|-v|-V)$/.test(cmd) || /^(\S+)\s+--version$/i.test(cmd)) {
+    return { what: `查看 ${cmd.split(/\s+/)[0]} 的版本号`, harmless: true, readOnly: true };
+  }
+  // 列目录
+  if (/^(ls|dir|Get-ChildItem|gci)\b/i.test(cmd)) {
+    return { what: "列出某个目录里有哪些文件", harmless: true, readOnly: true };
+  }
+  // 读文件
+  if (/^(cat|type|head|tail|Get-Content|more)\b/i.test(cmd)) {
+    return { what: "读取某个文件的内容", harmless: true, readOnly: true };
+  }
+  if (/^(grep|rg|findstr|Select-String)\b/i.test(cmd)) {
+    return { what: "在文件里搜索一段文字", harmless: true, readOnly: true };
+  }
+  // 写 / 改 / 删：明确告诉人它会动东西
+  if (/\b(rm|del|rmdir|Remove-Item|format|mkfs|dd)\b/i.test(cmd)) {
+    return { what: "删除文件或目录", harmless: false, readOnly: false, danger: "会真的删掉东西，删了找不回来" };
+  }
+  if (/\b(mv|move|Move-Item)\b/i.test(cmd)) {
+    return { what: "移动或重命名文件", harmless: false, readOnly: false, danger: "文件会被挪到别的位置" };
+  }
+  if (/\b(>|>>|tee|Set-Content|Out-File)\b/.test(cmd)) {
+    return { what: "把内容写进文件", harmless: false, readOnly: false, danger: "目标文件会被覆盖或追加" };
+  }
+  if (/\b(git\s+(commit|push|reset|checkout|clean)|npm\s+(publish|install)|pip\s+install)\b/i.test(cmd)) {
+    return { what: "改动代码仓库或安装依赖", harmless: false, readOnly: false, danger: "会改变仓库状态或向本机装东西" };
+  }
+  if (/\b(curl|wget|Invoke-WebRequest)\b/i.test(cmd)) {
+    return { what: "从网上下载内容", harmless: false, readOnly: false, danger: "会联网；下载下来的东西可能被执行" };
+  }
+  // 认不准就别装懂
+  return { what: "", harmless: null, readOnly: null };
+}
+
+function describePermissionRequest(params = {}) {
+  const toolCall = params.toolCall ?? params.subject?.toolCall ?? null;
+  const subjectCommand = params.subject?.type === "command" ? params.subject.command : "";
+  const raw = toolCall?.rawInput ?? {};
+  const meta = toolCall?._meta ?? {};
+  // CodeBuddy 的 toolCall 里常常没有 title / kind：工具名藏在 _meta，动作说明藏在 rawInput。
+  const toolName = String(meta["codebuddy.ai/toolName"] ?? toolCall?.title ?? params.title ?? "").trim();
+  const description = String(params.description ?? raw.description ?? "").trim();
+  const kind = String(toolCall?.kind ?? "").toLowerCase();
+  const command = String(subjectCommand || raw.command || raw.cmd || "").trim();
+  const filePath = String(
+    raw.file_path ?? raw.filePath ?? raw.path ?? toolCall?.locations?.[0]?.path ?? "",
+  ).trim();
+  // kind 经常缺失或被标成 other（Bash 就是这样），这时按命令 / 文件反推。
+  const action = command ? "execute" : filePath ? "edit" : kind === "other" ? "other" : kind;
+
+  const explained = command ? explainCommand(command) : null;
+  const target = filePath || (raw.file_path ?? raw.path ?? "");
+
+  // 主文案说「它要干什么」，命令原文交给前端折叠，不占主视线。
+  const heads = {
+    execute: explained?.what ? `要${explained.what}` : "要执行一条命令",
+    edit: target ? "要改一个文件" : "要改文件",
+    read: target ? "要读一个文件" : "要读文件",
+    fetch: "要联网获取内容",
+    think: "要整理步骤",
+    other: "需要你确认",
+  };
+  const hasTool = Boolean(toolCall || subjectCommand || toolName || command || filePath || description);
+  const title = hasTool ? heads[action] ?? (toolName ? `要执行：${toolName}` : "需要你确认") : "需要你定一下";
+
+  // 把「会做 / 不会做」说清楚，这是用户真正在意的部分。
+  const effects = [];
+  if (explained?.readOnly) effects.push("只读取信息，不会改任何文件");
+  else if (explained?.danger) effects.push(explained.danger);
+  else if (explained && explained.harmless === null) effects.push("没法自动判断它对文件做了什么，建议先看下面的原始命令");
+  if (target) effects.push(`涉及文件：${target}`);
+  if (description) effects.push(description);
+
+  const lines = [];
+  if (explained?.what) lines.push(`它会做：${explained.what}`);
+  else if (command) lines.push("它会跑一条命令，具体内容见「看原始命令」");
+  if (target) lines.push(`涉及文件：${target}`);
+  if (description && !lines.some((l) => l.includes(description))) lines.push(description);
+  if (!lines.length) lines.push("助手没说要做什么，只给了权限选项。");
+
+  return {
+    title,
+    text: lines.join("\n"),
+    // 原始命令单独给，前端默认折叠。
+    rawCommand: command || "",
+    effects: effects.join("；"),
+    allowAlways: (params.options ?? []).some((item) => {
+      const k = String(item.kind ?? item.name ?? "");
+      return /allow[_\s-]?always/i.test(k);
+    }),
+  };
 }
 
 function postMessage(project, message) {
@@ -1217,12 +1328,29 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           // 别遮蔽外层的派活 options（dispatchedBy 要从那里取）。
           const taskOptions = options;
           if (process.env.DEBUG_LOGIN) console.error("[acp permission]", JSON.stringify(params).slice(0, 1200));
-          const choices = (params.options ?? []).map((option, index) => ({
-            id: String(option.optionId ?? index),
-            letter: String.fromCharCode(65 + index),
-            label: option.name ?? option.label ?? `选项 ${index + 1}`,
-            detail: option.kind ?? "",
-          }));
+          // 权限卡不能只给 allow / reject：必须说清助手要执行什么、改哪个文件。
+          const ask = describePermissionRequest(params);
+          const choices = (params.options ?? []).map((option, index) => {
+            const rawKind = String(option.kind ?? "").trim();
+            const name = String(option.name ?? option.label ?? "").trim();
+            // 各家 CLI 传 option 的形状不一样：
+            //   CodeBuddy: { kind: "allow_always", name: "Always Allow" }
+            //   Trae:      { name: "allow_always" }            ← 把 kind 塞进 name，没有 kind 字段
+            // 所以 kind 为空时要拿 name 去认一遍，否则界面上会直接显示 allow_always 这种裸 id。
+            const kindFromName = name.replace(/\s+/g, "_").replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+            const kind = rawKind || (PERMISSION_OPTION_TEXT[kindFromName] ? kindFromName : "");
+            const mapped = PERMISSION_OPTION_TEXT[kind] ?? null;
+            // 只有 "Allow" / "Reject" 这类通用名才换成中文；
+            // 演示助手那种「数据优先」的自定义选项要原样保留。
+            const generic =
+              !rawKind && mapped ? true : !name || /^(allow|always allow|reject|reject always|允许|总是允许|拒绝|总是拒绝)$/i.test(name);
+            return {
+              id: String(option.optionId ?? index),
+              letter: String.fromCharCode(65 + index),
+              label: (generic && mapped ? mapped.label : name) || mapped?.label || `选项 ${index + 1}`,
+              detail: option.description ?? (generic ? mapped?.detail ?? "" : ""),
+            };
+          });
           // Agent 接力来的活：只读工具自动批准；写文件/执行命令仍要人确认。
           if (taskOptions.dispatchedBy && isReadOnlyPermission(params)) {
             const allowed = choices.find((item) => /allow|允许|同意|接受|yes|ok/i.test(item.label)) ?? choices[0];
@@ -1240,9 +1368,14 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             author: assistant.name,
             role: "assistant",
             kind: "question",
-            title: "需要你定一下",
-            text: params.message ?? "助手需要你确认一件事。",
-            consequence: "你的选择会直接回传给助手，后面的步骤按它继续。",
+            title: ask.title,
+            text: params.message ?? ask.text,
+            // 命令原文单独带出来，前端折叠成「看原始命令」；effects 是「会不会动文件」的白话说明。
+            command: ask.rawCommand || "",
+            effects: ask.effects || "",
+            consequence: ask.allowAlways
+              ? "选「本次会话都允许」后，同类操作不会再问你；拿不准就选「只允许这一次」。"
+              : "你的选择会直接回传给助手，后面的步骤按它继续。",
             options: choices,
             reason: "",
             answer: null,
@@ -1260,7 +1393,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             ex.updatedAt = now();
           }
           client.answerPermission = (optionId) => {
-            if (client.activeQuestionId !== question.id) return;
+              if (client.activeQuestionId !== question.id) return;
             client.activeQuestionId = null;
             if (ex && optionId) {
               ex.status = "working";
@@ -1272,9 +1405,19 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           };
           setTimeout(() => {
             if (client.answerPermission && client.activeQuestionId === question.id) {
-              client.answerPermission(null);
               client.answerPermission = null;
               client.activeQuestionId = null;
+              // 超时按取消回给 CLI。以前用 selected + 空 optionId，CLI 会当成选了空选项。
+              resolve({ outcome: "cancelled" });
+              const latest = findProject(projectId);
+              const dead = latest?.messages.find((m) => m.id === question.id);
+              if (latest && dead && !dead.answer) {
+                dead.answer = { cancelled: true, at: now() };
+                postMessage(latest, {
+                  channel: "collab", author: "Arrow", role: "system", kind: "text",
+                  text: "这条权限请求等了两分钟没人处理，已经自动取消；助手这一步停了，需要的话重发一次。",
+                });
+              }
             }
           }, 120_000);
         });
@@ -2222,6 +2365,9 @@ function applyAnswer(project, message, option) {
     broadcast();
     const runMessage = message.runId ? project.messages.find((m) => m.id === message.runId) : null;
     const client = acpSessions.get(message.sessionKey ?? runMessage?.sessionKey ?? message.instanceId);
+    // 只有真的回传成功才说「已回传」。以前这句提示挂在 if 外面，
+    // 即便助手早已不在等（进程没了 / 请求超时），界面也照样显示回传成功，
+    // 用户就只能看着助手一直不吭声。
     if (client?.answerPermission) {
       client.answerPermission(option.id);
       postMessage(project, {
@@ -2230,6 +2376,14 @@ function applyAnswer(project, message, option) {
         role: "system",
         kind: "text",
         text: `已把「${option.label}」回传给助手，它接着往下做。`,
+      });
+    } else {
+      postMessage(project, {
+        channel: "collab",
+        author: "Arrow",
+        role: "system",
+        kind: "text",
+        text: `你的选择（${option.label}）记下了，但助手这一轮已经不在等这个回答（进程可能已结束或请求超时）。重新 @ 它一次即可。`,
       });
     }
     return;
@@ -2686,10 +2840,108 @@ function codebuddyCustomModels() {
   return out;
 }
 
+// ---------- CodeBuddy 官方模型：从 CLI 自己身上问，不猜 ----------
+// 以前这里是手抄的硬编码清单，混进过 gpt-6-astra、gemini-3.5-flash 这类根本不存在的 id，
+// 选中后 CLI 会静默回落到 auto，悄悄花平台额度。现在改成每次读取 `codebuddy --help`
+// 里 --model 的说明文本，那才是这份 CLI 真正支持的 id。
+// 探一次约 1.5 秒，所以结果落盘缓存；用户点「重新检测」时才强制重探。
+const CODEBUDDY_MODELS_CACHE = NodePath.join(DATA_DIR, "codebuddy-models.json");
+let codebuddyModelsCache = { at: 0, ids: [], source: "" };
+try {
+  const saved = JSON.parse(NodeFs.readFileSync(CODEBUDDY_MODELS_CACHE, "utf8"));
+  if (Array.isArray(saved?.ids) && saved.ids.length) {
+    codebuddyModelsCache = { at: Number(saved.at) || 0, ids: saved.ids, source: saved.source ?? "" };
+  }
+} catch {
+  /* 第一次还没有缓存 */
+}
+
+function codebuddyCliPath() {
+  // 优先用 T3 里配好的那台（就是实际会拉起来干活的那个可执行文件），
+  // 免得问了一个 CLI、干活的是另一个。
+  const instance = readProviderInstance("codebuddy");
+  const args = instance?.config?.commandArgs ?? [];
+  const script = args.find((item) => /codebuddy(\.[cm]?js)?$/i.test(String(item)));
+  if (script) return { command: instance.config.commandPath, args: [script] };
+  return null;
+}
+
+function probeCodebuddyModelIds() {
+  const target = codebuddyCliPath();
+  if (!target?.command) return [];
+  try {
+    const result = NodeChildProcess.spawnSync(target.command, [...target.args, "--help"], {
+      timeout: 15_000,
+      windowsHide: true,
+      encoding: "utf8",
+      env: cleanAcpEnvironment(),
+    });
+    const text = `${result.stdout ?? ""}\n${result.stderr ?? ""}`;
+    const matched = text.match(/Currently supported:\s*\(([^)]*)\)/i);
+    if (!matched) return [];
+    return matched[1]
+      .split(",")
+      .map((item) => item.trim())
+      .filter((item) => /^[a-z0-9][a-z0-9.\-_]*$/i.test(item));
+  } catch {
+    return [];
+  }
+}
+
+// 只用来给 id 起个好看的名字，不影响合法性判断——清单里没写到的直接显示原 id。
+const CODEBUDDY_MODEL_LABELS = {
+  "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+  "deepseek-v4-pro": "DeepSeek V4 Pro",
+  "hy4-preview": "混元 4 预览",
+  hy3: "混元 3",
+  "hy3-x": "混元 3 X",
+  "glm-5.3": "GLM 5.3",
+  "glm-5.3-flash": "GLM 5.3 Flash",
+  "glm-5.3-flashx": "GLM 5.3 FlashX",
+  "glm-5.2": "GLM 5.2",
+  "glm-5.1": "GLM 5.1",
+  "glm-5v-turbo": "GLM 5V Turbo",
+  "kimi-k3-2": "Kimi K3.2",
+  "kimi-k2.8-preview": "Kimi K2.8 预览",
+  "kimi-k2.7": "Kimi K2.7",
+  "kimi-k2.6": "Kimi K2.6",
+  "minimax-m3-pay": "MiniMax M3",
+  "minimax-m2.7": "MiniMax M2.7",
+};
+
+function refreshCodebuddyModels(force = false) {
+  const stale = !codebuddyModelsCache.ids.length || now() - codebuddyModelsCache.at > 24 * 3600_000;
+  if (!force && !stale) return codebuddyModelsCache;
+  const ids = probeCodebuddyModelIds();
+  if (!ids.length) {
+    // 探不到就沿用上次的结果，实在没有就空着——宁可空，也不要编。
+    console.warn("没能从 CodeBuddy CLI 读到模型清单，沿用缓存");
+    return codebuddyModelsCache;
+  }
+  codebuddyModelsCache = {
+    at: now(),
+    ids,
+    source: `codebuddy --help · ${new Date().toISOString()}`,
+  };
+  NodeFs.writeFile(CODEBUDDY_MODELS_CACHE, JSON.stringify(codebuddyModelsCache, null, 2), () => {});
+  return codebuddyModelsCache;
+}
+
+function codebuddyOfficialModels() {
+  const cache = refreshCodebuddyModels(false);
+  return cache.ids.map((id) => ({
+    id,
+    label: CODEBUDDY_MODEL_LABELS[id] ?? id,
+    note: id === "deepseek-v4.1-flash" ? "快、省额度，日常推荐" : cache.source ? `CLI 支持 · ${cache.source}` : "",
+    ...(id === "deepseek-v4.1-flash" ? { tags: ["推荐"] } : {}),
+  }));
+}
+
 function codebuddyModels() {
+  const official = codebuddyOfficialModels();
   const custom = codebuddyCustomModels();
-  const known = new Set(CODEBUDDY_MODELS.map((item) => item.id));
-  return [...CODEBUDDY_MODELS, ...custom.filter((item) => !known.has(item.id))];
+  const known = new Set(official.map((item) => item.id));
+  return [...official, ...custom.filter((item) => !known.has(item.id))];
 }
 
 // 自定义模型的 ACP id 本来就带前缀，保持原样。
@@ -2697,27 +2949,70 @@ function codebuddyModelId(model) {
   return String(model ?? "").trim();
 }
 
+// Codex 的模型清单路径不是写死的 ~/.codex/models.json —— 它由 config.toml 里的
+// model_catalog_json 指定（用户可以用 CODEX_HOME 或这个字段把清单放到别处）。
+// 以前这里硬编码路径 + 读失败就返回 3 条编造的模型，等于把"没读到"伪装成"有模型"。
+// 现在按 Codex 自己的配置找文件，找不到就如实说明原因，绝不编。
+function codexHomeDir() {
+  const envHome = String(process.env.CODEX_HOME ?? "").trim();
+  if (envHome) return envHome;
+  return NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codex");
+}
+
+// 从 config.toml 里抠出 model_catalog_json（只做最小解析，不引入 toml 依赖）。
+function codexCatalogPathFromConfig(homeDir) {
+  const configFile = NodePath.join(homeDir, "config.toml");
+  try {
+    const text = NodeFs.readFileSync(configFile, "utf8");
+    const matched = text.match(/^\s*model_catalog_json\s*=\s*["']([^"']+)["']/m);
+    if (matched?.[1]) return { path: matched[1], reason: "" };
+    return { path: "", reason: `config.toml 里没有 model_catalog_json 字段` };
+  } catch (error) {
+    return { path: "", reason: `读不到 ${configFile}：${error?.code === "ENOENT" ? "文件不存在" : error?.message}` };
+  }
+}
+
 function codexModelCatalog() {
-  const file = NodePath.join(process.env.USERPROFILE || process.env.HOME || "", ".codex", "models.json");
+  const homeDir = codexHomeDir();
+  if (!homeDir) {
+    return { models: [], reason: "找不到用户目录（USERPROFILE/HOME 都为空），无法定位 Codex 配置" };
+  }
+  const fromConfig = codexCatalogPathFromConfig(homeDir);
+  const candidates = [];
+  if (fromConfig.path) candidates.push(fromConfig.path);
+  // config 没写时按 Codex 的默认位置兜底，两者都存在就优先用 config 指的。
+  candidates.push(NodePath.join(homeDir, "models.json"));
+  const file = candidates.find((item) => {
+    try {
+      return NodeFs.statSync(item).isFile();
+    } catch {
+      return false;
+    }
+  });
+  if (!file) {
+    return {
+      models: [],
+      reason: fromConfig.reason || `没有模型清单文件：${NodePath.join(homeDir, "models.json")}`,
+    };
+  }
   try {
     const raw = JSON.parse(NodeFs.readFileSync(file, "utf8"));
-    const list = (raw.models ?? [])
+    const entries = Array.isArray(raw) ? raw : Array.isArray(raw?.models) ? raw.models : [];
+    const list = entries
       .map((model) => ({
-        id: model.slug,
-        label: model.display_name ?? model.slug,
-        note: String(model.description ?? "").slice(0, 80),
-        context: model.context_window,
+        id: String(model?.slug ?? model?.id ?? "").trim(),
+        label: String(model?.display_name ?? model?.name ?? model?.slug ?? "").trim(),
+        note: String(model?.description ?? "").slice(0, 80),
+        context: model?.context_window,
       }))
       .filter((model) => model.id);
-    if (list.length) return list;
-  } catch {
-    /* 没有本机清单时给一份保守的 */
+    if (!list.length) {
+      return { models: [], reason: `${file} 里没有可用的模型条目（需要 slug 字段）` };
+    }
+    return { models: list, reason: "" };
+  } catch (error) {
+    return { models: [], reason: `${file} 解析失败：${error?.message ?? error}` };
   }
-  return [
-    { id: "gpt-5.6-sol", label: "GPT-5.6 Sol", note: "代码见长" },
-    { id: "gpt-6-astra", label: "GPT-6 Astra", note: "通用能力" },
-    { id: "deepseek-v4-pro", label: "DeepSeek V4 Pro", note: "来自本机 Codex 配置" },
-  ];
 }
 
 function modelCatalogFor(instanceId) {
@@ -2725,7 +3020,7 @@ function modelCatalogFor(instanceId) {
   if (custom) return customCatalog(custom);
   const kind = providerKind(instanceId);
   if (kind === "codebuddy") return codebuddyModels();
-  if (kind === "codex") return codexModelCatalog();
+  if (kind === "codex") return codexModelCatalog().models;
   return null;
 }
 
@@ -2734,7 +3029,7 @@ function defaultModelFor(instanceId) {
   if (custom) return custom.model;
   const kind = providerKind(instanceId);
   if (kind === "codebuddy") return db.models?.codebuddy ?? DEFAULT_MODEL;
-  if (kind === "codex") return db.models?.codex ?? codexModelCatalog()[0]?.id ?? null;
+  if (kind === "codex") return db.models?.codex ?? codexModelCatalog().models[0]?.id ?? null;
   return db.models?.[instanceId] ?? null;
 }
 
@@ -2800,13 +3095,19 @@ function knownProviderIds() {
 
 function modelSettingsPayload() {
   return {
-    providers: knownProviderIds().map((instanceId) => ({
-      instanceId,
-      label: providerLabel(instanceId),
-      kind: providerKind(instanceId),
-      models: modelCatalogFor(instanceId) ?? [],
-      current: defaultModelFor(instanceId),
-    })),
+    providers: knownProviderIds().map((instanceId) => {
+      // 为什么这个助手的清单是空的：把检测到的真实原因带出去，前端直接显示，
+      // 不再用「跟随默认」这种含糊说法盖过去。
+      const reason = providerKind(instanceId) === "codex" ? codexModelCatalog().reason : "";
+      return {
+        instanceId,
+        label: providerLabel(instanceId),
+        kind: providerKind(instanceId),
+        models: modelCatalogFor(instanceId) ?? [],
+        current: defaultModelFor(instanceId),
+        reason,
+      };
+    }),
     agents: (db.agents ?? []).map((agent) => ({
       id: agent.id,
       name: agent.name,
@@ -2998,14 +3299,18 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
         if (message.method === "session/request_permission") {
           const requestId = message.id;
           // 职责分开：writePermission 只管写回协议；answerPermission 只管接用户点选。
-          // 之前两者共用一个 resolvePermission，互相覆盖，导致助手收不到回答。
+          // 注意：writePermission 写完**不能**顺带把 answerPermission 清掉。
+          // onPermission 一返回就会立刻调 writePermission（见下面这行 then），
+          // 如果这里清空，用户过几秒再点「Always Allow」时就没有入口了，
+          // 结果是 UI 显示「已拍板」、助手却一直等——这正是之前卡住的原因。
           client.writePermission = (outcome) => {
             child.stdin.write(
               `${JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { outcome } })}\n`,
             );
             client.writePermission = null;
-            client.onPermission = null;
-            client.answerPermission = null;
+            // 不能在这里清掉 onPermission：一轮里 CodeBuddy 可能连续发多个权限请求
+            // （第一条命令没找到 node，它马上又试第二条）。清掉之后第二个请求找不到处理函数，
+            // 会被当成 cancelled 立刻回给 CLI，整轮直接中止——表现就是用户点了允许，助手却停了。
           };
           void Promise.resolve(client.onPermission?.(message.params)).then((outcome) => {
             client.writePermission?.(outcome ?? { outcome: "cancelled" });
@@ -3399,6 +3704,37 @@ function commandExists(cmd) {
   }
 }
 
+// Trae CLI 的「安装」和「能用」是两件事：ACP 服务不需要登录就能起来，
+// 但模型清单和实际调用都挂在企业版旗舰版席位下。
+// 这里问它自己一句 `traecli login status`，输出 Not logged in 就是没凭证。
+// 结果缓存 5 分钟——每次扫描都拉一个进程太贵。
+let traeLoginCache = { at: 0, loggedIn: false, reason: "" };
+function traeLoginState(force = false) {
+  if (!force && now() - traeLoginCache.at < 5 * 60_000) return traeLoginCache;
+  if (!commandExists("traecli")) {
+    return { at: now(), loggedIn: false, reason: "没找到 traecli 命令" };
+  }
+  try {
+    const result = NodeChildProcess.spawnSync("traecli", ["login", "status"], {
+      timeout: 15_000,
+      windowsHide: true,
+      encoding: "utf8",
+      shell: true,
+    });
+    const text = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
+    // 注意它退出码永远是 0，只能看文本。
+    const loggedIn = /(?:Logged in|Signed in as|已登录)/i.test(text) && !/Not logged in/i.test(text);
+    traeLoginCache = {
+      at: now(),
+      loggedIn,
+      reason: loggedIn ? "" : "仅企业版旗舰版可用；当前未登录，装了也调不了模型",
+    };
+  } catch (error) {
+    traeLoginCache = { at: now(), loggedIn: false, reason: `probe 登录状态失败：${error?.message ?? error}` };
+  }
+  return traeLoginCache;
+}
+
 function runScan() {
   return new Promise((resolve) => {
     NodeChildProcess.execFile(
@@ -3417,19 +3753,33 @@ function runScan() {
             return { status: parts[0] ?? "unknown", name: parts[1] ?? line, message: parts.slice(2).join("  ") };
           })
           .filter((item) => item.name);
-        // 演示助手排在最前：不登录就能走完真协议链路，方便第一次上手。
+        // 演示助手是内置模块（不拉起任何 CLI），单独标注成「演示」，
+        // 让它和真实检测到的本机助手一眼可分，而不是混在里面冒充。
         const merged = new Map();
         merged.set("Arrow 演示助手", {
-          status: "configured",
+          status: "demo",
           name: "Arrow 演示助手",
-          message: "不用登录，先试试真助手怎么干活",
+          message: "内置演示，不调用本机 CLI",
           instanceId: "demo",
+          builtin: true,
         });
-        if (NodeFs.existsSync(NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js"))) {
+        // Codex 需要两样东西：本体的 codex 命令 + ACP 适配器。
+        // 只查适配器会把「装了适配器但没装 Codex」误判成可用，选中后必然失败。
+        const codexAdapter = NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js");
+        const hasCodexCli = commandExists("codex");
+        const hasCodexAdapter = NodeFs.existsSync(codexAdapter);
+        if (hasCodexCli && hasCodexAdapter) {
           merged.set("Codex", {
             status: "configured",
             name: "Codex",
             message: "本机 Codex，模型按 Agent 设置切换",
+            instanceId: "codex",
+          });
+        } else if (hasCodexCli || hasCodexAdapter) {
+          merged.set("Codex", {
+            status: "needs_install",
+            name: "Codex",
+            message: hasCodexAdapter ? "缺 Codex 本体：先装 codex 命令" : "缺 ACP 适配器：codex-acp",
             instanceId: "codex",
           });
         }
@@ -3459,6 +3809,19 @@ function runScan() {
               merged.set(found.name, { ...found, ...item, instanceId: found.instanceId });
             }
             continue;
+          }
+          // Trae 的 ACP 服务谁都能起，所以探测一律是 ready；真正调模型要企业版旗舰版席位。
+          // 不核登录状态的话，下拉里会摆着一个点了必失败的「可用」项。
+          if (item.name === "Trae CLI" && item.status === "ready") {
+            const login = traeLoginState();
+            if (!login.loggedIn) {
+              merged.set(item.name, {
+                ...item,
+                status: "needs_login",
+                message: login.reason || "仅企业版旗舰版可用；装了也调不了模型",
+              });
+              continue;
+            }
           }
           merged.set(item.name, item);
         }
@@ -4670,7 +5033,11 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     // 模型跟着助手/Agent 走，不再是一个全局开关。
+    // ?refresh=1 是「重新检测」按钮来的：重探一次 CLI 的真实清单 + 现读 models.json，
+    // 别让页面拿着打开时的旧数据。
     if (pathname === "/api/settings/models" && req.method === "GET") {
+      const force = ["1", "true", "yes"].includes(String(url.searchParams.get("refresh") ?? "").toLowerCase());
+      if (force) refreshCodebuddyModels(true);
       return json(res, 200, modelSettingsPayload());
     }
 
@@ -4848,7 +5215,9 @@ const server = NodeHttp.createServer(async (req, res) => {
     }
 
     if (pathname === "/api/agents/scan" && req.method === "GET") {
-      const result = await scanAgents();
+      // refresh=1 是用户点「重新检测」：跳过缓存真扫一遍，别拿 60 秒前的旧结果糊弄。
+      const force = ["1", "true", "yes"].includes(String(url.searchParams.get("refresh") ?? "").toLowerCase());
+      const result = await scanAgents(force);
       return json(res, 200, result);
     }
 
