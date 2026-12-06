@@ -1481,16 +1481,20 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         if (target && stopReason === "cancelled") {
           target.stopped = true;
           closeRunQuestions(after, run.id);
-          const quota = /Quota exceeded|429|频率限制|使用量已超出/.test(promptError);
-          postMessage(after, {
-            channel: "collab",
-            author: "Arrow",
-            role: "system",
-            kind: "text",
-            text: quota
-              ? "这个账号今天的用量用完了（23:59 重置），可以换模型或晚点再试。"
-              : `这次没跑完：${String(promptError).slice(0, 160)}`,
-          });
+          // 用户用「自定义回话」主动中止的这轮，不再补一条「没跑完」的噪音；
+          // 他的话已经作为新任务转给助手了。
+          if (!target.redirected) {
+            const quota = /Quota exceeded|429|频率限制|使用量已超出/.test(promptError);
+            postMessage(after, {
+              channel: "collab",
+              author: "Arrow",
+              role: "system",
+              kind: "text",
+              text: quota
+                ? "这个账号今天的用量用完了（23:59 重置），可以换模型或晚点再试。"
+                : `这次没跑完：${String(promptError).slice(0, 160)}`,
+            });
+          }
         }
         save();
         broadcast();
@@ -1508,6 +1512,13 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         ...handoffMeta(options),
       });
       delete target.lines;
+      // 结果卡要排在最后一次授权/提问之后。否则用户点完选项只看到「已回传」，
+      // 真正的结论还停留在上面那张运行卡里，看起来就像「没有后续」。
+      const resultIndex = after.messages.indexOf(target);
+      if (resultIndex >= 0 && resultIndex !== after.messages.length - 1) {
+        after.messages.splice(resultIndex, 1);
+        after.messages.push(target);
+      }
       queueMicrotask(() => dispatchAgentMentions(after, target));
 
       if (plan) {
@@ -2358,7 +2369,102 @@ async function startGatewayRun(body) {
   return { record, task };
 }
 
-function applyAnswer(project, message, option) {
+function applyAnswer(project, message, option, text = "") {
+  // 自定义回话：用户不选现成选项，直接说一句。
+  if (option.id === "custom") {
+    message.answer = {
+      optionId: "custom",
+      label: text ? `自定义：${text.slice(0, 60)}` : "自定义回话",
+      by: "我",
+      at: now(),
+    };
+    save();
+    broadcast();
+    if (message.uploadPending) {
+      pendingUploads.delete(message.id);
+      postMessage(project, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: text ? `已记下你的备注：${text}。这份文件先留在工作区，没有上传。` : "这份文件先留在工作区，没有上传。",
+      });
+      return;
+    }
+    const assistant = (project.assistants ?? []).find((a) => a.name === message.author) ?? null;
+    const runMessage = message.runId ? project.messages.find((m) => m.id === message.runId) : null;
+    const client = acpSessions.get(message.sessionKey ?? runMessage?.sessionKey ?? message.instanceId);
+    if (message.acpRequestId) {
+      // ACP 权限请求只接受 optionId，没有自由文本；先取消这次操作，再把用户的话当新任务发过去。
+      if (runMessage) runMessage.redirected = true;
+      client?.writePermission?.({ outcome: "cancelled" });
+      postMessage(project, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: `已按你的回话中止这次操作，正在转给「${message.author}」。`,
+      });
+    }
+    if (!text) return;
+    postMessage(project, {
+      channel: "collab", author: "我", role: "human", kind: "text", text, seenBy: ["我"],
+    });
+    if (!assistant) return;
+    const startedAt = now();
+    const kick = () => {
+      // 等被取消的那一轮真正结束，避免撞上 busy。
+      if (client?.busy && now() - startedAt < 8000) {
+        setTimeout(kick, 300);
+        return;
+      }
+      scheduleRealReply(project.id, text, assistant, {});
+    };
+    setTimeout(kick, 300);
+    return;
+  }
+
+  // 产物上传确认：同意后才登记资产 / 上传 blob。
+  if (message.uploadPending) {
+    const pending = pendingUploads.get(message.id);
+    pendingUploads.delete(message.id);
+    message.answer = { optionId: option.id, label: option.label, by: "我", at: now() };
+    save();
+    broadcast();
+    const live = pending ? findProject(pending.projectId) : project;
+    if (!live || !pending) return;
+    if (option.id === "upload") {
+      const folder = resolveArtifactFolder(live, pending.name, pending.folder);
+      const record = addAssetRecord(live, {
+        name: pending.name, by: pending.by, size: pending.size, folder, path: pending.path,
+      });
+      if (record && blobs.mode !== "local") {
+        const ascii = pending.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
+        const abs = NodePath.join(workspaceFor(live.id), pending.path.split("/").join(NodePath.sep));
+        let buffer = null;
+        try { buffer = NodeFs.readFileSync(abs); } catch { buffer = null; }
+        if (buffer) {
+          blobs
+            .put(`${live.id}/assets/${Date.now().toString(36)}-${ascii}`, buffer, "application/octet-stream")
+            .then((stored) => {
+              record.key = stored.key;
+              record.storage = blobs.mode;
+              delete record.path;
+              save();
+              broadcast();
+            })
+            .catch((error) => console.error("助手产物上传失败：", error?.message ?? error));
+        }
+      }
+      postMessage(live, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: `已上传「${pending.name}」到资料区 · ${folder}。`,
+      });
+    } else {
+      postMessage(live, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: `「${pending.name}」留在工作区，没有放进资料区。`,
+      });
+    }
+    save();
+    broadcast();
+    return;
+  }
+
   message.answer = { optionId: option.id, label: option.label, by: "我", at: now() };
   if (message.acpRequestId && message.instanceId) {
     save();
@@ -2704,6 +2810,8 @@ const acpSessions = new Map();
 
 // 谁在干活：每个进行中的 run 一条，前端看板和「点进去看」都读这里。
 const executions = new Map();
+// 助手写出来的文件先挂在这里，等用户点「上传」才登记进资料区。
+const pendingUploads = new Map();
 
 function readProviderInstance(instanceId) {
   // 演示助手：随应用自带，走真 ACP 协议，不需要登录，用来验证整条链路。
@@ -3327,7 +3435,8 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
           child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content } })}\n`);
           continue;
         }
-        // 助手写文件：落到项目工作区，并登记到资料区让界面可见。
+        // 助手写文件：先落到工作区，再问用户要不要上传到资料区。
+        // 不在写的时候直接登记资产——用户没同意之前，资料区不该多出一份文件。
         if (message.method === "fs/write_text_file" && message.id !== undefined) {
           const file = safeWorkspacePath(client.workspaceDir, message.params?.path);
           if (process.env.DEBUG_LOGIN) console.error("[fs write]", message.params?.path, "=>", file);
@@ -3338,29 +3447,36 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
               NodeFs.writeFileSync(file, String(message.params?.content ?? ""), "utf8");
               ok = true;
               const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(workspaceRoot(), p.id)));
-              const name = String(message.params?.path ?? "").split("/").pop() ?? "新文件";
+              // Windows 下 ACP 传的是反斜杠路径，只按 "/" 切会把整条绝对路径当成文件名。
+              const name = String(message.params?.path ?? "").split(/[\\/]/).pop() || "新文件";
               if (project) {
                 const content = String(message.params?.content ?? "");
+                const relPath = NodePath.relative(workspaceFor(project.id), file).split(NodePath.sep).join("/");
                 const folder = resolveArtifactFolder(project, name, "");
-                const record = addAssetRecord(project, {
-                  name,
-                  by: "助手",
-                  size: `${content.length} 字`,
-                  folder,
-                  path: NodePath.relative(workspaceFor(project.id), file).split(NodePath.sep).join("/"),
-                });
-                if (record && blobs.mode !== "local") {
-                  const ascii = name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
-                  blobs
-                    .put(`${project.id}/assets/${Date.now().toString(36)}-${ascii}`, Buffer.from(content, "utf8"), "application/octet-stream")
-                    .then((stored) => {
-                      record.key = stored.key;
-                      record.storage = blobs.mode;
-                      delete record.path;
-                      save();
-                      broadcast();
-                    })
-                    .catch((error) => console.error("助手产物上传失败：", error?.message ?? error));
+                const by = executions.get(client.activeRunId)?.agentName ?? "助手";
+                const already = [...pendingUploads.values()].find(
+                  (item) => item.projectId === project.id && item.path === relPath,
+                );
+                if (!already) {
+                  const question = postMessage(project, {
+                    channel: "collab", author: by, role: "assistant", kind: "question",
+                    title: "要上传到资料区吗",
+                    text: `「${name}」已经生成。上传后会自动分类到「${folder}」，在资料区就能看到。`,
+                    consequence: "不上传的话只留在工作区，不占资料区。",
+                    options: [
+                      { id: "upload", letter: "A", label: "上传，自动分类", detail: `放进「${folder}」` },
+                      { id: "skip", letter: "B", label: "先不上传", detail: "只留在工作区" },
+                    ],
+                    reason: "", answer: null,
+                    runId: client.activeRunId ?? null,
+                    instanceId: client.id,
+                    sessionKey: cacheKey,
+                    uploadPending: true,
+                  });
+                  pendingUploads.set(question.id, {
+                    projectId: project.id, path: relPath, name, by,
+                    size: `${content.length} 字`, folder,
+                  });
                 }
                 save();
                 broadcast();
@@ -4739,9 +4855,12 @@ const server = NodeHttp.createServer(async (req, res) => {
         const message = project.messages.find((m) => m.id === body.messageId);
         if (!message || message.kind !== "question") return json(res, 404, { error: "没找到这个问题" });
         if (message.answer) return json(res, 409, { error: "这个问题已经回答过了" });
+        const text = String(body.text ?? "").trim();
         const option = (message.options ?? []).find((o) => o.id === body.optionId);
-        if (!option) return json(res, 400, { error: "没有这个选项" });
-        applyAnswer(project, message, option);
+        if (!option && !(body.optionId === "custom" && text)) {
+          return json(res, 400, { error: "没有这个选项" });
+        }
+        applyAnswer(project, message, option ?? { id: "custom", label: "自定义回话" }, text);
         return json(res, 200, { ok: true });
       }
 

@@ -441,6 +441,12 @@ function askCard(message) {
         </details>` : ""}
       ${message.consequence ? `<p class="ask-cons">${esc(message.consequence)}</p>` : ""}
       ${answered ? "" : `<div class="opts">${options}</div>`}
+      ${answered ? "" : `
+        <details class="ask-custom">
+          <summary>自定义回话</summary>
+          <textarea id="custom-${message.id}" rows="2" placeholder="直接说你想让它怎么做，比如「别改文件，只给我命令」"></textarea>
+          <button class="btn btn-ghost btn-sm" data-action="custom-send" data-message="${message.id}">发送自定义回话</button>
+        </details>`}
       ${answered ? "" : message.reason ? `<p class="reason">分析理由：${esc(message.reason.replace(/^推荐\s*[A-Z]：/, ""))}</p>` : ""}
       ${
         answered
@@ -450,7 +456,7 @@ function askCard(message) {
           : `
             <p class="decide">${pickedOption ? `按 ${esc(pickedOption.letter)} 回复助手` : "先在上面选一个"}</p>
             <button class="btn btn-dark" data-action="confirm" data-message="${message.id}" data-option="${picked ?? ""}" ${canConfirm ? "" : "disabled"}>就按这个</button>
-            <p class="hint">${isPermission ? "这是助手在等你授权，必须选一个选项才能继续。" : "也可以直接在下面回一句，比如「选 B」。"}</p>`
+            <p class="hint">${isPermission ? "选一个选项，或在下面「自定义回话」里告诉它该怎么做（会中止这次操作并按你的话重发）。" : "也可以直接在下面回一句，比如「选 B」，或用「自定义回话」。"}</p>`
       }
     </div>`;
 }
@@ -1715,17 +1721,19 @@ async function createProject() {
   }
 }
 
-async function answer(messageId, optionId) {
+async function answer(messageId, optionId, text = "") {
   const p = project();
   if (!p || !optionId) return toast("先点一个选项");
+  const trimmed = String(text ?? "").trim();
+  if (optionId === "custom" && !trimmed) return toast("先写一句再发");
   // ACP 权限请求一旦发出去就是「选了某项」，空值会被助手当成拒绝，所以这里硬挡一道。
   const target = (p.messages ?? []).find((m) => m.id === messageId);
-  if (target?.acpRequestId && !target.options?.some((o) => o.id === optionId)) {
+  if (optionId !== "custom" && target?.acpRequestId && !target.options?.some((o) => o.id === optionId)) {
     return toast("先在上面选一个选项，再点「就按这个」");
   }
   state.stickBottom = true;
   try {
-    await api(`/api/projects/${p.id}/answers`, { method: "POST", body: { messageId, optionId } });
+    await api(`/api/projects/${p.id}/answers`, { method: "POST", body: { messageId, optionId, text: trimmed } });
     delete state.picks[messageId];
     await loadState();
   } catch (error) {
@@ -3414,6 +3422,11 @@ document.addEventListener("click", async (event) => {
   }
 
   if (action === "confirm") return answer(target.dataset.message, target.dataset.option);
+  if (action === "custom-send") {
+    const messageId = target.dataset.message;
+    const box = document.getElementById(`custom-${messageId}`);
+    return answer(messageId, "custom", box?.value ?? "");
+  }
   if (action === "stop") return messageAction("stop", target.dataset.message);
   if (action === "revert") return messageAction("revert", target.dataset.message);
   if (action === "member-progress") {
