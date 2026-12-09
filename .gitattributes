@@ -1,0 +1,20 @@
+# 统一换行：仓库里统一存 LF，Windows 启动脚本保留 CRLF。
+# 之前没有这个文件，core.autocrlf=true 的机器上几乎每个文件都显示成「已修改」。
+* text=auto eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+# 二进制：不要做换行转换，也不要尝试生成文本 diff。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.asar binary
+*.dat binary
+*.pak binary
+*.woff binary
+*.woff2 binary

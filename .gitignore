@@ -28,6 +28,12 @@ git/t3code.git/
 # 会话记忆（本地保留，不入版本库）
 .workbuddy/
 
+# 打包产物：安装包和解包目录本地重新生成，不进版本库
+desktop/release/
+
+# 临时试验数据
+.tmp/
+
 # 系统文件
 Thumbs.db
 .DS_Store
