@@ -1,0 +1,279 @@
+// 服务端接口回归：diff / 检查点 / 用量 / 续跑。
+// 只在系统临时目录起一个临时服务，不碰 app/data 与真实工作区。
+//
+// 单独跑：node app/tools/api-tests.mjs
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const ROOT = path.resolve(import.meta.dirname, "..", "..");
+const ENTRY = path.join(ROOT, "app", "server.mjs");
+
+let failed = 0;
+const check = (name, ok, detail = "") => {
+  console.log(`  ${ok ? "ok  " : "FAIL"} ${name}${ok || !detail ? "" : ` —— ${detail}`}`);
+  if (!ok) failed += 1;
+};
+
+function freePort() {
+  return new Promise((resolve, reject) => {
+    const tester = net.createServer();
+    tester.once("error", reject);
+    tester.listen(0, "127.0.0.1", () => {
+      const { port } = tester.address();
+      tester.close(() => resolve(port));
+    });
+  });
+}
+
+function makeStub(dir) {
+  const file = path.join(dir, "stub-codex.cjs");
+  fs.writeFileSync(
+    file,
+    `const fs=require("node:fs");const path=require("node:path");
+const emit=(o)=>process.stdout.write(JSON.stringify(o)+"\\n");
+emit({type:"thread.started",thread_id:"t_stub"});
+emit({type:"item.completed",item:{type:"reasoning",text:"先看看资料再动手。"}});
+fs.writeFileSync(path.join(process.cwd(),"汇总.md"),"# 汇总\\n\\n读完了。\\n","utf8");
+emit({type:"item.completed",item:{type:"command_execution",command:"cat 项目说明.txt",aggregated_output:"hi",exit_code:0,status:"completed"}});
+emit({type:"item.completed",item:{type:"file_change",changes:[{path:"汇总.md"}],status:"completed"}});
+emit({type:"item.completed",item:{type:"agent_message",text:"读完了，已经整理成 汇总.md。"}});
+emit({type:"turn.completed"});
+`,
+    "utf8",
+  );
+  return file;
+}
+
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "arrow-api-test-"));
+const DATA = path.join(sandbox, "data");
+fs.mkdirSync(DATA, { recursive: true });
+const STUB = makeStub(sandbox);
+
+let BASE = "";
+let cookie = "";
+
+function startServer(port) {
+  return spawn(process.execPath, [ENTRY], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      DATA_DIR: DATA,
+      HOST_MODE: "local",
+      STORE_BACKEND: "file",
+      SUPABASE_URL: "",
+      SUPABASE_SERVICE_KEY: "",
+      CODEX_CLI: STUB,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+async function ready() {
+  for (let i = 0; i < 80; i += 1) {
+    try {
+      if ((await fetch(`${BASE}/api/state`)).ok) return;
+    } catch {
+      /* 等启动 */
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  throw new Error("服务没起来");
+}
+
+async function call(pathname, init = {}) {
+  const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(cookie ? { Cookie: cookie } : {}) };
+  const res = await fetch(BASE + pathname, { ...init, headers });
+  const set = res.headers.getSetCookie?.() ?? [];
+  if (set.length) cookie = set.map((item) => item.split(";")[0]).join("; ");
+  return { status: res.status, body: await res.json().catch(() => ({})) };
+}
+
+async function stop(child) {
+  child.kill();
+  await new Promise((r) => setTimeout(r, 700));
+}
+
+async function waitPersisted(predicate) {
+  const file = path.join(DATA, "db.json");
+  for (let i = 0; i < 50; i += 1) {
+    try {
+      if (predicate(JSON.parse(fs.readFileSync(file, "utf8")))) return true;
+    } catch {
+      /* 正在写 */
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+  return false;
+}
+
+const port = await freePort();
+BASE = `http://127.0.0.1:${port}`;
+let child = startServer(port);
+
+try {
+  // ---------- 一、单实例：diff / 检查点 / 用量 ----------
+  await ready();
+  await call("/api/auth/register", {
+    method: "POST",
+    body: JSON.stringify({ email: "api@test.local", password: "123456", name: "回归" }),
+  });
+  const created = await call("/api/projects", { method: "POST", body: JSON.stringify({ sentence: "接口回归" }) });
+  const projectId = created.body.project.id;
+  check("建项目", Boolean(projectId), JSON.stringify(created.body).slice(0, 120));
+
+  const ws = path.join(DATA, "workspaces", projectId);
+  // 触发建工作区与 git 初始化
+  const firstCp = await call(`/api/projects/${projectId}/checkpoints`, { method: "POST", body: JSON.stringify({ label: "基线" }) });
+  check("打检查点", firstCp.status === 201 && Boolean(firstCp.body.checkpoint?.sha), JSON.stringify(firstCp.body).slice(0, 140));
+  check("工作区自有 git", fs.existsSync(path.join(ws, ".git")));
+
+  // 先把 a.txt 写进去并打点，这样它才算检查点里的文件，改动它才会被判成冲突。
+  fs.writeFileSync(path.join(ws, "a.txt"), "第一版\n", "utf8");
+  const baseCp = await call(`/api/projects/${projectId}/checkpoints`, { method: "POST", body: JSON.stringify({ label: "基线" }) });
+  check("基线检查点带 label 与快照", baseCp.body.checkpoint?.label === "基线" && Boolean(baseCp.body.checkpoint?.sha), JSON.stringify(baseCp.body.checkpoint ?? null).slice(0, 120));
+
+  fs.writeFileSync(path.join(ws, "b.txt"), "新增\n", "utf8");
+  const workingDiff = await call(`/api/projects/${projectId}/diff?scope=working`);
+  const diffPaths = (workingDiff.body.files ?? []).map((f) => f.path);
+  check("工作区 diff 含未跟踪文件", diffPaths.includes("a.txt") && diffPaths.includes("b.txt"), diffPaths.join(","));
+
+  fs.writeFileSync(path.join(ws, "a.txt"), "第二版\n", "utf8");
+  const blocked = await call(`/api/projects/${projectId}/checkpoints/${baseCp.body.checkpoint.id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  check("冲突时拒回滚", blocked.status === 409 && (blocked.body.conflict ?? []).includes("a.txt"), JSON.stringify(blocked.body).slice(0, 140));
+
+  const forced = await call(`/api/projects/${projectId}/checkpoints/${baseCp.body.checkpoint.id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ force: true }),
+  });
+  check("强制回滚成功", forced.status === 200 && forced.body.ok === true, JSON.stringify(forced.body).slice(0, 140));
+  check("文件内容回到快照", fs.readFileSync(path.join(ws, "a.txt"), "utf8") === "第一版\n", fs.readFileSync(path.join(ws, "a.txt"), "utf8"));
+  check("后来新增的文件被清掉", !fs.existsSync(path.join(ws, "b.txt")));
+
+  const listCp = await call(`/api/projects/${projectId}/checkpoints`);
+  check("检查点列表带 restorable", typeof listCp.body.checkpoints?.[0]?.restorable === "boolean", JSON.stringify(listCp.body.checkpoints?.[0] ?? null).slice(0, 120));
+
+  const usageAll = await call("/api/usage");
+  check("用量总览可用", usageAll.status === 200 && typeof usageAll.body.total?.turns === "number", JSON.stringify(usageAll.body.total));
+  const usageProject = await call(`/api/projects/${projectId}/usage`);
+  check("单项目用量带名字", usageProject.body.projectName === created.body.project.name, String(usageProject.body.projectName));
+  const usageText = await call("/api/usage?format=text");
+  check("用量文本报告", String(usageText.body.report ?? "").includes("用量与成本统计"), String(usageText.body.report ?? "").slice(0, 40));
+
+  // 续跑的错误分支
+  const resumeMissing = await call(`/api/projects/${projectId}/runs/m_nope/resume`, { method: "POST" });
+  check("续跑不存在的运行卡 404", resumeMissing.status === 404, String(resumeMissing.status));
+
+  // ---------- 二、重启后续跑 ----------
+  await waitPersisted((db) => (db.projects ?? []).some((p) => p.id === projectId));
+  await stop(child);
+
+  const dbFile = path.join(DATA, "db.json");
+  const db = JSON.parse(fs.readFileSync(dbFile, "utf8"));
+  const project = db.projects.find((item) => item.id === projectId);
+  project.assistants.push({ id: "a_reg", name: "测试助手", role: "协作助手", owner: "我", color: "#1c1c20", status: "ready", instanceId: "codex" });
+  project.messages.push({
+    id: "m_interrupted",
+    channel: "collab",
+    author: "测试助手",
+    role: "assistant",
+    kind: "run",
+    title: "让测试助手处理：把资料过一遍",
+    prompt: "把资料过一遍",
+    lines: ["接收任务"],
+    stopped: true,
+    interrupted: true,
+    stopReason: "服务重启，本轮中断",
+    instanceId: "codex",
+    agentId: "a_reg",
+    at: Date.now(),
+  });
+  fs.writeFileSync(dbFile, JSON.stringify(db, null, 2), "utf8");
+
+  child = startServer(port);
+  await ready();
+  await call("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "api@test.local", password: "123456" }),
+  });
+
+  const resumed = await call(`/api/projects/${projectId}/runs/m_interrupted/resume`, { method: "POST" });
+  check("续跑返回 202", resumed.status === 202 && resumed.body.ok === true, JSON.stringify(resumed.body).slice(0, 140));
+
+  let resultCard = null;
+  for (let i = 0; i < 100; i += 1) {
+    const state = await call("/api/state");
+    const p = state.body.projects.find((item) => item.id === projectId);
+    resultCard = (p?.messages ?? []).find((m) => m.kind === "result");
+    if (resultCard) break;
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  check("续跑真的跑出一轮结果", Boolean(resultCard), "没有结果卡");
+  check("续跑结果带过程记录", (resultCard?.activities ?? []).length >= 1, JSON.stringify(resultCard?.activities ?? []).slice(0, 120));
+  check("续跑结果带思考留痕", (resultCard?.activities ?? []).some((item) => item.kind === "reasoning"), JSON.stringify(resultCard?.activities ?? []).slice(0, 160));
+
+  // 按 Agent 看工作进程：跨轮聚合 + 改文件清单
+  const process = await call(`/api/projects/${projectId}/agents/a_reg/process`);
+  check(
+    "Agent 工作进程可用",
+    process.status === 200 && (process.body.runs ?? []).length >= 1 && typeof process.body.totals?.commands === "number",
+    JSON.stringify(process.body).slice(0, 160),
+  );
+  check("工作进程带改文件清单", (process.body.runs ?? []).some((run) => (run.files ?? []).length > 0), JSON.stringify(process.body.runs?.[0]?.files ?? []).slice(0, 120));
+  const byName = await call(`/api/projects/${projectId}/agents/${encodeURIComponent("测试助手")}/process`);
+  check("按名字也能查工作进程", byName.status === 200, String(byName.status));
+  const noAgent = await call(`/api/projects/${projectId}/agents/a_nobody/process`);
+  check("不存在的 Agent 404", noAgent.status === 404, String(noAgent.status));
+
+  const again = await call(`/api/projects/${projectId}/runs/m_interrupted/resume`, { method: "POST" });
+  check("同一轮不能重复续跑", again.status === 409, String(again.status));
+
+  // ---------- 三、超时 / 只说了打算没动手也允许续跑 ----------
+  await stop(child);
+  const db2 = JSON.parse(fs.readFileSync(dbFile, "utf8"));
+  const project2 = db2.projects.find((item) => item.id === projectId);
+  project2.messages.push(
+    {
+      id: "m_timedout", channel: "collab", author: "测试助手", role: "assistant", kind: "result",
+      title: "测试助手这次没跑完（超时）", prompt: "把资料过一遍", text: "没跑完",
+      timedOut: true, instanceId: "codex", agentId: "a_reg", at: Date.now(),
+    },
+    {
+      id: "m_incomplete", channel: "collab", author: "测试助手", role: "assistant", kind: "result",
+      title: "测试助手只说了打算，没动手", prompt: "把资料过一遍", text: "我先看看资料",
+      incomplete: true, instanceId: "codex", agentId: "a_reg", at: Date.now(),
+    },
+  );
+  fs.writeFileSync(dbFile, JSON.stringify(db2, null, 2), "utf8");
+
+  child = startServer(port);
+  await ready();
+  await call("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "api@test.local", password: "123456" }),
+  });
+
+  const timeoutResume = await call(`/api/projects/${projectId}/runs/m_timedout/resume`, { method: "POST" });
+  check("超时的一轮也能续跑 202", timeoutResume.status === 202 && timeoutResume.body.ok === true, JSON.stringify(timeoutResume.body).slice(0, 140));
+  const incompleteResume = await call(`/api/projects/${projectId}/runs/m_incomplete/resume`, { method: "POST" });
+  check("只说了打算也能续跑 202", incompleteResume.status === 202 && incompleteResume.body.ok === true, JSON.stringify(incompleteResume.body).slice(0, 140));
+} catch (error) {
+  console.error(error);
+  failed += 1;
+} finally {
+  await stop(child);
+  try {
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  } catch {
+    /* 临时目录删不掉不影响结果 */
+  }
+}
+
+console.log(failed ? `\n${failed} 项没通过` : "\n全部通过");
+process.exit(failed ? 1 : 0);

@@ -1,0 +1,25 @@
+// 一键跑完所有不需要外部 Agent 的回归：
+//   node app/tools/run-tests.mjs
+import { spawnSync } from "node:child_process";
+import * as path from "node:path";
+
+const ROOT = path.resolve(import.meta.dirname, "..", "..");
+const SUITES = [
+  ["diff 解析", "app/tools/diff-parse-test.mjs"],
+  ["基础模块（配置 / 身份 / 工作区 git）", "app/tools/modules-test.mjs"],
+  ["用量统计", "app/tools/usage-test.mjs"],
+  ["接口回归（diff / 检查点 / 用量 / 续跑）", "app/tools/api-tests.mjs"],
+];
+
+let failed = 0;
+for (const [label, file] of SUITES) {
+  console.log(`\n=== ${label} · ${file} ===`);
+  const result = spawnSync(process.execPath, [path.join(ROOT, file)], { cwd: ROOT, stdio: "inherit" });
+  if (result.status !== 0) {
+    failed += 1;
+    console.log(`\n[失败] ${label}`);
+  }
+}
+
+console.log(failed ? `\n${failed} 套失败` : "\n全部通过");
+process.exit(failed ? 1 : 0);
