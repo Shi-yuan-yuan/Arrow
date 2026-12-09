@@ -140,6 +140,13 @@ async function handlePrompt(id, params) {
   if (await wait(180)) return finish(id, "cancelled");
   say("这一步做完了，你可以在资料区和步骤里看到结果。\n");
 
+  // 按 ACP 报一次上下文用量，让 Arrow 的卡片能显示这一轮占了多少。
+  send({
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId, update: { sessionUpdate: "usage_update", used: 1280 + promptCount * 120, size: 131072 } },
+  });
+
   finish(id, "end_turn");
 }
 

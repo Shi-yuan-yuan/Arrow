@@ -8,10 +8,11 @@ import * as NodeOs from "node:os";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 import { randomUUID, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire as NodeCreateRequire } from "node:module";
 import { mountRemoteAgents } from "./remote-agents.mjs";
-import { createStore } from "./storage.mjs";
+import { parseUnifiedDiff, parseUntracked, syntheticFile, diffSummary } from "./diff.mjs";
+import { createStore, flushWrites } from "./storage.mjs";
 import { createBlobs } from "./blob-storage.mjs";
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
@@ -56,8 +57,6 @@ const DEFAULT_HOST_MODE =
   (!process.env.HOST_MODE && (process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true" || CLOUD_STORAGE))
     ? "cloud"
     : "local";
-// 产品模式：AUTH_REQUIRED=1 时强制登录；否则跟随当前主机模式。
-const FORCE_AUTH = process.env.AUTH_REQUIRED === "1" || process.env.AUTH_REQUIRED === "true";
 // 运行时切换写在实例自己的数据目录里，不会串到另一台机器/另一个部署。
 const HOST_MODE_FILE = NodePath.join(DATA_DIR, "host-mode.json");
 let hostMode = (() => {
@@ -69,7 +68,8 @@ let hostMode = (() => {
   }
   return DEFAULT_HOST_MODE;
 })();
-const authRequired = () => hostMode === "cloud" || FORCE_AUTH;
+// 本地和云端都要求先登录/注册：打开应用先认人，不再有「本机默认是我」的免登录入口。
+const authRequired = () => true;
 // 默认监听全部网卡：同一个工作区可被局域网里的其他机器打开（跨机协同）。
 const HOST = process.env.HOST ?? "0.0.0.0";
 const MACHINE = (process.env.TZ_MACHINE ?? NodeOs.hostname() ?? "本机").slice(0, 24);
@@ -90,7 +90,7 @@ const now = () => Date.now();
 const uid = (prefix) => `${prefix}_${randomUUID().slice(0, 8)}`;
 const minutesAgo = (m) => now() - m * 60_000;
 
-const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules"];
+const CONFIG_SECTIONS = ["instructions", "connectors", "experts", "skills", "schedules", "mcp"];
 
 // CodeBuddy 的官方模型清单不在这里写死：运行时从 `codebuddy --help` 里解析（见 codebuddyOfficialModels）。
 // 手抄清单出过严重事故——混进过 gpt-6-astra、gemini-3.5-flash 这类 CLI 根本不认的 id，
@@ -128,42 +128,6 @@ function defaultConfig(projectId) {
   return normalizeConfig(CONFIG_TEMPLATES[projectId] ?? {});
 }
 
-// 全局 Agent 档案：先在设置里配好身份和能力，项目里再直接调用。
-function defaultAgents() {
-  return [
-    {
-      id: "ag_dian",
-      name: "小淀",
-      role: "资料负责人",
-      capability: "读资料、列缺口、出提纲",
-      instanceId: "demo",
-      color: "#1c1c20",
-      primary: true,
-      status: "ready",
-    },
-    {
-      id: "ag_zhou",
-      name: "小舟",
-      role: "写作负责人",
-      capability: "把结论写成报告初稿",
-      instanceId: "demo",
-      color: "#6b5a45",
-      primary: false,
-      status: "ready",
-    },
-    {
-      id: "ag_cb",
-      name: "CodeBuddy",
-      role: "编码负责人",
-      capability: "写代码、改 bug、跑测试",
-      instanceId: "codebuddy",
-      color: "#3f5a48",
-      primary: false,
-      status: "ready",
-    },
-  ];
-}
-
 // 团队助手是平台级的：只在团队群里被 @ 时出面，不进协作群的派活列表。
 const TEAM_ASSISTANT = {
   id: "ag_team",
@@ -194,9 +158,9 @@ function mentionUnread(project, name) {
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 6,
+    version: 9,
     accounts: [],
-    agents: defaultAgents(),
+    agents: [],
     llm: { model: DEFAULT_MODEL },
     models: { codebuddy: DEFAULT_MODEL },
     customModels: [],
@@ -206,138 +170,7 @@ function seed() {
     net: { code: pairCode(), machine: MACHINE, at: Date.now() },
     people: [{ ...me, at: Date.now(), machine: MACHINE }],
     acpSessions: {},
-    projects: [
-      {
-        id: "p_water",
-        name: "白洋淀水草治理调研",
-        goal: "月底前交出一份能上评审会的调研报告",
-        createdAt: minutesAgo(60 * 26),
-        askBeforeRun: true,
-        config: defaultConfig("p_water"),
-        members: [
-          { id: "u_me", name: "我", role: "组长", color: "#1c1c20" },
-          { id: "u_chen", name: "陈老师", role: "指导", color: "#6b5a45" },
-          { id: "u_zhao", name: "小赵", role: "成员", color: "#4b5a6b" },
-        ],
-        assistants: [
-          { id: "a_dian", name: "小淀", role: "资料助手", owner: "我", color: "#1c1c20", status: "ready", note: "在整理淀区资料" },
-          { id: "a_zhou", name: "小舟", role: "写作助手", owner: "陈老师", color: "#6b5a45", status: "idle", note: "等资料齐了再动笔" },
-        ],
-        flow: "asked",
-        announcements: [
-          {
-            id: "an_water_1",
-            author: "我",
-            title: "周四晚 8 点前交数据口径",
-            text: "这周四晚 8 点前，把各自手上的数据口径发到群里。评审最认数字来源，先把这块对齐，报告骨架再往下写。",
-            at: minutesAgo(300),
-            readBy: ["我", "陈老师"],
-          },
-          {
-            id: "an_water_2",
-            author: "陈老师",
-            title: "访谈记录统一放资料区",
-            text: "访谈记录不要私发，统一放到资料区，方便助手一起读。文件名按「日期—对象—记录人」来。",
-            at: minutesAgo(180),
-            readBy: ["陈老师"],
-          },
-        ],
-        plan: [
-          { id: "pl_water_1", title: "把三年水质数据核一遍", owner: "我", state: "done", at: minutesAgo(260) },
-          { id: "pl_water_2", title: "读完 6 份访谈记录", owner: "我", state: "running", at: minutesAgo(120) },
-          { id: "pl_water_3", title: "列出报告提纲的四个一级标题", owner: "我", state: "todo", at: minutesAgo(60) },
-          { id: "pl_water_4", title: "约陈老师对一次评审要点", owner: "小赵", state: "running", at: minutesAgo(90) },
-        ],
-        tasks: [
-          {
-            id: uid("t"), title: "汇总近三年淀区水质数据", owner: "小淀", state: "done", at: minutesAgo(200),
-            due: "本周三", source: "协作群", kind: "agent",
-            note: "三年数据已拉成一张趋势表，缺 2024 年 3 月和 7 月两个值，已标出待补。",
-          },
-          {
-            id: uid("t"), title: "整理 6 份现场访谈记录", owner: "小赵", state: "done", at: minutesAgo(150),
-            due: "本周三", source: "公告", kind: "human",
-            note: "6 份全部拆成「问题—原因—建议」。一线最集中的一条是夏季打捞人力不够。",
-          },
-          {
-            id: uid("t"), title: "确认报告评审要点", owner: "陈老师", state: "running", at: minutesAgo(80),
-            due: "本周四", source: "我派的", kind: "human",
-            note: "已给三条要点，还差一条，等他回复。",
-          },
-          { id: uid("t"), title: "写调研提纲", owner: "小舟", state: "todo", at: minutesAgo(40), due: "本周五", source: "协作群", kind: "agent", note: "" },
-        ],
-        files: [
-          { id: uid("f"), name: "淀区水质监测_2023-2025.xlsx", by: "陈老师", at: minutesAgo(240), size: "2.4 MB" },
-          { id: uid("f"), name: "现场访谈记录.docx", by: "小赵", at: minutesAgo(320), size: "860 KB" },
-        ],
-        messages: [
-          { id: uid("m"), channel: "team", author: "陈老师", role: "human", kind: "text", text: "这周先把水质数据汇总出来，报告骨架我来盯。", at: minutesAgo(210) },
-          { id: uid("m"), channel: "team", author: "小赵", role: "human", kind: "text", text: "访谈记录整理完了，放在资料区了。", at: minutesAgo(160) },
-          { id: uid("m"), channel: "collab", author: "我", role: "human", kind: "text", text: "小淀，帮我把现有资料过一遍，看看还缺什么。", at: minutesAgo(45) },
-          {
-            id: uid("m"), channel: "collab", author: "小淀", role: "assistant", kind: "text", at: minutesAgo(44),
-            meta: "看过 2 份资料",
-            text: "资料我过了一遍，结论如下：\n- **水质表**：2023—2025 三年数据都在，缺 2024 年 3 月、7 月两个值。\n- **访谈记录**：6 份齐全，已经拆成「问题—原因—建议」。\n- **还缺**：一份近岸水草分布图，没有它说不清打捞范围。",
-          },
-          {
-            id: uid("m"), channel: "collab", author: "小淀", role: "assistant", kind: "result", at: minutesAgo(40),
-            title: "整理 6 份现场访谈记录", minutes: "12 分钟",
-            text: "6 份访谈已拆成统一格式，问题、原因、建议分开列。",
-            files: ["访谈记录_拆分版.docx", "问题清单.xlsx"],
-          },
-          {
-            id: "m_demo_q", channel: "collab", author: "小淀", role: "assistant", kind: "question", at: minutesAgo(38),
-            title: "用哪份材料做底稿",
-            text: "两份材料都齐了，但底稿只能先选一份往下推。",
-            consequence: "你的选择会决定后面提纲、图表和结论的先后顺序。",
-            options: [
-              { id: "data", letter: "A", label: "用水质数据做底稿", detail: "先把三年数据拉成趋势表", recommend: true },
-              { id: "interview", letter: "B", label: "用访谈记录做底稿", detail: "先从一线说法里提炼问题" },
-              { id: "both", letter: "C", label: "两份做成对照", detail: "左边数据，右边现场说法" },
-            ],
-            reason: "推荐 A：评审最看数据口径，先把数字做扎实，后面的说法才有支撑。",
-            answer: null,
-          },
-        ],
-      },
-      {
-        id: "p_platform",
-        name: "协作平台内测",
-        goal: "找 5 位同学试用，收一轮真实反馈",
-        createdAt: minutesAgo(60 * 50),
-        askBeforeRun: true,
-        config: defaultConfig("p_platform"),
-        members: [
-          { id: "u_me", name: "我", role: "发起人", color: "#1c1c20" },
-          { id: "u_li", name: "李工", role: "成员", color: "#5a4b6b" },
-        ],
-        assistants: [
-          { id: "a_ce", name: "小测", role: "测试助手", owner: "我", color: "#1c1c20", status: "idle", note: "暂无任务" },
-        ],
-        flow: "new",
-        announcements: [
-          {
-            id: "an_platform_1",
-            author: "我",
-            title: "试用只记可复现的问题",
-            text: "反馈时写清操作路径和截图，说不清复现步骤的先不进清单。周五收一轮。",
-            at: minutesAgo(560),
-            readBy: [],
-          },
-        ],
-        plan: [
-          { id: "pl_platform_1", title: "写一份试用任务清单", owner: "我", state: "running", at: minutesAgo(520) },
-          { id: "pl_platform_2", title: "把反馈按模块归档", owner: "我", state: "todo", at: minutesAgo(300) },
-        ],
-        tasks: [
-          { id: uid("t"), title: "约 5 位试用同学", owner: "李工", state: "running", at: minutesAgo(600), due: "本周五", source: "我派的", kind: "human", note: "已约到 3 位，还差 2 位。" },
-        ],
-        files: [],
-        messages: [
-          { id: uid("m"), channel: "team", author: "李工", role: "human", kind: "text", text: "我先约人，约到就在群里报数。", at: minutesAgo(500) },
-        ],
-      },
-    ],
+    projects: [],
   };
 }
 
@@ -346,7 +179,7 @@ function migrateDb(raw) {
     if (!raw || typeof raw !== "object") return null;
     if (raw.version === 3 || raw.version === 2) {
       raw.version = 4;
-      raw.agents = defaultAgents();
+      raw.agents = Array.isArray(raw.agents) ? raw.agents : [];
     }
     if (raw.version === 4) {
       raw.version = 5;
@@ -398,7 +231,7 @@ function migrateDb(raw) {
     }
     if (raw.version === 5) {
       raw.acpSessions = raw.acpSessions ?? {};
-      raw.agents = Array.isArray(raw.agents) && raw.agents.length ? raw.agents : defaultAgents();
+      raw.agents = Array.isArray(raw.agents) ? raw.agents : [];
       raw.customModels = Array.isArray(raw.customModels) ? raw.customModels : [];
       raw.settings = raw.settings && typeof raw.settings === "object" ? raw.settings : { workspaceDir: null };
       raw.llm = raw.llm?.model ? raw.llm : { model: DEFAULT_MODEL };
@@ -440,8 +273,31 @@ function migrateDb(raw) {
       }
       raw.net = raw.net?.code ? raw.net : { code: pairCode(), machine: MACHINE, at: Date.now() };
       raw.people = Array.isArray(raw.people) && raw.people.length ? raw.people : [{ ...raw.me, at: Date.now(), machine: MACHINE }];
-      return raw;
+      raw.version = 7;
     }
+    if (raw.version === 7) {
+      // 清掉首启塞进去的演示项目和演示助手；真实项目与已配置的 Agent 不动。
+      const demoProjects = new Set(["p_water", "p_platform"]);
+      raw.projects = (raw.projects ?? []).filter((project) => !demoProjects.has(project.id));
+      raw.agents = (raw.agents ?? []).filter((agent) => agent.instanceId !== "demo");
+      raw.version = 8;
+    }
+    if (raw.version === 8) {
+      // 归一化系统署名：之前有一版误写成「同舟」，统一还原成项目名 Arrow。
+      const rename = (name) => (name === "同舟" ? "Arrow" : name);
+      for (const project of raw.projects ?? []) {
+        for (const message of project.messages ?? []) {
+          message.author = rename(message.author);
+          if (message.answer?.by) message.answer.by = rename(message.answer.by);
+          for (const mention of message.mentions ?? []) mention.name = rename(mention.name);
+        }
+        for (const member of project.members ?? []) member.name = rename(member.name);
+        for (const assistant of project.assistants ?? []) assistant.name = rename(assistant.name);
+        for (const task of project.tasks ?? []) task.owner = rename(task.owner);
+      }
+      raw.version = 9;
+    }
+    if (raw.version === 9) return raw;
   } catch {
     return null;
   }
@@ -466,12 +322,52 @@ function modelCatalog() {
 }
 
 let saveTimer = null;
+// 立即落盘：把 80ms 防抖里待写的那次也补上，返回写入完成的 Promise。
+// 进程退出前要用它，否则最后几条消息会卡在防抖窗口里丢掉。
+function saveNow(next = db) {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  // 落盘前剥掉密钥：Key 只留在本机 secrets.local.json，不进云端快照。
+  return store.save(splitSecrets(next)).catch((error) => {
+    console.error("保存状态失败：", error?.message ?? error);
+  });
+}
+
 function save(next = db) {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    store.save(next).catch((error) => console.error("保存状态失败：", error?.message ?? error));
+    saveTimer = null;
+    store.save(splitSecrets(next)).catch((error) => console.error("保存状态失败：", error?.message ?? error));
   }, 80);
 }
+
+// 退出前把防抖中的写入补上、等队列清空，避免 Ctrl+C 丢最后一批数据。
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  try {
+    if (saveTimer) await saveNow();
+    await flushWrites();
+  } catch (error) {
+    console.error("退出前保存失败：", error?.message ?? error);
+  }
+  console.log(`已保存并退出（${signal}）`);
+  process.exit(0);
+}
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+  process.on(signal, () => void gracefulShutdown(signal));
+}
+// Windows 上 SIGTERM 常常根本到不了 Node（被系统直接结束进程），
+// 这时只能同步补一次盘：把防抖里待写的内容立刻写下去，不依赖队列。
+process.on("exit", () => {
+  if (!saveTimer || shuttingDown) return;
+  try {
+    store.saveSync?.(splitSecrets(db));
+  } catch (error) {
+    console.error("退出时补写失败：", error?.message ?? error);
+  }
+});
 
 // 旧记录：助手确实把文件写进了工作区，但资产里只登记了名字，界面显示「示例」。
 // 启动时补一次路径与对象存储，之后就真的能下载。
@@ -543,6 +439,66 @@ function repairInvalidModels(state) {
   return fixed;
 }
 
+// ---------- 密钥分离 ----------
+// 自定义 API 的 Key 不能跟着 db 一起推到云端快照里，否则任何一个能读 state 表的人都能拿到。
+// 做法：Key 单独落本地 secrets.local.json（不进 git、不上云），
+// 写入存储前把 apiKey 剥掉，启动时再从本地文件合回来。内存里的 db 始终是完整的。
+const SECRETS_FILE = NodePath.join(DATA_DIR, "secrets.local.json");
+
+function readLocalSecrets() {
+  try {
+    const parsed = JSON.parse(NodeFs.readFileSync(SECRETS_FILE, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLocalSecrets(secrets) {
+  try {
+    NodeFs.mkdirSync(NodePath.dirname(SECRETS_FILE), { recursive: true });
+    const tmp = `${SECRETS_FILE}.tmp`;
+    NodeFs.writeFileSync(tmp, JSON.stringify(secrets, null, 2), "utf8");
+    NodeFs.renameSync(tmp, SECRETS_FILE);
+    // 尽力收紧权限：Windows 上 chmod 语义有限，失败不影响功能。
+    try {
+      NodeFs.chmodSync(SECRETS_FILE, 0o600);
+    } catch {}
+  } catch (error) {
+    console.error("写入本地密钥文件失败：", error?.message ?? error);
+  }
+}
+
+// 把 db 里出现的所有 Key 收进本地文件，返回一份「无 Key」的副本用于写盘。
+function splitSecrets(state) {
+  if (!state) return state;
+  const secrets = { ...readLocalSecrets() };
+  let changed = false;
+  const stripped = Array.isArray(state.customModels)
+    ? state.customModels.map((item) => {
+        if (!item?.apiKey) return item;
+        secrets[`custom:${item.id}`] = item.apiKey;
+        changed = true;
+        const { apiKey, ...rest } = item;
+        return rest;
+      })
+    : state.customModels;
+  if (changed) writeLocalSecrets(secrets);
+  return { ...state, customModels: stripped };
+}
+
+// 启动时把本地 Key 合回内存，让业务代码照旧读 item.apiKey。
+function mergeSecrets(state) {
+  if (!state || !Array.isArray(state.customModels)) return state;
+  const secrets = readLocalSecrets();
+  state.customModels = state.customModels.map((item) => {
+    if (item?.apiKey) return item; // 老数据里还带着明文，下面顺手迁走
+    const key = secrets[`custom:${item?.id}`];
+    return key ? { ...item, apiKey: key } : item;
+  });
+  return state;
+}
+
 async function bootstrap() {
   let raw = null;
   try {
@@ -552,23 +508,49 @@ async function bootstrap() {
     if (store.mode !== "file") throw error;
     console.error("读取状态失败：", error?.message ?? error);
   }
-  db = migrateDb(raw);
+  db = mergeSecrets(migrateDb(raw));
   if (db) {
     const fixedModels = repairInvalidModels(db);
     if (fixedModels) {
       console.log(`清理了 ${fixedModels} 个本机 CLI 不认识的模型配置`);
-      await store.save(db).catch(() => {});
+      await store.save(splitSecrets(db)).catch(() => {});
+    }
+    // 老数据里 Key 是明文跟着 doc 走的，读上来之后这里已经移到本地文件，
+    // 必须主动回写一次云端，否则明文会一直留在库里。
+    const stillPlain = (raw?.customModels ?? []).some((item) => item?.apiKey);
+    if (stillPlain) {
+      await store.save(splitSecrets(db)).catch(() => {});
+      console.log("已把云端快照里的 API Key 迁到本机 secrets.local.json");
     }
     repairLegacyAssistantFiles();
   }
   // 配对码只在缺失时生成一次，生成后立刻落库；否则每次重启都换码，别人刚记下的就失效了。
   if (raw && db && !raw.net?.code && db.net?.code) {
-    await store.save(db).catch(() => {});
+    await store.save(splitSecrets(db)).catch(() => {});
   }
   if (!db) {
     db = migrateDb(seed()) ?? seed();
     db.acpSessions = {};
-    await store.save(db);
+    await store.save(splitSecrets(db));
+  }
+  // 服务重启后 ACP 子进程都没了：把还挂着「进行中」的运行卡标成中断，
+  // 不自动重放（避免重复副作用），由用户决定要不要在卡片上重发。
+  let interrupted = 0;
+  for (const project of db.projects ?? []) {
+    delete project.typing;
+    for (const message of project.messages ?? []) {
+      if (message.kind === "run" && !message.stopped) {
+        message.stopped = true;
+        message.interrupted = true;
+        message.stopReason = "服务重启，本轮中断";
+        message.lines = [];
+        interrupted += 1;
+      }
+    }
+  }
+  if (interrupted) {
+    await store.save(splitSecrets(db)).catch(() => {});
+    console.log(`服务重启：${interrupted} 个未完成的运行已标记为中断`);
   }
   if (store.mode !== "file") console.log(`状态存储: ${store.mode}`);
   // 服务刚起来时还没有任何远端连接，把上次残留的「在线」清掉，避免名单里挂着幽灵。
@@ -770,6 +752,56 @@ function upsertPerson(name, ip) {
   return person;
 }
 
+// 老版本不登录时所有人都叫「我」。本地第一个账号注册/登录后，把这份身份接过去，
+// 否则历史消息的作者、项目成员和管理员角色都会跟新账号对不上。
+function adoptLocalIdentity(account) {
+  if (!account?.name || account.name === "我") return false;
+  if (!db?.me || db.me.name !== "我") return false;
+  const from = "我";
+  const to = account.name;
+  const fixList = (list) => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i += 1) if (list[i] === from) list[i] = to;
+  };
+  for (const project of db.projects ?? []) {
+    for (const member of project.members ?? []) {
+      if (member.name !== from) continue;
+      member.name = to;
+      member.id = account.id;
+      member.color = account.color ?? member.color;
+    }
+    for (const assistant of project.assistants ?? []) {
+      if (assistant.owner === from) assistant.owner = to;
+    }
+    for (const message of project.messages ?? []) {
+      if (message.author === from) message.author = to;
+      for (const mention of message.mentions ?? []) if (mention.name === from) mention.name = to;
+      fixList(message.seenBy);
+    }
+    for (const announcement of project.announcements ?? []) {
+      if (announcement.author === from) announcement.author = to;
+      fixList(announcement.readBy);
+    }
+    for (const item of project.plan ?? []) if (item.owner === from) item.owner = to;
+    for (const task of project.tasks ?? []) if (task.owner === from) task.owner = to;
+    for (const file of project.files ?? []) if (file.by === from) file.by = to;
+  }
+  db.avatars = db.avatars ?? {};
+  if (db.avatars[from]) {
+    db.avatars[to] = db.avatars[from];
+    delete db.avatars[from];
+  }
+  db.people = Array.isArray(db.people) ? db.people : [];
+  for (const person of db.people) {
+    if (person.id !== db.me.id && person.name !== from) continue;
+    person.id = account.id;
+    person.name = to;
+    person.color = account.color ?? person.color;
+  }
+  db.me = { ...db.me, id: account.id, name: to, color: account.color ?? db.me.color };
+  return true;
+}
+
 function clientIp(req) {
   const peer = String(req.socket?.remoteAddress ?? "").replace(/^::ffff:/, "");
   // 只有明确开了反代、且对端就是本机反代时才信 X-Forwarded-For，否则谁都能自报 IP。
@@ -805,15 +837,110 @@ function devices() {
 const clients = new Map(); // res -> { personId, ip, at }
 
 let broadcastTimer = null;
+let pushSeq = 0; // 每次推送 +1；前端拿它判断增量是否连续
+const pushedMeta = new Map(); // projectId -> 项目自身字段签名
+const pushedMessages = new Map(); // projectId -> Map(messageId -> 消息签名)
+// 断线续传：保留最近一段增量，前端重连时用 /api/state?since= 补拉。
+const deltaLog = [];
+const DELTA_LOG_MAX = 200;
+
+/** 最近 5 分钟内的活跃执行，增量与快照共用。 */
+function activityExecutions() {
+  return [...executions.values()]
+    .filter((ex) => ex.status === "working" || ex.status === "waiting" || now() - ex.updatedAt < 5 * 60_000)
+    .sort((a, b) => b.startedAt - a.startedAt);
+}
+
+/** 项目去掉 messages 后的部分，单独比对，改名/改成员也能推出去。 */
+function projectMeta(project) {
+  const { messages, ...meta } = project;
+  return meta;
+}
+
+/** 对比上次推送快照，算出每个项目新增/修改/删除的消息。 */
+function collectDelta() {
+  const changed = [];
+  const alive = new Set();
+  for (const project of db.projects ?? []) {
+    alive.add(project.id);
+    const meta = projectMeta(project);
+    const metaSig = JSON.stringify(meta);
+    const before = pushedMessages.get(project.id) ?? new Map();
+    const after = new Map();
+    const upserts = [];
+    for (const message of project.messages ?? []) {
+      const sig = JSON.stringify(message);
+      after.set(message.id, sig);
+      if (before.get(message.id) !== sig) upserts.push(message);
+    }
+    const removed = [...before.keys()].filter((id) => !after.has(id));
+    if (pushedMeta.get(project.id) !== metaSig || upserts.length || removed.length) {
+      changed.push({
+        id: project.id,
+        meta,
+        upserts,
+        removed,
+        order: (project.messages ?? []).map((message) => message.id),
+      });
+    }
+    pushedMeta.set(project.id, metaSig);
+    pushedMessages.set(project.id, after);
+  }
+  const removedProjects = [...pushedMeta.keys()].filter((id) => !alive.has(id));
+  for (const id of removedProjects) {
+    pushedMeta.delete(id);
+    pushedMessages.delete(id);
+  }
+  return { changed, removedProjects };
+}
+
+function flushDelta() {
+  const { changed, removedProjects } = collectDelta();
+  const seq = ++pushSeq;
+  deltaLog.push({
+    seq,
+    projects: changed.map((item) => ({ id: item.id, upserts: item.upserts, removed: item.removed })),
+    removedProjects,
+  });
+  if (deltaLog.length > DELTA_LOG_MAX) deltaLog.splice(0, deltaLog.length - DELTA_LOG_MAX);
+  const at = now();
+  const liveDevices = devices();
+  const executionList = activityExecutions();
+  for (const client of clients.values()) {
+    const person = (db.people ?? []).find((p) => p.id === client.personId) ?? db.me;
+    const name = person?.name ?? "我";
+    // isAdmin / mentionUnread 是「看的人」相关的，不能算进公共增量，按人补上。
+    const projects = changed.map((item) => {
+      const source = db.projects.find((p) => p.id === item.id);
+      return {
+        ...item,
+        meta: source
+          ? { ...item.meta, isAdmin: isAdmin(source, name), mentionUnread: mentionUnread(source, name) }
+          : item.meta,
+      };
+    });
+    client.res.write(
+      `data: ${JSON.stringify({
+        type: "delta",
+        seq,
+        at,
+        online: Math.max(liveDevices.length, 1),
+        devices: liveDevices,
+        executions: executionList,
+        projects,
+        removedProjects,
+      })}\n\n`,
+    );
+  }
+}
 
 function broadcast() {
-  if (!clients.size || broadcastTimer) return;
+  if (broadcastTimer) return;
   // 一次 Agent 输出可能连着改好几次状态，合并成一次推送，避免前端跟着连刷。
   broadcastTimer = setTimeout(() => {
     broadcastTimer = null;
-    if (!clients.size) return;
-    const payload = `data: ${JSON.stringify({ type: "state", online: devices().length, at: now() })}\n\n`;
-    for (const client of clients.values()) client.res.write(payload);
+    // 没有窗口在线也必须记下增量：否则断线期间的变化没进缓冲，重连补拉就是空的。
+    flushDelta();
   }, 120);
 }
 
@@ -861,6 +988,20 @@ function readBody(req) {
 
 function findProject(id) {
   return db.projects.find((p) => p.id === id);
+}
+
+// 工具输入/输出可能是一整份文件内容，存库前统一截断，避免单条消息撑爆状态文件。
+function shortJson(value, max = 4000) {
+  if (value === undefined || value === null) return "";
+  let text;
+  try {
+    text = typeof value === "string" ? value : JSON.stringify(value);
+  } catch {
+    text = String(value);
+  }
+  if (typeof text !== "string") text = String(text);
+  text = text.trim();
+  return text.length > max ? `${text.slice(0, max)}\n…（已截断）` : text;
 }
 
 // Agent 回话里 @ 到别的 Agent，就接着派下去；用 chain + 深度防止互相 @ 打转。
@@ -1034,8 +1175,24 @@ function describePermissionRequest(params = {}) {
   };
 }
 
+// 单条消息正文上限 64KB：超出就截断并标记，避免一份超大输出拖垮快照、存储和推送。
+const MESSAGE_MAX_BYTES = 64 * 1024;
+function capMessage(message) {
+  const value = message?.text;
+  if (typeof value === "string") {
+    const bytes = Buffer.byteLength(value, "utf8");
+    if (bytes > MESSAGE_MAX_BYTES) {
+      const cut = Buffer.from(value, "utf8").subarray(0, MESSAGE_MAX_BYTES).toString("utf8").replace(/\uFFFD+$/, "");
+      message.text = `${cut}\n……（内容超过 64KB，已截断；完整内容见对应工作区文件）`;
+      message.truncated = true;
+      message.fullBytes = bytes;
+    }
+  }
+  return message;
+}
+
 function postMessage(project, message) {
-  const full = { id: uid("m"), at: now(), ...message };
+  const full = capMessage({ id: uid("m"), at: now(), ...message });
   if (full.role === "assistant") delete project.typing;
   project.messages.push(full);
   if (project.messages.length > 400) project.messages.splice(0, project.messages.length - 400);
@@ -1259,10 +1416,18 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       text: `「${assistant.name}」配的模型 ${note.from} 在本机 CodeBuddy 里不存在，这次改用 ${note.to}。`,
     });
   }
-  openAcpSession(instanceId, workspaceDir, pickedModel, sessionScope)
+  openAcpSession(instanceId, workspaceDir, pickedModel, sessionScope, project)
     .then(async (client) => {
       const live = findProject(projectId);
       if (!live) return;
+
+      if (client.contextRestored === false) {
+        client.contextRestored = null;
+        postMessage(live, {
+          channel: "collab", author: "Arrow", role: "system", kind: "text",
+          text: `和${assistant.name}的旧会话没能在 5 秒内接上，这轮改用新会话继续；之前的上下文可能丢了一部分。`,
+        });
+      }
 
       if (client.busy) {
         delete live.typing;
@@ -1277,6 +1442,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       const run = postMessage(live, {
         channel: "collab", author: assistant.name, role: "assistant", kind: "run",
         title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+        prompt: String(userText).slice(0, 4000),
         lines: ["接收任务", "调用助手", "等待回话"], stopped: false,
         instanceId,
         sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
@@ -1302,6 +1468,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       client.busy = true;
       client.activeRunId = run.id;
       let chunks = [];
+      // 同一轮里按 toolId 合并工具调用，保留输入、输出和耗时，前端折叠成卡片。
+      const toolCards = new Map();
       client.onTool = (info) => {
         const ex = executions.get(run.id);
         if (!ex) return;
@@ -1311,6 +1479,54 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           const name = String(fullPath).split(/[\\/]/).pop();
           if (name && !ex.files.includes(name)) ex.files.push(name);
         }
+        const key = info.toolId || info.name || info.title || `tool-${toolCards.size + 1}`;
+        const card =
+          toolCards.get(key) ??
+          {
+            id: key,
+            name: info.name || info.title || "工具",
+            kind: info.kind || "",
+            status: "in_progress",
+            startedAt: Date.now(),
+            input: "",
+            output: "",
+          };
+        if (info.name) card.name = info.name;
+        if (info.kind) card.kind = info.kind;
+        if (info.input) card.input = info.input;
+        if (info.output) card.output = info.output;
+        if (info.status) {
+          card.status = info.status;
+          if (info.status === "completed" || info.status === "failed") {
+            card.finishedAt = Date.now();
+            card.duration = card.finishedAt - card.startedAt;
+          }
+        }
+        toolCards.set(key, card);
+        const list = [...toolCards.values()].slice(-30);
+        ex.tools = list;
+        // 运行卡上也能实时看到工具清单，不用等这一轮结束。
+        run.tools = list;
+        ex.updatedAt = now();
+        broadcast();
+      };
+      client.onThought = (text) => {
+        const ex = executions.get(run.id);
+        if (!ex) return;
+        ex.thought = ((ex.thought ?? "") + text).slice(-4000);
+        ex.step = "思考中";
+        ex.updatedAt = now();
+      };
+      client.onUsage = (update) => {
+        const ex = executions.get(run.id);
+        if (!ex) return;
+        ex.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null, at: now() };
+        ex.updatedAt = now();
+      };
+      client.onSessionInfo = (update) => {
+        const ex = executions.get(run.id);
+        if (!ex) return;
+        if (update.title) ex.sessionTitle = String(update.title);
         ex.updatedAt = now();
       };
       client.onText = (text) => {
@@ -1322,7 +1538,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           ex.updatedAt = now();
         }
       };
-      client.onPermission = (params) =>
+      client.onPermission = (params, requestId) =>
         new Promise((resolve) => {
           // 别遮蔽外层的派活 options（dispatchedBy 要从那里取）。
           const taskOptions = options;
@@ -1379,55 +1595,70 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             reason: "",
             answer: null,
             acpRequestId: true,
+            acpRequest: requestId,
             runId: run.id,
             instanceId,
             sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
             dispatchedBy: taskOptions.dispatchedBy ?? null,
           });
-          client.activeQuestionId = question.id;
           const ex = executions.get(run.id);
           if (ex) {
             ex.status = "waiting";
             ex.step = "等你确认";
             ex.updatedAt = now();
           }
-          client.answerPermission = (optionId) => {
-              if (client.activeQuestionId !== question.id) return;
-            client.activeQuestionId = null;
-            if (ex && optionId) {
-              ex.status = "working";
-              ex.step = "按你的选择继续";
-              ex.updatedAt = now();
-            }
-            resolve({ outcome: "selected", optionId });
-            client.answerPermission = null;
-          };
-          setTimeout(() => {
-            if (client.answerPermission && client.activeQuestionId === question.id) {
-              client.answerPermission = null;
-              client.activeQuestionId = null;
-              // 超时按取消回给 CLI。以前用 selected + 空 optionId，CLI 会当成选了空选项。
-              resolve({ outcome: "cancelled" });
-              const latest = findProject(projectId);
-              const dead = latest?.messages.find((m) => m.id === question.id);
-              if (latest && dead && !dead.answer) {
-                dead.answer = { cancelled: true, at: now() };
-                postMessage(latest, {
-                  channel: "collab", author: "Arrow", role: "system", kind: "text",
-                  text: "这条权限请求等了两分钟没人处理，已经自动取消；助手这一步停了，需要的话重发一次。",
-                });
+          const entry = {
+            settle: (outcome) => {
+              if (client.pendingPermissions?.get(question.id) !== entry) return;
+              client.pendingPermissions.delete(question.id);
+              clearTimeout(entry.timer);
+              resolve(outcome);
+            },
+            timer: null,
+            answer: (optionId) => {
+              if (!optionId) return;
+              if (ex) {
+                ex.status = "working";
+                ex.step = "按你的选择继续";
+                ex.updatedAt = now();
               }
+              entry.settle({ outcome: "selected", optionId });
+            },
+          };
+          client.pendingPermissions.set(question.id, entry);
+          // T3 把授权当成一颗持久的 turn item：人没答，这一轮就不结算，也不设超时。
+          // 这里放宽到 30 分钟，只给彻底走开的会话兜底；两分钟太短，人还没看完就被取消了。
+          entry.timer = setTimeout(() => {
+            if (client.pendingPermissions?.get(question.id) !== entry) return;
+            entry.settle({ outcome: "cancelled" });
+            const latest = findProject(projectId);
+            const dead = latest?.messages.find((m) => m.id === question.id);
+            if (latest && dead && !dead.answer) {
+              dead.answer = { cancelled: true, at: now() };
+              postMessage(latest, {
+                channel: "collab", author: "Arrow", role: "system", kind: "text",
+                text: "这条权限请求等了 30 分钟没人处理，已经自动取消；助手这一步停了，需要的话重发一次。",
+              });
             }
-          }, 120_000);
+          }, 30 * 60_000);
         });
       client.cancelActive = () => {
-        client.writePermission?.({ outcome: "cancelled" });
-        client.writePermission = null;
-        client.onPermission = null;
-        client.answerPermission = null;
-        client.activeQuestionId = null;
+        // 先把所有写回口关掉再清账，避免同一个 requestId 收到两条 JSON-RPC 响应。
+        for (const write of [...client.permissionWriters.values()]) write({ outcome: "cancelled" });
+        client.permissionWriters.clear();
+        for (const entry of [...client.pendingPermissions.values()]) entry.settle({ outcome: "cancelled" });
       };
 
+      // 每轮动手前先拍一个检查点：这轮要是改坏了，可以整体回到动手之前。
+      const checkpoint = recordCheckpoint(live, workspaceDir, {
+        label: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+        messageId: run.id,
+        agentId: assistant.id,
+      });
+
+      // 跑完对照这张快照，就知道这一轮真实动过哪些文件。
+      const beforeFiles = snapshotWorkspace(workspaceDir);
+      const diffBase = gitInfo(workspaceDir);
       let stopReason = "end_turn";
       let promptError = "";
       try {
@@ -1443,12 +1674,13 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       } finally {
         client.busy = false;
         client.activeRunId = null;
-        client.activeQuestionId = null;
+        client.turnActive = false;
+        client.cancelPending = false;
         client.onText = null;
         client.onTool = null;
         client.onPermission = null;
-        client.answerPermission = null;
-        client.writePermission = null;
+        client.pendingPermissions?.clear();
+        client.permissionWriters?.clear();
         client.cancelActive = null;
         const ex = executions.get(run.id);
         if (ex) {
@@ -1462,6 +1694,21 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       if (!after) return;
       const target = after.messages.find((m) => m.id === run.id);
       const text = chunks.join("").trim();
+      // 用量：把这一轮的上下文占用记到运行卡和项目上，界面上能看到花了多少。
+      const turnUsage = executions.get(run.id)?.usage;
+      if (turnUsage) {
+        if (target) target.usage = turnUsage;
+        after.usage = {
+          used: turnUsage.used ?? null,
+          size: turnUsage.size ?? null,
+          at: now(),
+          turns: Number(after.usage?.turns ?? 0) + 1,
+        };
+      }
+      // 不管文件是谁写的，以工作区快照的差集为准。
+      const touched = stopReason === "cancelled" ? [] : touchedSince(workspaceDir, beforeFiles);
+      const changeDiff = stopReason === "cancelled" ? null : captureTurnDiff(workspaceDir, diffBase);
+      if (changeDiff) finishCheckpoint(after, checkpoint, diffFileList(changeDiff), changeDiff.truncated);
 
       // 把这一轮写进会话账本，服务重启后靠它恢复上下文。
       const ledger = ((db.acpSessions ??= {})[sessionKeyFor(instanceId, workspaceDir, sessionScope)] ??= { sessionId: client.sessionId, transcript: [] });
@@ -1505,12 +1752,19 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         kind: "result",
         title: `${assistant.name}处理完了`,
         minutes: "刚刚",
-        text: plan ? plan.cleaned || `已拆成 ${plan.tasks.length} 条派下去，下面各自开工。` : text || "这一步做完了。",
-        files: [],
+        text: plan
+          ? plan.cleaned || `已拆成 ${plan.tasks.length} 条派下去，下面各自开工。`
+          : text ||
+            (touched.length
+              ? `这一轮动了 ${touched.length} 个文件：${touched.map((item) => item.name).join("、")}。`
+              : "这一步做完了。"),
+        files: touched.map((item) => item.name),
+        diff: changeDiff,
         dispatchedBy: options.dispatchedBy ?? null,
         ...handoffMeta(options),
       });
       delete target.lines;
+      capMessage(target);
       // 结果卡要排在最后一次授权/提问之后。否则用户点完选项只看到「已回传」，
       // 真正的结论还停留在上面那张运行卡里，看起来就像「没有后续」。
       const resultIndex = after.messages.indexOf(target);
@@ -1519,6 +1773,27 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         after.messages.push(target);
       }
       queueMicrotask(() => dispatchAgentMentions(after, target));
+
+      // 跑的过程中就弹出来的上传问题，挪到结果卡后面：先给结论，再问产物怎么放。
+      for (const question of [...after.messages]) {
+        if (!question.uploadPending || question.answer || question.at < target.at) continue;
+        const at = after.messages.indexOf(question);
+        if (at >= 0 && at < after.messages.length - 1) {
+          after.messages.splice(at, 1);
+          after.messages.push(question);
+        }
+      }
+
+      // 产物先问后传。放在结果卡后面：先看到结论，再决定文件放哪。
+      for (const item of touched) {
+        queueUploadQuestion(after, {
+          relPath: item.relPath,
+          name: item.name,
+          by: assistant.name,
+          bytes: item.bytes,
+          sourcePath: item.full,
+        });
+      }
 
       if (plan) {
         const deliveries = [];
@@ -1649,6 +1924,16 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   save();
   broadcast();
 
+  // 每轮动手前先拍检查点，事后可以整体回到「它还没动手」的状态。
+  // 自动续跑属于同一件事，只留最前面那一个，免得一次任务冒出七八条记录。
+  const checkpoint = Number(options.autoContinue ?? 0) === 0
+    ? recordCheckpoint(project, workspaceDir, {
+        label: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+        messageId: run.id,
+        agentId: assistant.id,
+      })
+    : null;
+
   const saved = db.acpSessions?.[sessionKey];
   const history = (saved?.transcript ?? []).slice(-10).join("\n");
   const body = history ? `之前的对话：\n${history}\n\n现在：${userText}` : String(userText);
@@ -1666,6 +1951,13 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   let finished = false;
   let timer = null;
   const activities = [];
+  const diffBase = gitInfo(workspaceDir);
+  // 有些模型会把「我打算先读文件」当成回答发出来就收工，一次工具都不调。
+  // 这种「只说了打算」不能算完成：先自动催它动手，最多两次；仍然不动才如实标记。
+  const autoContinue = Number(options.autoContinue ?? 0);
+  const MAX_AUTO_CONTINUE = 2;
+  let toolCount = 0;
+  let timedOut = false;
 
   const finish = (failed) => {
     if (finished) return;
@@ -1682,7 +1974,51 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       broadcast();
       return;
     }
-    if (failed && !finalText.trim()) {
+    const spoke = Boolean(finalText.trim());
+    const changeDiff = captureTurnDiff(workspaceDir, diffBase);
+    finishCheckpoint(live, checkpoint, diffFileList(changeDiff), changeDiff?.truncated);
+    const acted = toolCount > 0 || Boolean(changeDiff);
+    // 「我先看看有哪些资料」这种只描述计划的回复：有意图、有动作词、不是反问，
+    // 但一次工具都没调。满足这些条件才认定「只说了打算」，避免把纯问答误判成偷懒。
+    const planOnly = (text) => {
+      const value = String(text ?? "").trim();
+      if (!value || value.length > 1200) return false;
+      if (/[?？]\s*$/.test(value)) return false;
+      return (
+        /(先|接下来|现在|马上|开始|我会|让我|准备|计划)/.test(value) &&
+        /(看|读|查|打开|检查|整理|跑|执行|改|写|新建|生成|汇总)/.test(value)
+      );
+    };
+    const looksLikePlan = !acted && !timedOut && spoke && planOnly(finalText);
+
+    // 只说了打算：自动催它接着做，最多两次。每次单独留一条过程，便于回看。
+    if (looksLikePlan && autoContinue < MAX_AUTO_CONTINUE) {
+      const carry = finalText.trim().slice(-1200);
+      Object.assign(target, {
+        kind: "text",
+        role: "system",
+        author: "Arrow",
+        text: `（${assistant.name} 这一轮只说了打算、没有调用任何工具，自动让它继续。第 ${autoContinue + 1} 次）`,
+      });
+      delete target.lines;
+      if (ex) {
+        ex.status = "working";
+        ex.step = `自动续跑（第 ${autoContinue + 1} 次）`;
+        ex.updatedAt = now();
+      }
+      save();
+      broadcast();
+      scheduleCodexReply(
+        projectId,
+        `你上一条回复是：\n${carry}\n\n但你只描述了打算，没有真正执行：没有任何命令执行，也没有改动任何文件。` +
+          "现在直接动手：需要读就用命令读，需要改就直接改，不要再只写计划。",
+        assistant,
+        { ...options, autoContinue: autoContinue + 1 },
+      );
+      return;
+    }
+
+    if (failed && !spoke) {
       if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
       postMessage(live, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
@@ -1694,18 +2030,32 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     }
     Object.assign(target, {
       kind: "result",
-      title: `${assistant.name}处理完了`,
+      title: timedOut
+        ? `${assistant.name}这次没跑完（超时）`
+        : looksLikePlan
+          ? `${assistant.name}只说了打算，没动手`
+          : `${assistant.name}处理完了`,
       minutes: "刚刚",
-      text: finalText.trim() || "这一步做完了。",
+      text: looksLikePlan
+        ? `${finalText.trim()}\n\n这一轮没有任何工具调用，也没有产生文件改动。可以直接在下面补充要求，或把任务说得更具体一点。`
+        : finalText.trim() || "这一步做完了。",
       files: [],
+      diff: changeDiff,
+      // 过程留痕：命令与改文件记录跟着结果卡一起存下来，重开界面也能看到它做过什么。
+      activities: activities.slice(-40),
+      attempts: autoContinue + 1,
+      autoContinued: autoContinue,
+      incomplete: looksLikePlan,
+      timedOut,
       dispatchedBy: options.dispatchedBy ?? null,
       ...handoffMeta(options),
     });
     delete target.lines;
+    capMessage(target);
     queueMicrotask(() => dispatchAgentMentions(live, target));
     if (ex) {
-      ex.status = "done";
-      ex.step = "完成";
+      ex.status = looksLikePlan || timedOut ? "stopped" : "done";
+      ex.step = looksLikePlan ? "只说了打算" : timedOut ? "超时" : "完成";
       ex.output = finalText.slice(-3000);
       ex.activities = activities.slice(-40);
       ex.updatedAt = now();
@@ -1721,6 +2071,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
 
   timer = setTimeout(() => {
     if (finished) return;
+    timedOut = true;
     stderr += "；Codex 超过 90 秒没有回话，已停止。多半是模型不可用或网络问题。";
     child.kill();
     finish(true);
@@ -1744,6 +2095,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         if (event.type === "item.started") {
           if (ex) { ex.step = `跑命令：${String(item.command ?? "").slice(0, 60)}`; ex.updatedAt = now(); }
         } else {
+          toolCount += 1;
           activities.push({
             kind: "command",
             title: String(item.command ?? "").slice(0, 200),
@@ -1756,9 +2108,12 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         }
       }
       if (item.type === "file_change" && event.type === "item.completed") {
+        toolCount += 1;
         const paths = (item.changes ?? []).map((change) => change.path ?? change.file ?? "").filter(Boolean);
         if (paths.length && ex) {
           ex.step = `改文件：${paths[0].split(/[\\/]/).pop()}`;
+          // 本地 activities 要跟结果卡一起落库，别只记在执行态里（重启就没了）。
+          activities.push({ kind: "file", title: paths.join("、"), status: "completed", at: now() });
           ex.activities = [...(ex.activities ?? []), { kind: "file", title: paths.join("、"), at: now() }].slice(-40);
           const live = findProject(projectId);
           if (live) {
@@ -2047,6 +2402,7 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
   });
   const controller = new AbortController();
   customRuns.set(run.id, { projectId, assistantId: assistant.id, stopped: false, controller });
+  const diffBase = gitInfo(workspaceDir);
   delete project.typing;
   save();
   broadcast();
@@ -2083,14 +2439,14 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
       broadcast();
     },
   })
-    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null, handoffMeta(options)))
+    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null, handoffMeta(options), diffBase))
     .catch((error) => {
       const stopped = customRuns.get(run.id)?.stopped;
-      finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error, handoffMeta(options));
+      finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error, handoffMeta(options), diffBase);
     });
 }
 
-function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}) {
+function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}, diffBase = null) {
   const live = findProject(projectId);
   const target = live?.messages.find((message) => message.id === runId);
   const ex = executions.get(runId);
@@ -2118,9 +2474,11 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     minutes: "刚刚",
     text: text || "这一步做完了。",
     files: [],
+    diff: captureTurnDiff(executions.get(runId)?.worktree, diffBase),
     ...handoff,
   });
   delete target.lines;
+  capMessage(target);
   queueMicrotask(() => dispatchAgentMentions(live, target));
   if (ex) {
     ex.status = "done";
@@ -2379,6 +2737,16 @@ function applyAnswer(project, message, option, text = "") {
     };
     save();
     broadcast();
+    if (message.writePending) {
+      const pending = pendingWrites.get(message.id);
+      pendingWrites.delete(message.id);
+      replyHostWrite(pending?.client, pending?.requestId, false, text ? `用户没有同意覆盖：${text.slice(0, 80)}` : "用户没有同意覆盖");
+      postMessage(project, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: text ? `已拒绝覆盖，备注记下了：${text}` : "已拒绝覆盖，原文件保持不变。",
+      });
+      return;
+    }
     if (message.uploadPending) {
       pendingUploads.delete(message.id);
       postMessage(project, {
@@ -2393,7 +2761,9 @@ function applyAnswer(project, message, option, text = "") {
     if (message.acpRequestId) {
       // ACP 权限请求只接受 optionId，没有自由文本；先取消这次操作，再把用户的话当新任务发过去。
       if (runMessage) runMessage.redirected = true;
-      client?.writePermission?.({ outcome: "cancelled" });
+      const pendingAsk = client?.pendingPermissions?.get(message.id);
+      if (pendingAsk) pendingAsk.settle({ outcome: "cancelled" });
+      else if (message.acpRequest) client?.cancelPermission?.(message.acpRequest);
       postMessage(project, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `已按你的回话中止这次操作，正在转给「${message.author}」。`,
@@ -2417,6 +2787,39 @@ function applyAnswer(project, message, option, text = "") {
     return;
   }
 
+  // 覆盖写入确认：同意后才真正落盘，再把应答回给等着的助手。
+  if (message.writePending) {
+    const pending = pendingWrites.get(message.id);
+    pendingWrites.delete(message.id);
+    message.answer = { optionId: option.id, label: option.label, by: "我", at: now() };
+    save();
+    broadcast();
+    if (!pending) return;
+    if (option.id === "overwrite") {
+      let ok = false;
+      try {
+        landHostWrite(findProject(pending.projectId), pending.file, pending.content, pending.name, pending.by);
+        ok = true;
+      } catch {
+        ok = false;
+      }
+      replyHostWrite(pending.client, pending.requestId, ok, "写文件失败");
+      if (!ok) {
+        postMessage(project, {
+          channel: "collab", author: "Arrow", role: "system", kind: "text",
+          text: `「${pending.name}」没能写入，工作区权限或磁盘状态有问题。`,
+        });
+      }
+    } else {
+      replyHostWrite(pending.client, pending.requestId, false, "用户不同意覆盖");
+      postMessage(project, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: `没有覆盖「${pending.name}」，原文件保持不变。`,
+      });
+    }
+    return;
+  }
+
   // 产物上传确认：同意后才登记资产 / 上传 blob。
   if (message.uploadPending) {
     const pending = pendingUploads.get(message.id);
@@ -2427,22 +2830,53 @@ function applyAnswer(project, message, option, text = "") {
     const live = pending ? findProject(pending.projectId) : project;
     if (!live || !pending) return;
     if (option.id === "upload") {
+      // 既然选了上传，之前那句「先不上传」就作废，下次改动还要再问。
+      if (live.uploadSkips) delete live.uploadSkips[pending.sourcePath || pending.path];
       const folder = resolveArtifactFolder(live, pending.name, pending.folder);
-      const record = addAssetRecord(live, {
-        name: pending.name, by: pending.by, size: pending.size, folder, path: pending.path,
-      });
-      if (record && blobs.mode !== "local") {
+      // 助手可能在自己的 worktree 里写文件，所以优先用扫描到的真实路径。
+      const source = pending.sourcePath && NodeFs.existsSync(pending.sourcePath)
+        ? pending.sourcePath
+        : NodePath.join(workspaceFor(live.id), pending.path.split("/").join(NodePath.sep));
+      if (!NodeFs.existsSync(source)) {
+        postMessage(live, {
+          channel: "collab", author: "Arrow", role: "system", kind: "text",
+          text: `「${pending.name}」已经不在了，没法上传；让助手重新生成一次。`,
+        });
+        save();
+        broadcast();
+        return;
+      }
+      if (blobs.mode === "local") {
+        // 和手动上传一致：复制进 assets/<文件夹>，资料区拿到的是独立副本。
+        const dir = projectAssetDir(live.id, folder);
+        const ext = NodePath.extname(pending.name);
+        const base = NodePath.basename(pending.name, ext);
+        let filename = pending.name;
+        let index = 1;
+        while (NodeFs.existsSync(NodePath.join(dir, filename))) {
+          filename = `${base} (${index})${ext}`;
+          index += 1;
+        }
+        const target = NodePath.join(dir, filename);
+        NodeFs.copyFileSync(source, target);
+        const record = addAssetRecord(live, {
+          name: filename, by: pending.by, size: humanSize(NodeFs.statSync(target).size), folder,
+          path: NodePath.relative(workspaceFor(live.id), target).split(NodePath.sep).join("/"),
+        });
+        if (record) record.bytes = NodeFs.statSync(target).size;
+      } else {
         const ascii = pending.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "file";
-        const abs = NodePath.join(workspaceFor(live.id), pending.path.split("/").join(NodePath.sep));
         let buffer = null;
-        try { buffer = NodeFs.readFileSync(abs); } catch { buffer = null; }
+        try { buffer = NodeFs.readFileSync(source); } catch { buffer = null; }
         if (buffer) {
           blobs
             .put(`${live.id}/assets/${Date.now().toString(36)}-${ascii}`, buffer, "application/octet-stream")
             .then((stored) => {
-              record.key = stored.key;
-              record.storage = blobs.mode;
-              delete record.path;
+              const record = addAssetRecord(live, {
+                name: pending.name, by: pending.by, size: humanSize(buffer.length), folder,
+                key: stored.key, storage: blobs.mode,
+              });
+              if (record) record.bytes = buffer.length;
               save();
               broadcast();
             })
@@ -2454,6 +2888,9 @@ function applyAnswer(project, message, option, text = "") {
         text: `已上传「${pending.name}」到资料区 · ${folder}。`,
       });
     } else {
+      // 记住「这份内容用户不想上传」，这一轮跑完再扫到同一个文件时不要重复问。
+      live.uploadSkips = live.uploadSkips ?? {};
+      live.uploadSkips[pending.sourcePath || pending.path] = pending.bytes ?? 0;
       postMessage(live, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `「${pending.name}」留在工作区，没有放进资料区。`,
@@ -2473,8 +2910,9 @@ function applyAnswer(project, message, option, text = "") {
     // 只有真的回传成功才说「已回传」。以前这句提示挂在 if 外面，
     // 即便助手早已不在等（进程没了 / 请求超时），界面也照样显示回传成功，
     // 用户就只能看着助手一直不吭声。
-    if (client?.answerPermission) {
-      client.answerPermission(option.id);
+    const pendingAsk = client?.pendingPermissions?.get(message.id);
+    if (pendingAsk) {
+      pendingAsk.answer(option.id);
       postMessage(project, {
         channel: "collab",
         author: "Arrow",
@@ -2488,7 +2926,7 @@ function applyAnswer(project, message, option, text = "") {
         author: "Arrow",
         role: "system",
         kind: "text",
-        text: `你的选择（${option.label}）记下了，但助手这一轮已经不在等这个回答（进程可能已结束或请求超时）。重新 @ 它一次即可。`,
+        text: `你的选择（${option.label}）记下了，但助手这一轮已经不在等这个回答（超时、进程重启或这一轮已经结束）。重新 @ 它一次即可。`,
       });
     }
     return;
@@ -2521,6 +2959,7 @@ function applyAnswer(project, message, option, text = "") {
       files: plan.result.files,
     });
     delete target.lines;
+    capMessage(target);
     if (liveTask) {
       liveTask.state = "done";
       liveTask.note = plan.note;
@@ -2553,7 +2992,18 @@ function stopRun(project, messageId) {
     const client = acpSessions.get(message.sessionKey ?? message.instanceId);
     if (client?.sessionId) {
       client.cancelActive?.();
-      client.notify("session/cancel", { sessionId: client.sessionId });
+      // 这一轮还没开始产出时，取消先记着，等助手真的动起来再发。
+      client.cancelTurn?.();
+    }
+    // 还挂在用户确认里的写请求也一并拒掉，否则助手会一直等这个 JSON-RPC 应答。
+    for (const [questionId, item] of [...pendingWrites]) {
+      if (item.client !== client) continue;
+      pendingWrites.delete(questionId);
+      replyHostWrite(item.client, item.requestId, false, "这一轮已被用户停止");
+      const question = project.messages.find((m) => m.id === questionId);
+      if (question && !question.answer) {
+        question.answer = { optionId: "deny", label: "本轮已停止", by: "Arrow", at: now() };
+      }
     }
   }
 
@@ -2563,6 +3013,24 @@ function stopRun(project, messageId) {
       ? `已经让助手停下「${message.title}」，后面的步骤不再继续。`
       : `已停止「${message.title}」。需要的时候再点一次就行。`,
   });
+  return true;
+}
+
+// 中断 / 停止的运行卡支持「重发」：用原来那句用户输入重新派一轮。
+function resendRun(project, messageId) {
+  const message = project.messages.find((m) => m.id === messageId);
+  if (!message || message.kind !== "run" || !message.stopped) return false;
+  const assistant = (project.assistants ?? []).find((a) => a.name === message.author);
+  if (!assistant) return false;
+  const prompt = String(message.prompt || message.title || "").trim();
+  if (!prompt) return false;
+  message.interrupted = false;
+  message.resendAt = now();
+  postMessage(project, {
+    channel: "collab", author: "Arrow", role: "system", kind: "text",
+    text: `按上次的任务重新派给「${assistant.name}」。`,
+  });
+  setTimeout(() => scheduleRealReply(project.id, prompt, assistant, {}), 200);
   return true;
 }
 
@@ -2592,10 +3060,206 @@ function workspaceFor(projectId) {
     const project = findProject(projectId);
     const text = project
       ? `${project.name}\n目标：${project.goal}\n成员：${(project.members ?? []).map((m) => m.name).join("、")}\n资料：${(project.files ?? []).map((f) => f.name).join("、") || "暂无"}\n`
-      : "同舟项目工作区。\n";
+      : "Arrow 项目工作区。\n";
     NodeFs.writeFileSync(intro, text, "utf8");
   }
+  ensureWorkspaceGit(dir);
   return dir;
+}
+
+// ---------- 检查点：给工作区拍快照，可按轮次回滚 ----------
+
+// 项目工作区默认也纳入 git：diff 与检查点都靠它。已经在某个仓库里（含父目录）就不重复初始化。
+function ensureWorkspaceGit(dir) {
+  try {
+    if (gitInfo(dir)) return;
+    if (!commandExists("git")) return;
+    gitSync(["init", "-b", "main"], dir);
+    const ignore = NodePath.join(dir, ".gitignore");
+    if (!NodeFs.existsSync(ignore)) {
+      // 不忽略的话，一次 npm install 就会让快照大到不可用。
+      NodeFs.writeFileSync(ignore, "node_modules/\n.env\n.env.*\n*.log\n", "utf8");
+    }
+    gitSync([...GIT_IDENTITY, "add", "-A"], dir);
+    gitSync([...GIT_IDENTITY, "commit", "-m", "初始化项目工作区"], dir);
+  } catch {
+    /* 没装 git 就退化成没有 diff / 检查点，不影响主流程 */
+  }
+}
+
+const CHECKPOINT_LIMIT = 50;
+
+function checkpointTempIndex() {
+  return NodePath.join(DATA_DIR, `.cp-index-${process.pid}-${randomUUID().slice(0, 8)}`);
+}
+
+function gitRun(args, cwd, indexFile) {
+  return NodeChildProcess.execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+    maxBuffer: 64 * 1024 * 1024,
+    env: indexFile
+      ? { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_INDEX_FILE: indexFile }
+      : { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+  }).trim();
+}
+
+// 用临时索引拍快照：不动用户/Agent 正在用的暂存区，也不新增分支。
+function snapshotGitTree(dir) {
+  const info = gitInfo(dir);
+  if (!info) return null;
+  const index = checkpointTempIndex();
+  try {
+    gitRun(["read-tree", "HEAD"], info.top, index);
+    gitRun(["add", "-A", "--", "."], info.top, index);
+    const tree = gitRun(["write-tree"], info.top, index);
+    const sha = gitRun([...GIT_IDENTITY, "commit-tree", tree, "-p", "HEAD", "-m", "Arrow checkpoint"], info.top);
+    const listing = gitRun(["ls-tree", "-r", "-z", sha], info.top);
+    const files = listing
+      .split("\0")
+      .filter(Boolean)
+      .map((line) => line.split("\t")[1])
+      .filter(Boolean);
+    return { sha, head: info.head, top: info.top, files };
+  } catch {
+    return null;
+  } finally {
+    try {
+      NodeFs.rmSync(index, { force: true });
+    } catch {
+      /* 临时索引删不掉也不影响使用 */
+    }
+  }
+}
+
+function recordCheckpoint(project, dir, meta = {}) {
+  const snap = snapshotGitTree(dir);
+  if (!snap) return null;
+  const checkpoint = {
+    id: uid("cp"),
+    at: now(),
+    label: String(meta.label ?? "").slice(0, 120) || "手动检查点",
+    messageId: meta.messageId ?? null,
+    agentId: meta.agentId ?? null,
+    worktree: dir,
+    sha: snap.sha,
+    head: snap.head,
+    files: [],
+    summary: diffSummary([]),
+  };
+  project.checkpoints = [checkpoint, ...(project.checkpoints ?? [])].slice(0, CHECKPOINT_LIMIT);
+  return checkpoint;
+}
+
+// 一轮结束后把「这一轮改了什么」补进检查点，列表上能直接看到规模。
+function finishCheckpoint(project, checkpoint, files = [], truncated = false) {
+  if (!project || !checkpoint) return;
+  const target = (project.checkpoints ?? []).find((item) => item.id === checkpoint.id);
+  if (!target) return;
+  target.files = files.slice(0, 100).map((file) => ({
+    path: file.path,
+    status: file.status,
+    additions: file.additions,
+    deletions: file.deletions,
+  }));
+  target.summary = diffSummary(files);
+  target.truncated = Boolean(truncated);
+}
+
+// 把消息里存的 diff 还原成文件清单，供检查点汇总用。
+function diffFileList(diff) {
+  if (!diff) return [];
+  const files = diff.patch ? parseUnifiedDiff(diff.patch).files : [];
+  const seen = new Set(files.map((file) => file.path));
+  for (const snap of diff.untrackedFiles ?? []) {
+    if (seen.has(snap.path)) continue;
+    seen.add(snap.path);
+    files.push({ path: snap.path, status: "added", additions: 0, deletions: 0, binary: Boolean(snap.binary) });
+  }
+  for (const name of diff.untracked ?? []) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    files.push({ path: name, status: "added", additions: 0, deletions: 0 });
+  }
+  return files;
+}
+
+function checkpointWorkspace(project, checkpoint) {
+  if (checkpoint.worktree && NodeFs.existsSync(checkpoint.worktree)) return checkpoint.worktree;
+  const agent = (project.assistants ?? []).find((item) => item.id === checkpoint.agentId);
+  if (agent && project.parallel) return agentWorktree(project.id, agent.id);
+  return workspaceFor(project.id);
+}
+
+function listWorkspaceFiles(top) {
+  const tracked = gitSync(["ls-files", "-z"], top).split("\0").filter(Boolean);
+  const untracked = parseUntracked(gitSync(["status", "--porcelain", "-uall"], top));
+  return new Set([...tracked, ...untracked]);
+}
+
+// 回滚：把工作区内容整体换成快照那一刻。HEAD 不动，历史不被污染。
+function restoreCheckpoint(dir, sha, { force = false } = {}) {
+  const info = gitInfo(dir);
+  if (!info) throw new Error("这个工作区还不是 git 仓库，没法回滚");
+  const top = info.top;
+  const listing = gitRun(["ls-tree", "-r", "-z", sha], top);
+  const target = new Map();
+  for (const line of listing.split("\0")) {
+    if (!line) continue;
+    const [meta, rel] = line.split("\t");
+    const blob = String(meta ?? "").split(/\s+/)[2];
+    if (rel && blob) target.set(rel, blob);
+  }
+  if (!target.size) throw new Error("这个检查点是空的，没法回滚");
+
+  // 冲突：检查点里的文件在之后又被改过或删过。不强制就不动，先让用户看清。
+  const changed = new Set(
+    gitSync(["diff", "--name-only", sha, "--", "."], top)
+      .split(/\r?\n/)
+      .filter(Boolean),
+  );
+  const conflicts = [...target.keys()].filter((rel) => changed.has(rel));
+  if (conflicts.length && !force) return { conflict: conflicts, restored: [], removed: [] };
+
+  const current = listWorkspaceFiles(top);
+  const removed = [...current].filter((rel) => !target.has(rel));
+
+  // 用临时索引把目标树写回工作区，避免改动真实暂存区。
+  const index = checkpointTempIndex();
+  try {
+    gitRun(["read-tree", sha], top, index);
+    gitRun(["checkout-index", "-a", "-f"], top, index);
+  } finally {
+    try {
+      NodeFs.rmSync(index, { force: true });
+    } catch {
+      /* 忽略 */
+    }
+  }
+
+  for (const rel of removed) {
+    const full = safeWorkspacePath(top, rel);
+    if (!full) continue;
+    try {
+      NodeFs.rmSync(full, { force: true, recursive: true });
+    } catch {
+      /* 文件可能已经没了 */
+    }
+    // 顺手把空出来的目录删掉，别留下空壳。
+    let parent = NodePath.dirname(full);
+    while (parent.toLowerCase().startsWith(`${top.toLowerCase()}${NodePath.sep}`)) {
+      try {
+        if (NodeFs.readdirSync(parent).length) break;
+        NodeFs.rmdirSync(parent);
+      } catch {
+        break;
+      }
+      parent = NodePath.dirname(parent);
+    }
+  }
+  return { conflict: [], restored: [...target.keys()], removed };
 }
 
 // ---------- 资产：真实文件落到工作区 assets/<文件夹> ----------
@@ -2687,6 +3351,337 @@ function addAssetRecord(project, { name, by, size, folder = "未分类", path = 
   project.files.unshift(file);
   if (!project.assetFolders.includes(targetFolder)) project.assetFolders.push(targetFolder);
   return file;
+}
+
+// 助手可能用自己的 Write/Edit 工具直接落盘（不走 ACP 的 fs/write_text_file），
+// 只拦截协议会漏掉产物。T3 的做法是每轮结束用工作区快照算 turn diff；
+// 这里同样在开跑前拍一张、跑完再拍一张，新增或改动过的文件都算这一轮的产物。
+const WORKSPACE_SKIP = new Set([".git", "node_modules", "assets"]);
+
+function snapshotWorkspace(dir) {
+  const files = new Map();
+  if (!dir) return files;
+  const walk = (current) => {
+    let entries = [];
+    try { entries = NodeFs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) {
+      if (WORKSPACE_SKIP.has(entry.name) || entry.name.startsWith(".")) continue;
+      const full = NodePath.join(current, entry.name);
+      if (entry.isDirectory()) { walk(full); continue; }
+      if (!entry.isFile()) continue;
+      try {
+        const stat = NodeFs.statSync(full);
+        files.set(full, `${Math.round(stat.mtimeMs)}:${stat.size}`);
+      } catch { /* 读不到的跳过 */ }
+    }
+  };
+  walk(dir);
+  return files;
+}
+
+function touchedSince(dir, before) {
+  const touched = [];
+  for (const [full, stamp] of snapshotWorkspace(dir)) {
+    if (before.get(full) === stamp) continue;
+    const relPath = NodePath.relative(dir, full).split(NodePath.sep).join("/");
+    // 工作区初始化时自带的说明文件不算助手产物。
+    if (relPath === "项目说明.txt") continue;
+    let bytes = 0;
+    try { bytes = NodeFs.statSync(full).size; } catch { bytes = 0; }
+    touched.push({ full, relPath, name: NodePath.basename(full), bytes });
+  }
+  return touched;
+}
+
+// ---------- 一轮改动的 diff：跑前记 HEAD，跑完给「合并前审阅」用 ----------
+
+function gitInfo(dir) {
+  if (!dir) return null;
+  try {
+    const top = gitSync(["rev-parse", "--show-toplevel"], dir);
+    const head = gitSync(["rev-parse", "HEAD"], dir);
+    return { top, head };
+  } catch {
+    return null; // 不是 git 仓库就退化成文件清单
+  }
+}
+
+function captureTurnDiff(dir, before) {
+  if (!dir) return null;
+  const after = gitInfo(dir);
+  if (!after) return null;
+  try {
+    const parts = [];
+    let stat = "";
+    if (before?.head && before.head !== after.head) {
+      // 助手自己 commit 了也要能看见：先取提交之间的差异。
+      parts.push(gitSync(["diff", "--no-color", "--unified=3", `${before.head}..${after.head}`], dir));
+      stat = gitSync(["diff", "--stat", `${before.head}..${after.head}`], dir);
+    }
+    const working = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+    if (working) {
+      parts.push(working);
+      stat = [stat, gitSync(["diff", "--stat", "HEAD"], dir)].filter(Boolean).join("\n");
+    }
+    const status = gitSync(["status", "--porcelain", "-uall"], dir);
+    const untracked = parseUntracked(status).slice(0, 50);
+    const patch = parts.filter(Boolean).join("\n");
+    if (!patch && !untracked.length) return null;
+    const cap = DIFF_PATCH_CAP;
+    return {
+      headBefore: before?.head ?? "",
+      headAfter: after.head,
+      stat: stat.trim(),
+      patch: patch.length > cap ? `${patch.slice(0, cap)}\n…（diff 过长，已截断）` : patch,
+      untracked,
+      // 未跟踪文件没有 diff 可看，这里留一份内容快照，面板里能直接看新文件写了什么。
+      untrackedFiles: snapshotUntracked(dir, untracked),
+      truncated: patch.length > cap,
+      at: now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+const DIFF_PATCH_CAP = 120_000;
+// 存进消息记录的快照要小：db.json / /api/state 会带着它走，按需看完整内容走 diff 接口。
+const DIFF_FILE_CAP = 32 * 1024;
+const DIFF_SNAPSHOT_TOTAL_CAP = 256 * 1024;
+
+// 读一小段文本用于「新文件预览」：超过上限截断，二进制只留元信息。
+function readTextSnapshot(full, cap = DIFF_FILE_CAP) {
+  let stat;
+  try {
+    stat = NodeFs.statSync(full);
+  } catch {
+    return null;
+  }
+  if (!stat.isFile()) return { bytes: stat.size, content: "", truncated: false, binary: true, note: "不是普通文件，已跳过" };
+  const take = Math.min(stat.size, cap);
+  let buf;
+  try {
+    const fd = NodeFs.openSync(full, "r");
+    try {
+      buf = Buffer.alloc(take);
+      NodeFs.readSync(fd, buf, 0, take, 0);
+    } finally {
+      NodeFs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  if (buf.subarray(0, Math.min(buf.length, 8000)).includes(0)) {
+    return { bytes: stat.size, content: "", truncated: false, binary: true, note: "二进制文件，不展开内容" };
+  }
+  return {
+    bytes: stat.size,
+    content: buf.toString("utf8"),
+    truncated: stat.size > cap,
+    binary: false,
+    note: stat.size > cap ? `文件较大，只显示前 ${Math.round(cap / 1024)}KB` : "",
+  };
+}
+
+function snapshotUntracked(dir, names) {
+  const out = [];
+  let total = 0;
+  for (const name of names) {
+    if (total >= DIFF_SNAPSHOT_TOTAL_CAP) break;
+    const full = safeWorkspacePath(dir, name);
+    if (!full) continue;
+    const snap = readTextSnapshot(full, Math.min(DIFF_FILE_CAP, DIFF_SNAPSHOT_TOTAL_CAP - total));
+    if (!snap) continue;
+    total += Buffer.byteLength(snap.content);
+    out.push({ path: name, ...snap });
+  }
+  return out;
+}
+
+// ---------- 统一 diff 接口：各类 scope 都拼成同一份结构给前端 ----------
+
+const DIFF_API_PATCH_CAP = 2 * 1024 * 1024;
+const DIFF_API_FILE_CAP = 2 * 1024 * 1024;
+const DIFF_API_TOTAL_CAP = 5 * 1024 * 1024;
+const DIFF_API_MAX_FILES = 400;
+
+function untrackedNames(dir) {
+  try {
+    // -uall：未跟踪目录展开成具体文件，否则新建的 src/ 只会出现一个目录名。
+    return parseUntracked(gitSync(["status", "--porcelain", "-uall"], dir));
+  } catch {
+    return [];
+  }
+}
+
+function emptyDiffPayload(projectId, scope, reason) {
+  return {
+    projectId,
+    scope,
+    stat: "",
+    truncated: false,
+    skippedFiles: 0,
+    files: [],
+    summary: diffSummary([]),
+    reason,
+    generatedAt: now(),
+  };
+}
+
+function collectDirDiff(dir, options = {}) {
+  const { baseRef = "", includeWorking = false, includeUntracked = false } = options;
+  const parts = [];
+  let stat = "";
+  if (baseRef) {
+    try {
+      const text = gitSync(["diff", "--no-color", "--unified=3", baseRef], dir);
+      if (text) {
+        parts.push(text);
+        stat = gitSync(["diff", "--stat", baseRef], dir);
+      }
+    } catch {
+      /* 分支还没建/没有差异 */
+    }
+  }
+  if (includeWorking) {
+    try {
+      const text = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+      if (text) {
+        parts.push(text);
+        stat = [stat, gitSync(["diff", "--stat", "HEAD"], dir)].filter(Boolean).join("\n");
+      }
+    } catch {
+      /* 没有提交历史 */
+    }
+  }
+  let patch = parts.filter(Boolean).join("\n");
+  const truncated = patch.length > DIFF_API_PATCH_CAP;
+  if (truncated) patch = patch.slice(0, DIFF_API_PATCH_CAP);
+  const parsed = patch ? parseUnifiedDiff(patch) : { files: [] };
+  const all = parsed.files ?? [];
+  const files = all.slice(0, DIFF_API_MAX_FILES);
+  let skippedFiles = all.length - files.length;
+
+  if (includeUntracked) {
+    let total = 0;
+    for (const name of untrackedNames(dir)) {
+      if (files.length >= DIFF_API_MAX_FILES || total >= DIFF_API_TOTAL_CAP) {
+        skippedFiles += 1;
+        continue;
+      }
+      const full = safeWorkspacePath(dir, name);
+      if (!full) continue;
+      const snap = readTextSnapshot(full, Math.min(DIFF_API_FILE_CAP, DIFF_API_TOTAL_CAP - total));
+      if (!snap) {
+        skippedFiles += 1;
+        continue;
+      }
+      total += Buffer.byteLength(snap.content);
+      files.push(
+        syntheticFile({
+          path: name,
+          content: snap.content,
+          bytes: snap.bytes,
+          truncated: snap.truncated,
+          binary: snap.binary,
+          note: snap.note,
+        }),
+      );
+    }
+  }
+
+  return { stat: stat.trim(), truncated, skippedFiles, files, summary: diffSummary(files) };
+}
+
+function buildTurnDiffPayload(project, message) {
+  const diff = message.diff ?? {};
+  const parsed = diff.patch ? parseUnifiedDiff(diff.patch) : { files: [] };
+  const files = [...(parsed.files ?? [])];
+  const seen = new Set(files.map((file) => file.path));
+  if ((diff.untrackedFiles ?? []).length) {
+    for (const snap of diff.untrackedFiles) {
+      if (seen.has(snap.path)) continue;
+      files.push(syntheticFile(snap));
+    }
+  } else {
+    // 老记录只留了文件名，没有内容快照。
+    for (const name of diff.untracked ?? []) {
+      if (seen.has(name)) continue;
+      files.push(syntheticFile({ path: name, note: "这条记录生成时没保存新文件内容，可到工作区查看实际文件" }));
+    }
+  }
+  return {
+    projectId: project.id,
+    scope: "turn",
+    messageId: message.id,
+    title: message.title ?? "",
+    head: diff.headAfter ?? "",
+    stat: diff.stat ?? "",
+    truncated: Boolean(diff.truncated),
+    skippedFiles: 0,
+    files,
+    summary: diffSummary(files),
+    at: diff.at ?? message.at ?? now(),
+    generatedAt: now(),
+  };
+}
+
+// 助手写完文件统一问一句：要不要放进资料区。问之前不登记资产。
+// 代写落盘：写进工作区，再按既有流程问用户要不要传资料区。
+function landHostWrite(project, file, content, name, by) {
+  NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
+  NodeFs.writeFileSync(file, content, "utf8");
+  if (!project) return;
+  const relPath = NodePath.relative(workspaceFor(project.id), file).split(NodePath.sep).join("/");
+  queueUploadQuestion(project, { relPath, name, by, bytes: Buffer.byteLength(content), sourcePath: file });
+}
+
+// 回写 fs/write_text_file 的 JSON-RPC 应答。进程已经没了就静默丢弃。
+function replyHostWrite(client, requestId, ok, message = "写文件失败") {
+  try {
+    client?.child?.stdin?.write(
+      `${JSON.stringify(
+        ok
+          ? { jsonrpc: "2.0", id: requestId, result: {} }
+          : { jsonrpc: "2.0", id: requestId, error: { code: -32000, message } },
+      )}\n`,
+    );
+  } catch {
+    /* 子进程已经退出 */
+  }
+}
+
+function queueUploadQuestion(project, { relPath, name, by, bytes, sourcePath = "" }) {
+  if (!project || !name) return null;
+  const waiting = [...pendingUploads.values()].some(
+    (item) =>
+      item.projectId === project.id &&
+      (item.path === relPath || (sourcePath && item.sourcePath === sourcePath)),
+  );
+  if (waiting) return null;
+  // 资料区里已经有同名文件就不再重复问，避免每轮都弹。
+  if ((project.files ?? []).some((item) => item.name === name)) return null;
+  // 用户已经对「这一份内容」说过不上传，就别在跑完后再问一次。
+  // 同一个文件在 fs 回调和快照扫描里的相对路径可能不同，用真实路径当键最稳。
+  const skipKey = sourcePath || relPath;
+  if (Number(project.uploadSkips?.[skipKey]) === Number(bytes)) return null;
+  const folder = resolveArtifactFolder(project, name, "");
+  const question = postMessage(project, {
+    channel: "collab", author: by, role: "assistant", kind: "question",
+    title: "要上传到资料区吗",
+    text: `「${name}」已经生成。上传后会自动分类到「${folder}」，在资料区就能看到。`,
+    consequence: "不上传的话只留在工作区，不占资料区。",
+    options: [
+      { id: "upload", letter: "A", label: "上传，自动分类", detail: `放进「${folder}」` },
+      { id: "skip", letter: "B", label: "先不上传", detail: "只留在工作区" },
+    ],
+    reason: "", answer: null,
+    uploadPending: true,
+  });
+  pendingUploads.set(question.id, {
+    projectId: project.id, path: relPath, name, by, bytes, folder, sourcePath,
+  });
+  return question;
 }
 
 // ---------- worktree 并行：每个 Agent 一个独立工作区 ----------
@@ -2811,6 +3806,8 @@ const acpSessions = new Map();
 const executions = new Map();
 // 助手写出来的文件先挂在这里，等用户点「上传」才登记进资料区。
 const pendingUploads = new Map();
+// 助手要覆盖已有文件时，先把写请求挂起，等用户确认后再落盘。
+const pendingWrites = new Map();
 
 function readProviderInstance(instanceId) {
   // 演示助手：随应用自带，走真 ACP 协议，不需要登录，用来验证整条链路。
@@ -3234,6 +4231,63 @@ function cleanAcpEnvironment() {
   return env;
 }
 
+// session/load 有的适配器会一直不回：先等 5 秒，超时就换新会话继续，别把整轮卡死。
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject({ code: "timeout", message: "等待超时" }), ms);
+    Promise.resolve(promise).then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+// MCP 的启动命令在界面上是一行，这里按引号规则拆成 command + args。
+function splitCommandLine(text) {
+  const out = [];
+  let current = "";
+  let quote = null;
+  for (const char of String(text ?? "")) {
+    if (quote) {
+      if (char === quote) quote = null;
+      else current += char;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (/\s/.test(char)) {
+      if (current) {
+        out.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += char;
+  }
+  if (current) out.push(current);
+  return out;
+}
+
+// 项目里启用的 MCP 服务，开新会话时一并交给助手。
+function mcpServersFor(project) {
+  const list = Array.isArray(project?.config?.mcp) ? project.config.mcp : [];
+  return list
+    .filter((server) => server?.enabled !== false && String(server?.command ?? "").trim())
+    .slice(0, 8)
+    .map((server) => {
+      const [command, ...args] = splitCommandLine(server.command);
+      return { name: String(server.label || command).slice(0, 40), command, args, env: [] };
+    });
+}
+
 function sessionKeyFor(instanceId, workspaceDir, scope = "") {
   return `${instanceId}::${workspaceDir ?? ""}${scope ? `::${scope}` : ""}`;
 }
@@ -3278,8 +4332,9 @@ function applyModelToClient(client, model) {
   return Promise.resolve(false);
 }
 
-function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "") {
+function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "", project = null) {
   const cacheKey = sessionKeyFor(instanceId, workspaceDir, scope);
+  const mcpServers = mcpServersFor(project);
   const wantedModel = model || defaultModelFor(instanceId);
   // 同一助手在不同工作区各起一个会话，worktree 并行时才不会串。
   const existing = acpSessions.get(cacheKey);
@@ -3324,10 +4379,34 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
       model: wantedModel,
       configOptions: null,
       models: null,
+      // 这一轮是否已经开始产出：cancel 在开始前发会被 CLI 忽略，先记着，等第一个 update 再发。
+      turnActive: false,
+      cancelPending: false,
+      // 助手开的终端会话，按 terminalId 存。
+      terminals: new Map(),
       onText: null,
       onPermission: null,
-      answerPermission: null,
-      writePermission: null,
+      // 按 question.id 存正在等的权限请求：一条会话里可能连着来好几个，谁被点就回谁。
+      pendingPermissions: new Map(),
+      // 按 JSON-RPC requestId 存写回函数。多张权限卡可能同时在场，不能共用一个槽位。
+      permissionWriters: new Map(),
+      cancelPermission(requestId) {
+        const write = client.permissionWriters.get(requestId);
+        if (!write) return false;
+        write({ outcome: "cancelled" });
+        return true;
+      },
+      // 停在「这一轮还没开始」的时候，先把取消记下来；等助手真的开始产出再发 session/cancel。
+      cancelTurn() {
+        if (!client.sessionId) return false;
+        if (!client.turnActive) {
+          client.cancelPending = true;
+          return true;
+        }
+        client.cancelPending = false;
+        client.notify("session/cancel", { sessionId: client.sessionId });
+        return true;
+      },
       send(method, params) {
         const id = nextId++;
         return new Promise((done, fail) => {
@@ -3339,6 +4418,10 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
         child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
       },
       close() {
+        for (const term of client.terminals?.values() ?? []) {
+          try { term.child?.kill(); } catch { /* 已经退了 */ }
+        }
+        client.terminals?.clear();
         if (!child.killed) child.kill();
         acpSessions.delete(cacheKey);
       },
@@ -3385,8 +4468,18 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
         }
         if (message.method === "session/update") {
           const update = message.params?.update;
+          // 助手第一次吐出 update 才算这一轮真的开始了；之前记下的取消这时才发得出去。
+          if (!client.turnActive) {
+            client.turnActive = true;
+            if (client.cancelPending) {
+              client.cancelPending = false;
+              client.notify("session/cancel", { sessionId: client.sessionId });
+            }
+          }
           if (update?.sessionUpdate === "agent_message_chunk" && typeof update.content?.text === "string") {
             client.onText?.(update.content.text);
+          } else if (update?.sessionUpdate === "agent_thought_chunk" && typeof update.content?.text === "string") {
+            client.onThought?.(update.content.text);
           } else if (update?.sessionUpdate === "tool_call" || update?.sessionUpdate === "tool_call_update") {
             const paths = [];
             for (const location of update.locations ?? []) {
@@ -3395,33 +4488,178 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
             for (const key of ["path", "file_path", "filePath"]) {
               if (typeof update.rawInput?.[key] === "string") paths.push(update.rawInput[key]);
             }
+            const name = String(update.title ?? update.kind ?? "").trim();
             client.onTool?.({
-              title: String(update.title ?? update.kind ?? "").trim(),
+              toolId: String(update.toolCallId ?? update.toolId ?? ""),
+              title: name,
+              name,
+              kind: String(update.kind ?? "").trim(),
               paths,
               status: update.status ?? "",
+              input: shortJson(update.rawInput, 3000),
+              output: shortJson(update.rawOutput, 4000),
             });
+          } else if (update?.sessionUpdate === "usage_update") {
+            client.onUsage?.(update);
+          } else if (update?.sessionUpdate === "session_info_update") {
+            client.onSessionInfo?.(update);
+          } else if (update?.sessionUpdate === "available_commands_update") {
+            client.availableCommands = Array.isArray(update.availableCommands)
+              ? update.availableCommands
+              : client.availableCommands;
+          } else if (update?.sessionUpdate === "config_option_update") {
+            client.configOptions = update.configOptions ?? client.configOptions;
           }
           continue;
         }
         if (message.method === "session/request_permission") {
           const requestId = message.id;
-          // 职责分开：writePermission 只管写回协议；answerPermission 只管接用户点选。
-          // 注意：writePermission 写完**不能**顺带把 answerPermission 清掉。
-          // onPermission 一返回就会立刻调 writePermission（见下面这行 then），
-          // 如果这里清空，用户过几秒再点「Always Allow」时就没有入口了，
-          // 结果是 UI 显示「已拍板」、助手却一直等——这正是之前卡住的原因。
-          client.writePermission = (outcome) => {
+          // 每个 requestId 各有一个写回函数：一条会话里可能有多个权限请求同时等待回答，
+          // 共用一个槽位会导致「点 A 却回了 B」。写完只删自己的那条。
+          const write = (outcome) => {
+            if (!client.permissionWriters.has(requestId)) return;
+            client.permissionWriters.delete(requestId);
             child.stdin.write(
               `${JSON.stringify({ jsonrpc: "2.0", id: requestId, result: { outcome } })}\n`,
             );
-            client.writePermission = null;
-            // 不能在这里清掉 onPermission：一轮里 CodeBuddy 可能连续发多个权限请求
-            // （第一条命令没找到 node，它马上又试第二条）。清掉之后第二个请求找不到处理函数，
-            // 会被当成 cancelled 立刻回给 CLI，整轮直接中止——表现就是用户点了允许，助手却停了。
           };
-          void Promise.resolve(client.onPermission?.(message.params)).then((outcome) => {
-            client.writePermission?.(outcome ?? { outcome: "cancelled" });
+          client.permissionWriters.set(requestId, write);
+          // 不能在这里清掉 onPermission：一轮里 CodeBuddy 可能连续发多个权限请求
+          // （第一条命令没找到 node，它马上又试第二条）。清掉之后第二个请求找不到处理函数，
+          // 会被当成 cancelled 立刻回给 CLI，整轮直接中止——表现就是用户点了允许，助手却停了。
+          void Promise.resolve(client.onPermission?.(message.params, requestId)).then((outcome) => {
+            write(outcome ?? { outcome: "cancelled" });
           });
+          continue;
+        }
+        // 助手问「可用的工作区根目录有哪些」，只把当前项目工作区给它。
+        if (message.method === "roots/list" && message.id !== undefined) {
+          const roots = [];
+          if (client.workspaceDir) {
+            roots.push({
+              uri: pathToFileURL(client.workspaceDir).href,
+              name: NodePath.basename(client.workspaceDir) || "工作区",
+            });
+          }
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { roots } })}\n`);
+          continue;
+        }
+        // 助手要用终端：在项目工作区起子进程，输出实时进运行卡里的「终端」卡片。
+        if (message.method === "terminal/create" && message.id !== undefined) {
+          const reply = (result) =>
+            child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+          const fail = (text) =>
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: text } })}\n`,
+            );
+          const running = [...client.terminals.values()].filter((term) => !term.exitStatus).length;
+          if (running >= 4) {
+            fail("同时最多运行 4 个终端");
+            continue;
+          }
+          const command = String(message.params?.command ?? "").trim();
+          if (!command) {
+            fail("没有给命令");
+            continue;
+          }
+          const baseDir = client.workspaceDir || APP_DIR;
+          const requested = String(message.params?.cwd ?? "").trim();
+          const cwd = (requested && safeWorkspacePath(baseDir, requested)) || baseDir;
+          const args = (Array.isArray(message.params?.args) ? message.params.args : []).map(String);
+          const env = cleanAcpEnvironment();
+          for (const pair of message.params?.env ?? []) {
+            if (pair?.name) env[String(pair.name)] = String(pair.value ?? "");
+          }
+          const limit = Number(message.params?.outputByteLimit) > 0 ? Number(message.params.outputByteLimit) : 200_000;
+          const term = {
+            id: `term_${randomUUID().slice(0, 8)}`,
+            label: [command, ...args].join(" "),
+            output: "",
+            truncated: false,
+            exitStatus: null,
+            waiters: [],
+            child: null,
+          };
+          const pushCard = (status, force = false) => {
+            // 输出是一块块来的，别每个 chunk 都推一次，400ms 合并一次就够看了。
+            if (!force && status === "in_progress" && Date.now() - lastCardAt < 400) return;
+            lastCardAt = Date.now();
+            const title = `终端 · ${term.label}`.slice(0, 80);
+            client.onTool?.({
+              toolId: `terminal:${term.id}`,
+              title,
+              name: title,
+              kind: "terminal",
+              status,
+              input: term.label.slice(0, 500),
+              output: term.output.slice(-4000),
+            });
+          };
+          let lastCardAt = 0;
+          try {
+            term.child = NodeChildProcess.spawn(command, args, { cwd, env, shell: false, windowsHide: true });
+          } catch (error) {
+            fail(error?.message ?? "终端启动失败");
+            continue;
+          }
+          const onData = (chunk) => {
+            term.output += chunk.toString();
+            if (term.output.length > limit) {
+              term.output = term.output.slice(-limit);
+              term.truncated = true;
+            }
+            pushCard("in_progress");
+          };
+          term.child.stdout?.on("data", onData);
+          term.child.stderr?.on("data", onData);
+          term.child.on("error", (error) => {
+            term.output += `\n${error?.message ?? "终端出错"}`;
+          });
+          term.child.on("exit", (code, signal) => {
+            term.exitStatus = { exitCode: code ?? null, signal: signal ?? null };
+            pushCard(code === 0 ? "completed" : "failed", true);
+            for (const wake of term.waiters.splice(0)) wake(term.exitStatus);
+          });
+          client.terminals.set(term.id, term);
+          pushCard("in_progress");
+          reply({ terminalId: term.id });
+          continue;
+        }
+        if (message.method === "terminal/output" && message.id !== undefined) {
+          const term = client.terminals.get(String(message.params?.terminalId ?? ""));
+          const body = term
+            ? { jsonrpc: "2.0", id: message.id, result: { output: term.output, truncated: term.truncated, exitStatus: term.exitStatus } }
+            : { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "没有这个终端" } };
+          child.stdin.write(`${JSON.stringify(body)}\n`);
+          continue;
+        }
+        if (message.method === "terminal/wait_for_exit" && message.id !== undefined) {
+          const term = client.terminals.get(String(message.params?.terminalId ?? ""));
+          const reply = (result) =>
+            child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result })}\n`);
+          if (!term) {
+            child.stdin.write(
+              `${JSON.stringify({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "没有这个终端" } })}\n`,
+            );
+          } else if (term.exitStatus) {
+            reply(term.exitStatus);
+          } else {
+            term.waiters.push(reply);
+          }
+          continue;
+        }
+        if (message.method === "terminal/kill" && message.id !== undefined) {
+          const term = client.terminals.get(String(message.params?.terminalId ?? ""));
+          try { term?.child?.kill(); } catch { /* 已经退了 */ }
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} })}\n`);
+          continue;
+        }
+        if (message.method === "terminal/release" && message.id !== undefined) {
+          const terminalId = String(message.params?.terminalId ?? "");
+          const term = client.terminals.get(terminalId);
+          try { term?.child?.kill(); } catch { /* 已经退了 */ }
+          client.terminals.delete(terminalId);
+          child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: {} })}\n`);
           continue;
         }
         // 助手读文件：从项目工作区读，回 content。
@@ -3434,58 +4672,46 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
           child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content } })}\n`);
           continue;
         }
-        // 助手写文件：先落到工作区，再问用户要不要上传到资料区。
+        // 助手写文件：新文件直接落盘；要覆盖已有文件时先问用户。
         // 不在写的时候直接登记资产——用户没同意之前，资料区不该多出一份文件。
         if (message.method === "fs/write_text_file" && message.id !== undefined) {
           const file = safeWorkspacePath(client.workspaceDir, message.params?.path);
           if (process.env.DEBUG_LOGIN) console.error("[fs write]", message.params?.path, "=>", file);
+          const content = String(message.params?.content ?? "");
+          // Windows 下 ACP 传的是反斜杠路径，只按 "/" 切会把整条绝对路径当成文件名。
+          const name = String(message.params?.path ?? "").split(/[\\/]/).pop() || "新文件";
+          const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(workspaceRoot(), p.id)));
+          if (file && project && NodeFs.existsSync(file)) {
+            let existing = null;
+            try { existing = NodeFs.readFileSync(file, "utf8"); } catch { existing = null; }
+            if (existing !== null && existing !== content) {
+              const by = executions.get(client.activeRunId)?.agentName ?? "助手";
+              const question = postMessage(project, {
+                channel: "collab", author: by, role: "assistant", kind: "question",
+                title: "要覆盖已有文件吗",
+                text: `「${name}」已经存在，助手这次要写入新内容（${Buffer.byteLength(content)} 字节）。覆盖后原内容会被替换。`,
+                consequence: "不覆盖的话这一轮写文件会失败，助手会收到「用户拒绝」。",
+                options: [
+                  { id: "overwrite", letter: "A", label: "覆盖写入", detail: "用助手的新内容替换" },
+                  { id: "deny", letter: "B", label: "不要覆盖", detail: "保留原文件" },
+                ],
+                reason: "", answer: null,
+                writePending: true,
+              });
+              pendingWrites.set(question.id, {
+                client, requestId: message.id, file, content, projectId: project.id, name, by,
+              });
+              continue;
+            }
+          }
           let ok = false;
           if (file) {
             try {
-              NodeFs.mkdirSync(NodePath.dirname(file), { recursive: true });
-              NodeFs.writeFileSync(file, String(message.params?.content ?? ""), "utf8");
+              landHostWrite(project, file, content, name, executions.get(client.activeRunId)?.agentName ?? "助手");
               ok = true;
-              const project = db.projects.find((p) => client.workspaceDir?.startsWith(NodePath.join(workspaceRoot(), p.id)));
-              // Windows 下 ACP 传的是反斜杠路径，只按 "/" 切会把整条绝对路径当成文件名。
-              const name = String(message.params?.path ?? "").split(/[\\/]/).pop() || "新文件";
-              if (project) {
-                const content = String(message.params?.content ?? "");
-                const relPath = NodePath.relative(workspaceFor(project.id), file).split(NodePath.sep).join("/");
-                const folder = resolveArtifactFolder(project, name, "");
-                const by = executions.get(client.activeRunId)?.agentName ?? "助手";
-                const already = [...pendingUploads.values()].find(
-                  (item) => item.projectId === project.id && item.path === relPath,
-                );
-                if (!already) {
-                  const question = postMessage(project, {
-                    channel: "collab", author: by, role: "assistant", kind: "question",
-                    title: "要上传到资料区吗",
-                    text: `「${name}」已经生成。上传后会自动分类到「${folder}」，在资料区就能看到。`,
-                    consequence: "不上传的话只留在工作区，不占资料区。",
-                    options: [
-                      { id: "upload", letter: "A", label: "上传，自动分类", detail: `放进「${folder}」` },
-                      { id: "skip", letter: "B", label: "先不上传", detail: "只留在工作区" },
-                    ],
-                    reason: "", answer: null,
-                    runId: client.activeRunId ?? null,
-                    instanceId: client.id,
-                    sessionKey: cacheKey,
-                    uploadPending: true,
-                  });
-                  pendingUploads.set(question.id, {
-                    projectId: project.id, path: relPath, name, by,
-                    size: `${content.length} 字`, folder,
-                  });
-                }
-                save();
-                broadcast();
-              }
             } catch { ok = false; }
           }
-          const reply = ok
-            ? { jsonrpc: "2.0", id: message.id, result: {} }
-            : { jsonrpc: "2.0", id: message.id, error: { code: -32000, message: "写文件失败" } };
-          child.stdin.write(`${JSON.stringify(reply)}\n`);
+          replyHostWrite(client, message.id, ok);
           continue;
         }
       }
@@ -3493,6 +4719,11 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
     child.stderr.on("data", () => {});
     child.on("error", (error) => finish({ code: "spawn", message: error.message }, null));
     child.on("exit", (code, signal) => {
+      // 进程没了，还没答的权限请求再点也没意义，直接清账，别让卡片一直挂着。
+      client.pendingPermissions?.clear();
+      for (const [questionId, item] of [...pendingWrites]) {
+        if (item.client === client) pendingWrites.delete(questionId);
+      }
       for (const entry of waiting.values()) {
         entry.fail({ code: "exited", message: `助手退出（${code ?? signal}）` });
       }
@@ -3505,32 +4736,42 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
       try {
         await client.send("initialize", {
           protocolVersion: 1,
-          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true } },
+          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: true },
         });
         client.notify("notifications/initialized", {});
         const saved = db.acpSessions?.[cacheKey];
         // CodeBuddy 的模型跟会话绑死；模型变了就开新会话，避免把上次的无效模型带回来。
         const keepSaved = providerKind(instanceId) === "codebuddy" ? wantedModel === saved?.model : true;
         if (saved?.sessionId && keepSaved) {
-          // 服务重启后恢复上下文：优先 session/load，失败则退回新会话。
+          // 服务重启后恢复上下文：优先 session/load；5 秒没回就换新会话，别把整轮卡死。
+          let resumed = null;
           try {
-            const resumed = await client.send("session/load", {
-              sessionId: saved.sessionId,
-              transcript: saved.transcript ?? [],
-              cwd: acpCwd,
-              mcpServers: [],
-            });
-            client.sessionId = resumed?.sessionId ?? saved.sessionId;
+            resumed = await withTimeout(
+              client.send("session/load", {
+                sessionId: saved.sessionId,
+                transcript: saved.transcript ?? [],
+                cwd: acpCwd,
+                mcpServers,
+              }),
+              5000,
+            );
           } catch {
-            const fresh = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
+            resumed = null;
+          }
+          if (resumed?.sessionId) {
+            client.sessionId = resumed.sessionId;
+            client.contextRestored = true;
+          } else {
+            const fresh = await client.send("session/new", { cwd: acpCwd, mcpServers });
             client.sessionId = fresh.sessionId;
             client.configOptions = fresh.configOptions ?? null;
             client.models = fresh.models ?? null;
-            db.acpSessions[cacheKey] = { sessionId: client.sessionId, transcript: [] };
+            client.contextRestored = false;
+            db.acpSessions[cacheKey] = { sessionId: client.sessionId, model: wantedModel, transcript: [] };
             save();
           }
         } else {
-          const session = await client.send("session/new", { cwd: acpCwd, mcpServers: [] });
+          const session = await client.send("session/new", { cwd: acpCwd, mcpServers });
           client.sessionId = session.sessionId;
           client.configOptions = session.configOptions ?? null;
           client.models = session.models ?? null;
@@ -3683,7 +4924,7 @@ async function startCodeBuddyLogin() {
   const pty = loadPty();
   const instance = readProviderInstance("codebuddy");
   const cli = codeBuddyCliPath();
-  if (!pty) return { status: "failed", url: "", message: "这台电脑缺少登录组件，请更新同舟" };
+  if (!pty) return { status: "failed", url: "", message: "这台电脑缺少登录组件，请更新 Arrow" };
   if (!instance?.config?.commandPath || !cli) {
     return { status: "failed", url: "", message: "没找到 CodeBuddy Code，请先在一键配置里添加它" };
   }
@@ -3784,6 +5025,7 @@ function t3ProviderInstances() {
         name: instance.displayName ?? id,
         message: "T3 Code 里已配好",
         instanceId: id,
+        path: instance?.config?.commandPath ?? "",
       }));
   } catch {
     return [];
@@ -3852,105 +5094,117 @@ function traeLoginState(force = false) {
 
 function runScan() {
   return new Promise((resolve) => {
+    const script = NodePath.join(ONECLICK_DIR, "oneclick.mjs");
+    // 打包版只带 app/ 目录，oneclick.mjs 可能不在；这时不能连本机已配好的执行器一起丢掉，
+    // 否则「重新检测」永远返回 0 个助手，用户明明装着 Agent 也会被告知没检测到。
+    if (!NodeFs.existsSync(script)) {
+      return resolve(buildScanResult("", "安装包没带 oneclick.mjs，改用内置检测", false));
+    }
     NodeChildProcess.execFile(
       process.execPath,
-      ["oneclick.mjs", "scan"],
+      [script, "scan"],
       { cwd: ONECLICK_DIR, timeout: 20_000, windowsHide: true },
       (error, stdout, stderr) => {
         const raw = `${stdout ?? ""}\n${stderr ?? ""}`;
-        if (error && !stdout) return resolve({ ok: false, items: [], raw });
-        const scanned = raw
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter(Boolean)
-          .map((line) => {
-            const parts = line.split(/\s{2,}/);
-            return { status: parts[0] ?? "unknown", name: parts[1] ?? line, message: parts.slice(2).join("  ") };
-          })
-          .filter((item) => item.name);
-        // 演示助手是内置模块（不拉起任何 CLI），单独标注成「演示」，
-        // 让它和真实检测到的本机助手一眼可分，而不是混在里面冒充。
-        const merged = new Map();
-        merged.set("Arrow 演示助手", {
-          status: "demo",
-          name: "Arrow 演示助手",
-          message: "内置演示，不调用本机 CLI",
-          instanceId: "demo",
-          builtin: true,
-        });
-        // Codex 需要两样东西：本体的 codex 命令 + ACP 适配器。
-        // 只查适配器会把「装了适配器但没装 Codex」误判成可用，选中后必然失败。
-        const codexAdapter = NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js");
-        const hasCodexCli = commandExists("codex");
-        const hasCodexAdapter = NodeFs.existsSync(codexAdapter);
-        if (hasCodexCli && hasCodexAdapter) {
-          merged.set("Codex", {
-            status: "configured",
-            name: "Codex",
-            message: "本机 Codex，模型按 Agent 设置切换",
-            instanceId: "codex",
-          });
-        } else if (hasCodexCli || hasCodexAdapter) {
-          merged.set("Codex", {
-            status: "needs_install",
-            name: "Codex",
-            message: hasCodexAdapter ? "缺 Codex 本体：先装 codex 命令" : "缺 ACP 适配器：codex-acp",
-            instanceId: "codex",
-          });
-        }
-        if (commandExists("claude")) {
-          merged.set("Claude Code", {
-            status: "configured",
-            name: "Claude Code",
-            message: "本机 Claude Code",
-            instanceId: "claude",
-          });
-        }
-        for (const provider of customModelList()) {
-          merged.set(provider.name, {
-            status: "configured",
-            name: provider.name,
-            message: "OpenAI 兼容 API",
-            instanceId: `${CUSTOM_API_PREFIX}${provider.id}`,
-          });
-        }
-        for (const item of t3ProviderInstances()) merged.set(item.name, item);
-        for (const item of scanned) {
-          const found = [...merged.values()].find(
-            (current) => current.name === item.name || current.instanceId === item.name,
-          );
-          if (found) {
-            if (item.status === "configured") {
-              merged.set(found.name, { ...found, ...item, instanceId: found.instanceId });
-            }
-            continue;
-          }
-          // Trae 的 ACP 服务谁都能起，所以探测一律是 ready；真正调模型要企业版旗舰版席位。
-          // 不核登录状态的话，下拉里会摆着一个点了必失败的「可用」项。
-          if (item.name === "Trae CLI" && item.status === "ready") {
-            const login = traeLoginState();
-            if (!login.loggedIn) {
-              merged.set(item.name, {
-                ...item,
-                status: "needs_login",
-                message: login.reason || "仅企业版旗舰版可用；装了也调不了模型",
-              });
-              continue;
-            }
-          }
-          merged.set(item.name, item);
-        }
-        const result = { ok: true, items: [...merged.values()], raw };
-        scanCache = { at: now(), result };
-        try {
-          NodeFs.writeFileSync(SCAN_CACHE_FILE, JSON.stringify(scanCache));
-        } catch {
-          /* 缓存写不进去不影响扫描结果 */
-        }
-        resolve(result);
+        resolve(buildScanResult(String(stdout ?? ""), raw, Boolean(error && !stdout)));
       },
     );
   });
+}
+
+/** 把 oneclick scan 的输出并进内置检测结果；扫描脚本不在或跑挂时，内置检测仍然照常出结果。 */
+function buildScanResult(stdout, raw, failed) {
+  // 只解析 stdout 里 oneclick scan 的输出行：stderr 的告警、以及「命令:」续行都不是条目。
+  const known = new Set(["configured", "ready", "needs_install", "needs_login", "not_found", "unreachable", "not_acp"]);
+  const scanned = String(stdout ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const parts = line.split(/\s{2,}/);
+      return { status: parts[0] ?? "unknown", name: parts[1] ?? "", message: parts.slice(2).join("  ") };
+    })
+    .filter((item) => known.has(item.status) && item.name);
+  // 演示助手是内置模块（不拉起任何 CLI），单独标注成「演示」，
+  // 让它和真实检测到的本机助手一眼可分，而不是混在里面冒充。
+  const merged = new Map();
+  merged.set("Arrow 演示助手", {
+    status: "demo",
+    name: "Arrow 演示助手",
+    message: "内置演示，不调用本机 CLI",
+    instanceId: "demo",
+    builtin: true,
+  });
+  // Codex 需要两样东西：本体的 codex 命令 + ACP 适配器。
+  // 只查适配器会把「装了适配器但没装 Codex」误判成可用，选中后必然失败。
+  const codexAdapter = NodePath.resolve(APP_DIR, "../tools/codex-acp/node_modules/codex-acp/codex-acp.js");
+  const hasCodexCli = commandExists("codex");
+  const hasCodexAdapter = NodeFs.existsSync(codexAdapter);
+  if (hasCodexCli && hasCodexAdapter) {
+    merged.set("Codex", {
+      status: "configured",
+      name: "Codex",
+      message: "本机 Codex，模型按 Agent 设置切换",
+      instanceId: "codex",
+    });
+  } else if (hasCodexCli || hasCodexAdapter) {
+    merged.set("Codex", {
+      status: "needs_install",
+      name: "Codex",
+      message: hasCodexAdapter ? "缺 Codex 本体：先装 codex 命令" : "缺 ACP 适配器：codex-acp",
+      instanceId: "codex",
+    });
+  }
+  if (commandExists("claude")) {
+    merged.set("Claude Code", {
+      status: "configured",
+      name: "Claude Code",
+      message: "本机 Claude Code",
+      instanceId: "claude",
+    });
+  }
+  for (const provider of customModelList()) {
+    merged.set(provider.name, {
+      status: "configured",
+      name: provider.name,
+      message: "OpenAI 兼容 API",
+      instanceId: `${CUSTOM_API_PREFIX}${provider.id}`,
+    });
+  }
+  for (const item of t3ProviderInstances()) merged.set(item.name, item);
+  for (const item of scanned) {
+    const found = [...merged.values()].find(
+      (current) => current.name === item.name || current.instanceId === item.name,
+    );
+    if (found) {
+      if (item.status === "configured") {
+        merged.set(found.name, { ...found, ...item, instanceId: found.instanceId });
+      }
+      continue;
+    }
+    // Trae 的 ACP 服务谁都能起，所以探测一律是 ready；真正调模型要企业版旗舰版席位。
+    // 不核登录状态的话，下拉里会摆着一个点了必失败的「可用」项。
+    if (item.name === "Trae CLI" && item.status === "ready") {
+      const login = traeLoginState();
+      if (!login.loggedIn) {
+        merged.set(item.name, {
+          ...item,
+          status: "needs_login",
+          message: login.reason || "仅企业版旗舰版可用；装了也调不了模型",
+        });
+        continue;
+      }
+    }
+    merged.set(item.name, item);
+  }
+  const result = { ok: !failed, items: [...merged.values()], raw };
+  scanCache = { at: now(), result };
+  try {
+    NodeFs.writeFileSync(SCAN_CACHE_FILE, JSON.stringify(scanCache));
+  } catch {
+    /* 缓存写不进去不影响扫描结果 */
+  }
+  return result;
 }
 
 // 本机各家 CLI 的模型配置：格式各不相同，能读就读，读不到就留空，绝不猜。
@@ -4060,6 +5314,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         createdAt: now(),
       };
       db.accounts = [...(db.accounts ?? []), created];
+      adoptLocalIdentity(created);
       save();
       setAuthCookie(res, created);
       return json(res, 200, { ok: true, account: accountView(created) });
@@ -4072,6 +5327,10 @@ const server = NodeHttp.createServer(async (req, res) => {
       const found = (db.accounts ?? []).find((item) => item.email === email);
       if (!found || !verifyPassword(password, found.passHash)) {
         return json(res, 401, { error: "邮箱或密码不对" });
+      }
+      if (adoptLocalIdentity(found)) {
+        save();
+        broadcast();
       }
       setAuthCookie(res, found);
       return json(res, 200, { ok: true, account: accountView(found) });
@@ -4091,13 +5350,14 @@ const server = NodeHttp.createServer(async (req, res) => {
       const me = personOf(req);
       if ((authRequired() && !account) || me.guest) {
         return json(res, 200, {
+          seq: pushSeq,
           projects: [],
           agents: [],
           me,
-          needsJoin: Boolean(me.guest) && hostMode === "local",
+          needsJoin: false,
           needsLogin: Boolean(authRequired() && !account),
           auth: { required: authRequired(), account: null },
-          host: { mode: hostMode, storage: store.mode, pairing: hostMode === "local" },
+          host: { mode: hostMode, storage: store.mode, pairing: false },
           online: Math.max(devices().length, 1),
           devices: devices(),
           net: { code: "", machine: MACHINE, urls: hostMode === "local" ? lanUrls() : [], port: PORT },
@@ -4106,24 +5366,87 @@ const server = NodeHttp.createServer(async (req, res) => {
           teamAssistant: { ...TEAM_ASSISTANT, platform: true },
         });
       }
+      // 断线续传：带上 ?since=<seq> 就只回这段之后的增量；补不上（超出缓冲）才让前端重拉快照。
+      const sinceText = url.searchParams.get("since");
+      if (sinceText !== null) {
+        const since = Number(sinceText);
+        const oldest = deltaLog.length ? deltaLog[0].seq : pushSeq + 1;
+        if (!Number.isFinite(since) || since < oldest - 1) {
+          return json(res, 200, { reset: true, seq: pushSeq });
+        }
+        // 前端序号比服务端还新 = 服务重启过，补不了，让它重拉快照。
+        if (since > pushSeq) return json(res, 200, { reset: true, seq: pushSeq });
+        const merged = new Map();
+        const dropped = new Set();
+        for (const entry of deltaLog) {
+          if (entry.seq <= since) continue;
+          for (const id of entry.removedProjects) {
+            merged.delete(id);
+            dropped.add(id);
+          }
+          for (const item of entry.projects) {
+            const slot = merged.get(item.id) ?? { upserts: new Map(), removed: new Set() };
+            for (const message of item.upserts) slot.upserts.set(message.id, message);
+            for (const id of item.removed) slot.removed.add(id);
+            merged.set(item.id, slot);
+          }
+        }
+        const at = now();
+        const projects = [];
+        for (const [id, slot] of merged) {
+          const source = db.projects.find((p) => p.id === id);
+          if (!source) continue;
+          const live = source.typing && source.typing.until > at ? source : { ...source, typing: undefined };
+          projects.push({
+            id,
+            meta: { ...projectMeta(live), isAdmin: isAdmin(source, me.name), mentionUnread: mentionUnread(source, me.name) },
+            upserts: [...slot.upserts.values()],
+            removed: [...slot.removed],
+            order: (source.messages ?? []).map((message) => message.id),
+          });
+        }
+        const live = devices();
+        return json(res, 200, {
+          type: "delta",
+          seq: pushSeq,
+          at,
+          online: Math.max(live.length, 1),
+          devices: live,
+          executions: activityExecutions(),
+          projects,
+          removedProjects: [...dropped],
+        });
+      }
       const at = now();
       if (!me.guest && !me.account) setPersonCookie(res, me.id);
+      // 有界快照：默认只回最近 80 条消息，更早的走 /api/projects/:id/messages?before= 分页。
+      const wantedLimit = Number(url.searchParams.get("limit"));
+      const messageLimit = Number.isFinite(wantedLimit) && wantedLimit > 0
+        ? Math.min(Math.max(Math.trunc(wantedLimit), 10), 400)
+        : 80;
       const projects = db.projects.map((p) => {
         const live = p.typing && p.typing.until > at ? p : { ...p, typing: undefined };
-        return { ...live, isAdmin: isAdmin(p, me.name), mentionUnread: mentionUnread(p, me.name) };
+        const all = live.messages ?? [];
+        const window = all.slice(-messageLimit);
+        return {
+          ...live,
+          messages: window,
+          hasMoreMessages: all.length > window.length,
+          isAdmin: isAdmin(p, me.name),
+          mentionUnread: mentionUnread(p, me.name),
+        };
       });
-      const executionList = [...executions.values()]
-        .filter((ex) => ex.status === "working" || ex.status === "waiting" || now() - ex.updatedAt < 5 * 60_000)
-        .sort((a, b) => b.startedAt - a.startedAt);
+      const executionList = activityExecutions();
       const live = devices();
       return json(res, 200, {
+        seq: pushSeq,
         projects,
         agents: db.agents,
         me,
-        needsJoin: Boolean(me.guest) && hostMode === "local",
+        needsJoin: false,
         needsLogin: authRequired() && !account,
         auth: { required: authRequired(), account: accountView(account) },
-        host: { mode: hostMode, storage: store.mode, pairing: hostMode === "local" },
+        host: { mode: hostMode, storage: store.mode, pairing: false },
         online: Math.max(live.length, 1),
         devices: live,
         net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: hostMode === "local" ? lanUrls() : [], interfaces: hostMode === "local" ? lanInterfaces() : [], port: PORT },
@@ -4168,7 +5491,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         storage: store.mode,
         blobs: blobs.mode,
         authRequired: authRequired(),
-        pairing: hostMode === "local",
+        pairing: false,
         canSwitch: canSwitchHost(req, account),
         defaultMode: DEFAULT_HOST_MODE,
         port: PORT,
@@ -4278,7 +5601,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
       });
-      res.write(`data: ${JSON.stringify({ type: "hello", me: me.name, online: devices().length })}\n\n`);
+      res.write(`data: ${JSON.stringify({ type: "hello", me: me.name, seq: pushSeq, online: devices().length })}\n\n`);
       const client = { res, personId: me.id, ip: clientIp(req), at: Date.now() };
       clients.set(res, client);
       broadcast();
@@ -4320,6 +5643,119 @@ const server = NodeHttp.createServer(async (req, res) => {
       save();
       broadcast();
       return json(res, 201, { project });
+    }
+
+    // 检查点：列出 / 手动打点 / 预览差异 / 回滚
+    const checkpointMatch = pathname.match(/^\/api\/projects\/([^/]+)\/checkpoints(?:\/([^/]+))?(?:\/(diff|restore))?$/);
+    if (checkpointMatch) {
+      const project = findProject(checkpointMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const checkpointId = checkpointMatch[2];
+      const op = checkpointMatch[3];
+
+      if (!checkpointId && req.method === "GET") {
+        const wanted = Number(url.searchParams.get("limit"));
+        const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.trunc(wanted), 200) : 50;
+        return json(res, 200, { checkpoints: (project.checkpoints ?? []).slice(0, limit) });
+      }
+
+      if (!checkpointId && req.method === "POST") {
+        const body = await readBody(req);
+        const agentId = String(body.agentId ?? "");
+        const dir = agentId && project.parallel
+          ? agentWorktree(project.id, agentId)
+          : workspaceFor(project.id);
+        const checkpoint = recordCheckpoint(project, dir, {
+          label: String(body.label ?? ""),
+          agentId: agentId || null,
+        });
+        if (!checkpoint) return json(res, 409, { error: "这个工作区还不是 git 仓库，打不了检查点" });
+        save();
+        broadcast();
+        return json(res, 201, { checkpoint });
+      }
+
+      const checkpoint = (project.checkpoints ?? []).find((item) => item.id === checkpointId);
+      if (!checkpoint) return json(res, 404, { error: "没有这个检查点" });
+      const dir = checkpointWorkspace(project, checkpoint);
+
+      if (op === "diff" && req.method === "GET") {
+        const info = gitInfo(dir);
+        if (!info) return json(res, 200, emptyDiffPayload(project.id, "checkpoint", "这个目录还不是 git 仓库，没有可对比的改动"));
+        return json(res, 200, {
+          projectId: project.id,
+          scope: "checkpoint",
+          checkpointId: checkpoint.id,
+          head: info.head,
+          ...collectDirDiff(dir, { baseRef: checkpoint.sha, includeUntracked: true }),
+          generatedAt: now(),
+        });
+      }
+
+      if (op === "restore" && req.method === "POST") {
+        const body = await readBody(req);
+        try {
+          const result = restoreCheckpoint(dir, checkpoint.sha, { force: Boolean(body.force) });
+          if (result.conflict.length) {
+            return json(res, 409, {
+              error: "有些文件在检查点之后又被改过，确认要覆盖再回滚",
+              conflict: result.conflict,
+            });
+          }
+          postMessage(project, {
+            channel: "collab",
+            author: "Arrow",
+            role: "system",
+            kind: "text",
+            text: `已回滚到检查点「${checkpoint.label}」：恢复 ${result.restored.length} 个文件，清掉 ${result.removed.length} 个之后新增的文件。`,
+          });
+          save();
+          broadcast();
+          return json(res, 200, { ok: true, restored: result.restored, removed: result.removed, conflict: [] });
+        } catch (error) {
+          return json(res, 409, { error: String(error.message ?? error).slice(0, 300) });
+        }
+      }
+
+      return json(res, 404, { error: "没有这个操作" });
+    }
+
+    // 统一 diff 视图：一轮改动 / 当前工作区 / 某位 Agent 的 worktree / 分支对比
+    const diffRoute = pathname.match(/^\/api\/projects\/([^/]+)\/diff$/);
+    if (diffRoute && req.method === "GET") {
+      const project = findProject(diffRoute[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const scope = String(url.searchParams.get("scope") ?? "working");
+      try {
+        if (scope === "turn") {
+          const messageId = String(url.searchParams.get("messageId") ?? "");
+          const message = (project.messages ?? []).find((item) => item.id === messageId);
+          if (!message) return json(res, 404, { error: "没有这条记录" });
+          return json(res, 200, buildTurnDiffPayload(project, message));
+        }
+        const agentId = String(url.searchParams.get("agent") ?? "");
+        const dir = scope === "worktree" || scope === "branch"
+          ? agentWorktree(project.id, agentId || (project.assistants ?? [])[0]?.id || "agent")
+          : workspaceFor(project.id);
+        if (!dir) return json(res, 404, { error: "没有可对比的目录" });
+        const info = gitInfo(dir);
+        if (!info) return json(res, 200, emptyDiffPayload(project.id, scope, "这个目录还不是 git 仓库，没有可对比的改动"));
+        const payload = collectDirDiff(dir, {
+          baseRef: scope === "branch" ? (agentId ? `main...agent/${agentId}` : "HEAD") : "",
+          includeWorking: scope !== "branch",
+          includeUntracked: scope !== "branch",
+        });
+        return json(res, 200, {
+          projectId: project.id,
+          scope,
+          agentId: agentId || null,
+          head: info.head,
+          ...payload,
+          generatedAt: now(),
+        });
+      } catch (error) {
+        return json(res, 409, { error: `读取差异失败：${String(error.stderr ?? error.message ?? error).slice(0, 300)}` });
+      }
     }
 
     // 并行工作区：查看 / 合并 / 丢弃
@@ -4443,6 +5879,18 @@ const server = NodeHttp.createServer(async (req, res) => {
           ...(Array.isArray(body.handoffChain) ? { handoffChain: body.handoffChain.map(String) } : {}),
         });
         return json(res, 200, { ok: true, id: msg.id });
+      }
+
+      // 更早消息分页：before=<messageId> 往前取一页，避免整包重拉。
+      if (action === "messages" && req.method === "GET") {
+        const before = String(url.searchParams.get("before") ?? "");
+        const wanted = Number(url.searchParams.get("limit"));
+        const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.max(Math.trunc(wanted), 10), 200) : 60;
+        const all = project.messages ?? [];
+        const cut = before ? all.findIndex((m) => m.id === before) : all.length;
+        const end = cut < 0 ? 0 : cut;
+        const start = Math.max(0, end - limit);
+        return json(res, 200, { messages: all.slice(start, end), hasMore: start > 0 });
       }
 
       if (action === "messages" && req.method === "POST") {
@@ -4876,6 +6324,12 @@ const server = NodeHttp.createServer(async (req, res) => {
           detail: String(body.detail ?? "").trim(),
           enabled: true,
         };
+        if (section === "mcp") {
+          // MCP 服务靠启动命令跑起来，没有命令留着也没有意义。
+          const command = String(body.command ?? "").trim();
+          if (!command) return json(res, 400, { error: "MCP 服务要写启动命令" });
+          item.command = command;
+        }
         project.config[section].push(item);
         save();
         broadcast();
@@ -4916,12 +6370,16 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
     }
 
-    const messageMatch = pathname.match(/^\/api\/projects\/([^/]+)\/messages\/([^/]+)\/(stop|revert)$/);
+    const messageMatch = pathname.match(/^\/api\/projects\/([^/]+)\/messages\/([^/]+)\/(stop|revert|resend)$/);
     if (messageMatch && req.method === "POST") {
       const project = findProject(messageMatch[1]);
       if (!project) return json(res, 404, { error: "没有这个项目" });
       const ok =
-        messageMatch[3] === "stop" ? stopRun(project, messageMatch[2]) : revertResult(project, messageMatch[2]);
+        messageMatch[3] === "stop"
+          ? stopRun(project, messageMatch[2])
+          : messageMatch[3] === "resend"
+            ? resendRun(project, messageMatch[2])
+            : revertResult(project, messageMatch[2]);
       if (!ok) return json(res, 400, { error: "这一步现在不能这样改" });
       save();
       broadcast();
@@ -5272,6 +6730,28 @@ const server = NodeHttp.createServer(async (req, res) => {
             };
           }),
         );
+        // T3 配置里已经配好的执行器（CodeBuddy Code 等）同样算「本机有」：
+        // 它们不靠 PATH 找命令，只查 where 会漏掉，设置页就会说没检测到。
+        for (const item of t3ProviderInstances()) {
+          if (found.some((current) => current.id === item.instanceId)) continue;
+          const registeredAgent = db.agents.find((a) => a.instanceId === item.instanceId) ?? null;
+          const models = cliModels(item.instanceId);
+          found.push({
+            id: item.instanceId,
+            label: item.name,
+            cmd: item.instanceId,
+            found: true,
+            path: item.path ?? "",
+            version: "",
+            registered: Boolean(registeredAgent),
+            agentId: registeredAgent?.id ?? "",
+            savedName: registeredAgent?.name ?? "",
+            savedModel: registeredAgent?.model ?? "",
+            models,
+            configuredModel: models[0]?.id ?? "",
+            modelSource: models[0]?.source ?? "",
+          });
+        }
         detectCache = { at: now(), data: found };
       }
       return json(res, 200, { agents: detectCache.data, checkedAt: detectCache.at });
@@ -5683,14 +7163,27 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
 }
 
 function serveStatic(pathname, res) {
-  const relative = pathname === "/" ? "/index.html" : pathname;
-  const filePath = NodePath.join(PUBLIC_DIR, NodePath.normalize(relative).replace(/^([/\\])+/, ""));
-  if (!filePath.startsWith(PUBLIC_DIR)) {
+  // 根路径托管 React 构建产物；没有扩展名的路径交给前端路由回退到 index.html。
+  const root = PUBLIC_DIR;
+  let relative = pathname;
+  if (!relative || relative === "/") relative = "/index.html";
+  const filePath = NodePath.join(root, NodePath.normalize(relative).replace(/^([/\\])+/, ""));
+  if (!filePath.startsWith(root)) {
     res.writeHead(403).end("Forbidden");
     return;
   }
   NodeFs.readFile(filePath, (error, data) => {
     if (error) {
+      if (!NodePath.extname(relative)) {
+        NodeFs.readFile(NodePath.join(root, "index.html"), (fallbackError, html) => {
+          if (fallbackError) {
+            res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("页面不存在");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": MIME[".html"], "Cache-Control": "no-store" }).end(html);
+        });
+        return;
+      }
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" }).end("页面不存在");
       return;
     }

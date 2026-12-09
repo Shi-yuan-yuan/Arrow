@@ -1,0 +1,17 @@
+你在 Windows 上，仓库根目录是当前工作目录。这是一个只读审查任务：不要修改、新建、删除任何文件，不要 git 操作。
+
+审查对象：app/server.mjs 里新加的「检查点（checkpoint）」实现，包括：
+- ensureWorkspaceGit / checkpointTempIndex / gitRun / snapshotGitTree
+- recordCheckpoint / finishCheckpoint / diffFileList / checkpointWorkspace / listWorkspaceFiles / restoreCheckpoint
+- 路由段 /api/projects/:id/checkpoints（GET 列表、POST 打点、GET :id/diff、POST :id/restore）
+- 两处自动打点：scheduleRealReply 与 scheduleCodexReply 里的 recordCheckpoint 调用
+
+请重点找这些类别的问题，按严重度排序，每条给「文件:行号 + 问题 + 触发条件 + 修复建议」：
+1. 数据安全：会不会误删工作区以外的文件；路径越界；符号链接；空目录处理
+2. git 用法：临时索引会不会串到真实索引；commit-tree 缺 author 会怎样；大文件/二进制；CRLF 与 autocrlf 导致的误判冲突
+3. 并发：两次回滚同时跑；回滚与 Agent 正在写文件重叠；checkpoint 列表被并发写
+4. 正确性：冲突判定是否会漏报（文件被删后又新建同名、大小写差异、仅权限变化）
+5. 内存与体量：单项目 50 个检查点会不会让 db.json 过大；ls-tree 全量读是否可接受
+6. 可用性：非 git 工作区、git 未安装、工作区目录被移动后的表现
+
+输出格式：中文，先给一段 3 行以内的总体结论，再给编号问题列表（最多 10 条，按严重度）。不要泛泛而谈，每条都要能落到具体代码位置。

@@ -1,0 +1,374 @@
+// 服务端 /api/state 返回的数据形状。
+// 字段大多是可选的：服务端会持续加字段，前端按需读取，不因为多一个字段就崩。
+
+export interface Person {
+  id?: string;
+  name: string;
+  color?: string;
+  role?: string;
+  guest?: boolean;
+  machine?: string;
+  at?: number;
+}
+
+export interface Account {
+  id: string;
+  email: string;
+  name: string;
+  color?: string;
+}
+
+export interface Member {
+  id?: string;
+  name: string;
+  role?: string;
+  color?: string;
+}
+
+export interface Assistant {
+  id: string;
+  name: string;
+  role?: string;
+  color?: string;
+  capability?: string;
+  instanceId?: string;
+  agentId?: string;
+  artifactFolder?: string;
+  primary?: boolean;
+  model?: string;
+  online?: boolean;
+  transport?: string;
+  models?: Array<{ id: string; label?: string }>;
+  [key: string]: unknown;
+}
+
+export interface Mention {
+  name: string;
+  kind?: string;
+}
+
+export interface MessageOption {
+  id: string;
+  letter?: string;
+  label: string;
+  detail?: string;
+  recommend?: boolean;
+}
+
+export interface MessageAnswer {
+  id?: string;
+  label?: string;
+  cancelled?: boolean;
+}
+
+export interface ToolCall {
+  id?: string;
+  kind?: string;
+  name?: string;
+  status?: string;
+  input?: string;
+  output?: string;
+  duration?: number;
+  [key: string]: unknown;
+}
+
+export interface Message {
+  id: string;
+  channel?: string;
+  author?: string;
+  role?: string;
+  kind?: string;
+  at?: number;
+  text?: string;
+  title?: string;
+  lines?: string[];
+  mentions?: Mention[];
+  seenBy?: string[];
+  answer?: MessageAnswer | null;
+  state?: string;
+
+  // 问答卡
+  options?: MessageOption[];
+  effects?: string;
+  consequence?: string;
+  reason?: string;
+  command?: string;
+  acpRequestId?: string;
+
+  // 运行卡 / 结果卡
+  stopped?: boolean;
+  interrupted?: boolean;
+  stopReason?: string;
+  tools?: ToolCall[];
+  // 过程留痕：执行期间跑过的命令与改过的文件
+  activities?: Array<{ kind?: string; title?: string; status?: string; exitCode?: number | null; output?: string; at?: number }>;
+  attempts?: number;
+  autoContinued?: number;
+  incomplete?: boolean;
+  timedOut?: boolean;
+  files?: string[];
+  minutes?: string;
+  usage?: { used?: number; size?: number };
+  reverted?: boolean;
+  diff?: { patch?: string; untracked?: string[] };
+  truncated?: boolean;
+  fullBytes?: number;
+
+  // 助手信息
+  meta?: string;
+  platform?: boolean;
+  dispatchedBy?: string;
+  name?: string;
+  instanceId?: string;
+
+  [key: string]: unknown;
+}
+
+export interface Task {
+  id: string;
+  title?: string;
+  state?: string;
+  owner?: string;
+  at?: number;
+  kind?: string;
+  due?: string;
+  note?: string;
+  source?: string;
+  archived?: boolean;
+  [key: string]: unknown;
+}
+
+export interface PlanItem {
+  id: string;
+  title?: string;
+  owner?: string;
+  state?: string;
+  at?: number;
+  archived?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Announcement {
+  id: string;
+  author?: string;
+  title?: string;
+  text?: string;
+  at?: number;
+  readBy?: string[];
+  [key: string]: unknown;
+}
+
+export interface AssetFile {
+  id: string;
+  name?: string;
+  folder?: string;
+  size?: number | string;
+  at?: number;
+  by?: string;
+  path?: string;
+  key?: string;
+  storage?: string;
+  remoteAgent?: string;
+  [key: string]: unknown;
+}
+
+export interface TypingState {
+  author?: string;
+  name?: string;
+  until: number;
+}
+
+export interface ConfigItem {
+  id: string;
+  label?: string;
+  detail?: string;
+  command?: string;
+  enabled?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  goal?: string;
+  createdAt?: number;
+  messages: Message[];
+  members?: Member[];
+  assistants?: Assistant[];
+  tasks?: Task[];
+  plan?: PlanItem[];
+  announcements?: Announcement[];
+  files?: AssetFile[];
+  assetFolders?: string[];
+  config?: Record<string, ConfigItem[]>;
+  parallel?: boolean;
+  flow?: string;
+  askBeforeRun?: boolean;
+  typing?: TypingState;
+  isAdmin?: boolean;
+  mentionUnread?: number;
+  hasMoreMessages?: boolean;
+  [key: string]: unknown;
+}
+
+export interface Device {
+  name?: string;
+  machine?: string;
+  ip?: string;
+  at?: number;
+  [key: string]: unknown;
+}
+
+export interface Execution {
+  id: string;
+  projectId?: string;
+  projectName?: string;
+  runId?: string;
+  agentName?: string;
+  status?: string;
+  startedAt?: number;
+  step?: string;
+  files?: string[];
+  output?: string;
+  thought?: string;
+  tools?: ToolCall[];
+  usage?: { used?: number; size?: number };
+  [key: string]: unknown;
+}
+
+// Agent 设置：全局配置里的 Agent，和本机扫描结果、模型清单。
+export interface AgentConfig {
+  id: string;
+  name: string;
+  role?: string;
+  capability?: string;
+  artifactFolder?: string;
+  instanceId?: string;
+  model?: string;
+  color?: string;
+  primary?: boolean;
+  status?: string;
+  [key: string]: unknown;
+}
+
+export interface ScanItem {
+  status?: string;
+  name?: string;
+  message?: string;
+  instanceId?: string;
+  builtin?: boolean;
+  [key: string]: unknown;
+}
+
+export interface ModelEntry {
+  id: string;
+  label?: string;
+  note?: string;
+  [key: string]: unknown;
+}
+
+export interface ModelProvider {
+  instanceId: string;
+  label?: string;
+  kind?: string;
+  models?: ModelEntry[];
+  current?: string;
+  reason?: string;
+}
+
+export interface ModelsPayload {
+  providers?: ModelProvider[];
+  agents?: Array<{ id: string; name?: string; instanceId?: string; providerLabel?: string; providerKind?: string; model?: string }>;
+}
+
+export interface WorktreeInfo {
+  agentId: string;
+  agentName?: string;
+  branch?: string;
+  changed?: number;
+  ahead?: number;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface Snapshot {
+  seq: number;
+  projects: Project[];
+  agents: Assistant[];
+  me: Person;
+  needsJoin: boolean;
+  needsLogin: boolean;
+  auth: { required: boolean; account: Account | null };
+  host: { mode: string; storage?: string; pairing?: boolean };
+  online: number;
+  devices: Device[];
+  net: {
+    code: string;
+    machine: string;
+    urls: string[];
+    interfaces?: unknown[];
+    port?: number;
+  };
+  mentionUnread: number;
+  executions: Execution[];
+  avatars?: Record<string, string>;
+  teamAssistant?: Assistant;
+}
+
+export interface DeltaProject {
+  id: string;
+  meta: Omit<Project, "messages">;
+  upserts: Message[];
+  removed: string[];
+  order?: string[];
+}
+
+export interface DeltaPayload {
+  type?: "delta";
+  seq: number;
+  at?: number;
+  projects?: DeltaProject[];
+  removedProjects?: string[];
+  online?: number;
+  devices?: Device[];
+  executions?: Execution[];
+  reset?: boolean;
+}
+
+export interface CheckpointFile {
+  path: string;
+  status?: string;
+  additions?: number;
+  deletions?: number;
+  [key: string]: unknown;
+}
+
+export interface Checkpoint {
+  id: string;
+  at?: number;
+  label?: string;
+  messageId?: string;
+  agentId?: string;
+  head?: string;
+  files?: CheckpointFile[];
+  summary?: { files?: number; additions?: number; deletions?: number };
+  restorable?: boolean;
+  [key: string]: unknown;
+}
+
+export interface CheckpointRestoreResult {
+  ok?: boolean;
+  restored?: string[];
+  removed?: string[];
+  conflict?: unknown[];
+  [key: string]: unknown;
+}
+
+export type ViewId =
+  | "collab"
+  | "team"
+  | "activity"
+  | "plan"
+  | "tasks"
+  | "related"
+  | "assets";

@@ -1,9 +1,9 @@
 {
   "name": "tongzhou",
-  "version": "0.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
-  "description": "Arrow · 团队协作台预览版",
+  "description": "Arrow · 团队协作台",
   "scripts": {
     "start": "node server.mjs --open",
     "shot": "node tools/shot.mjs"
