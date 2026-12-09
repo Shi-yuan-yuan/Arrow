@@ -49,7 +49,15 @@ function ThemeToggle() {
   );
 }
 
-export function Topbar({ project }: { project: Project }) {
+export function Topbar({
+  project,
+  railOpen,
+  onToggleRail,
+}: {
+  project: Project;
+  railOpen: boolean;
+  onToggleRail: () => void;
+}) {
   const view = useApp((store) => store.view);
   const setView = useApp((store) => store.setView);
   const me = useApp((store) => store.data?.me?.name ?? "我");
@@ -80,6 +88,16 @@ export function Topbar({ project }: { project: Project }) {
             <i style={{ background: live ? "#2f9e6e" : "#c9a227" }} />
             {live ? "实时同步" : "重连中"}
           </span>
+          <button
+            className="icon-btn"
+            type="button"
+            title={railOpen ? "收起项目配置" : "展开项目配置"}
+            aria-label={railOpen ? "收起项目配置" : "展开项目配置"}
+            aria-pressed={railOpen}
+            onClick={onToggleRail}
+          >
+            <Icon name="panel" className="size-4" />
+          </button>
           <button className="icon-btn" type="button" title="设置" aria-label="设置" onClick={() => openOverlay("settings")}>
             <Icon name="settings" className="size-4" />
           </button>
@@ -87,7 +105,7 @@ export function Topbar({ project }: { project: Project }) {
             <Icon name="spark" className="size-4" />
           </button>
           <button className="icon-btn" type="button" title="并行工作区" aria-label="并行工作区" onClick={() => openOverlay("parallel")}>
-            <Icon name="panel" className="size-4" />
+            <Icon name="folder" className="size-4" />
           </button>
           <ThemeToggle />
         </div>

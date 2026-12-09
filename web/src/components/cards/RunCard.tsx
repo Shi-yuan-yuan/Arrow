@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { RestoreTurnButton } from "@/components/RestoreTurnButton";
+import { ResumeRunButton } from "@/components/ResumeRunButton";
 import { ToolCards } from "@/components/cards/ToolCards";
 import { Modal } from "@/components/Modal";
 import type { Message, Project } from "@/lib/types";
@@ -8,7 +9,7 @@ import { useApp } from "@/store/app";
 interface Props {
   message: Message;
   project: Project;
-  onAction: (kind: "stop" | "resend") => Promise<void>;
+  onAction: (kind: "stop") => Promise<void>;
 }
 
 function statusText(status?: string) {
@@ -25,7 +26,8 @@ export function RunCard({ message, project, onAction }: Props) {
   const executions = useApp((store) => store.data?.executions ?? []);
   const [logOpen, setLogOpen] = useState(false);
   const execution = executions.find((item) => item.runId === message.id);
-  const restoreAllowed = message.state === "incomplete" || message.state === "timedOut";
+  const restoreAllowed = Boolean(message.incomplete || message.timedOut || message.interrupted);
+  const resumable = Boolean(message.stopped || message.interrupted) && Boolean(message.prompt);
 
   const steps = (message.lines ?? []).map((line) => `· ${line}`).join("\n") || "· 没有步骤记录";
   const output = execution?.output?.trim() || message.text || "这一轮还没有写回内容。";
@@ -64,15 +66,12 @@ export function RunCard({ message, project, onAction }: Props) {
           看日志
         </button>
         {restoreAllowed ? <RestoreTurnButton project={project} message={message} /> : null}
-        {stopped ? (
-          <button className="btn btn-ghost btn-sm" type="button" onClick={() => void onAction("resend")}>
-            重发
-          </button>
-        ) : (
+        {resumable ? <ResumeRunButton projectId={project.id} message={message} /> : null}
+        {!stopped ? (
           <button className="btn btn-ghost btn-sm" type="button" onClick={() => void onAction("stop")}>
             停止运行
           </button>
-        )}
+        ) : null}
       </div>
 
       {logOpen && (

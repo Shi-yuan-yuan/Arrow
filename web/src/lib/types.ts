@@ -106,6 +106,10 @@ export interface Message {
   autoContinued?: number;
   incomplete?: boolean;
   timedOut?: boolean;
+  // 被中断的一轮是否已经续跑过；prompt 是原话，续跑时服务端要用。
+  resumed?: boolean;
+  resumedAt?: number;
+  prompt?: string;
   files?: string[];
   minutes?: string;
   usage?: { used?: number; size?: number };
@@ -362,6 +366,73 @@ export interface CheckpointRestoreResult {
   removed?: string[];
   conflict?: unknown[];
   [key: string]: unknown;
+}
+
+export interface ProcessActivity {
+  kind?: string;
+  title?: string;
+  status?: string;
+  exitCode?: number | null;
+  output?: string;
+  files?: string[];
+  at?: number | null;
+}
+
+export interface ProcessFile {
+  path: string;
+  status?: string;
+  additions?: number | null;
+  deletions?: number | null;
+}
+
+export interface ProcessRun {
+  id: string;
+  kind: string;
+  at: number | null;
+  title: string;
+  status: "interrupted" | "stopped" | "timedout" | "incomplete" | "working" | "done" | string;
+  text: string;
+  stopReason?: string;
+  minutes?: string;
+  usage?: { used?: number; size?: number } | null;
+  activities: ProcessActivity[];
+  files: ProcessFile[];
+}
+
+export interface AgentProcessPayload {
+  agent: { id: string; name: string; role?: string; color?: string; instanceId?: string };
+  totals: { runs: number; commands: number; reasonings: number; files: number; additions: number; deletions: number };
+  totalRuns: number;
+  runs: ProcessRun[];
+}
+
+export interface UsageBucket {
+  turns: number;
+  used: number;
+  size: number;
+  cost: number | null;
+}
+
+export interface UsageCovered {
+  withUsage: number;
+  withoutUsage: number;
+  missingNumbers: number;
+  noTime: number;
+  noModel: number;
+  unpriced: number;
+}
+
+export interface UsagePayload {
+  total: UsageBucket;
+  byProject: Array<UsageBucket & { projectId?: string; projectName?: string }>;
+  byAgent: Array<UsageBucket & { agentName: string }>;
+  byDay: Array<UsageBucket & { day: string }>;
+  covered: UsageCovered;
+  unknownModels: string[];
+  range: { from: number | null; to: number | null };
+  price: { source: string; unit: string };
+  estimated: boolean;
+  note?: string;
 }
 
 export type ViewId =

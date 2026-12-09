@@ -1,16 +1,27 @@
-import { useState } from "react";
+import { useState, type PointerEvent as ReactPointerEvent } from "react";
 import { AssistantModal } from "@/components/AssistantModal";
 import { Avatar } from "@/components/Avatar";
 import { CheckpointsModal } from "@/components/CheckpointsModal";
 import { ConfigModal } from "@/components/ConfigModal";
 import { Icon } from "@/components/icons";
 import { InviteModal } from "@/components/InviteModal";
+import { UsageModal } from "@/components/UsageModal";
 import { CONFIG_SECTIONS } from "@/lib/configMeta";
+import { timeLabel } from "@/lib/format";
 import type { Project } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { useUi } from "@/store/ui";
 
-export function Rail({ project }: { project: Project }) {
+const RAIL_WIDTH_DEFAULT = 296;
+
+interface RailProps {
+  project: Project;
+  width: number;
+  onResize: (width: number) => void;
+  onCollapse: () => void;
+}
+
+export function Rail({ project, width, onResize, onCollapse }: RailProps) {
   const removeAssistant = useApp((store) => store.removeAssistant);
   const notify = useApp((store) => store.notify);
   const openOverlay = useUi((store) => store.open);
@@ -19,6 +30,7 @@ export function Rail({ project }: { project: Project }) {
   const [inviteOpen, setInviteOpen] = useState(false);
   const [configSection, setConfigSection] = useState<string | null>(null);
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [usageOpen, setUsageOpen] = useState(false);
   const [removing, setRemoving] = useState("");
 
   const assistants = project.assistants ?? [];
@@ -26,6 +38,7 @@ export function Rail({ project }: { project: Project }) {
   const tasks = project.tasks ?? [];
   const done = tasks.filter((task) => task.state === "done").length;
   const pending = (project.messages ?? []).filter((message) => message.kind === "question" && !message.answer).length;
+  const latest = (project.messages ?? []).at(-1);
 
   const remove = async (id: string, name: string) => {
     if (!window.confirm(`把「${name}」移出项目？已经和它聊过的记录会保留。`)) return;
@@ -40,15 +53,53 @@ export function Rail({ project }: { project: Project }) {
     }
   };
 
+  // 拖动左边缘调整宽度：往左拖变宽，往右拖变窄。界面缩放时换算回布局像素。
+  const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = width;
+    const zoom = Number.parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--ui-zoom")) || 1;
+
+    const move = (moveEvent: PointerEvent) => {
+      onResize(startWidth - (moveEvent.clientX - startX) / zoom);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", stop);
+      document.body.classList.remove("rail-resizing");
+    };
+
+    document.body.classList.add("rail-resizing");
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", stop);
+  };
+
   return (
     <aside className="rail">
+      <div
+        className="rail-grip"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整项目配置宽度，双击复位"
+        title="拖动调整宽度，双击复位"
+        onPointerDown={startResize}
+        onDoubleClick={() => onResize(RAIL_WIDTH_DEFAULT)}
+      />
+
       <div className="rail-head">
-        <h3>项目配置</h3>
-        <span>{project.parallel ? "并行已开" : "并行未开"}</span>
+        <div className="rail-title">
+          <h3>项目配置</h3>
+          <span className={`rail-state ${project.parallel ? "on" : ""}`.trim()}>
+            {project.parallel ? "并行已开" : "并行未开"}
+          </span>
+        </div>
+        <button className="icon-btn rail-toggle" type="button" title="收起项目配置" aria-label="收起项目配置" onClick={onCollapse}>
+          <Icon name="chevron" className="size-4" />
+        </button>
       </div>
 
       <div className="rail-body">
-        <div className="rail-cards">
+        <div className="rail-group">
           {CONFIG_SECTIONS.map((section) => {
             const list = project.config?.[section.id] ?? [];
             const active = list.filter((item) => item.enabled !== false).length;
@@ -61,10 +112,13 @@ export function Rail({ project }: { project: Project }) {
                   <strong>{section.title}</strong>
                   <small>{section.desc}</small>
                 </span>
-                <span className="cfg-count">{active ? `${active} 项` : "未配置"}</span>
+                <span className={`cfg-count ${active ? "is-on" : ""}`.trim()}>{active ? `${active} 项` : "未配置"}</span>
               </button>
             );
           })}
+        </div>
+
+        <div className="rail-group">
           <button className="config-card" type="button" onClick={() => setCheckpointsOpen(true)}>
             <span className="cfg-icon">
               <Icon name="history" className="size-4" />
@@ -75,6 +129,16 @@ export function Rail({ project }: { project: Project }) {
             </span>
             <span className="cfg-count">时间线</span>
           </button>
+          <button className="config-card" type="button" onClick={() => setUsageOpen(true)}>
+            <span className="cfg-icon">
+              <Icon name="chart" className="size-4" />
+            </span>
+            <span className="cfg-copy">
+              <strong>用量</strong>
+              <small>轮数、token 与估算成本</small>
+            </span>
+            <span className="cfg-count">统计</span>
+          </button>
           <button className="config-card" type="button" onClick={() => openOverlay("parallel")}>
             <span className="cfg-icon">
               <Icon name="folder" className="size-4" />
@@ -83,16 +147,16 @@ export function Rail({ project }: { project: Project }) {
               <strong>并行工作区</strong>
               <small>{project.parallel ? "每位 Agent 独立 worktree" : "开启后互不覆盖"}</small>
             </span>
-            <span className="cfg-count">{project.parallel ? "已开启" : "未开启"}</span>
+            <span className={`cfg-count ${project.parallel ? "is-on" : ""}`.trim()}>
+              {project.parallel ? "已开启" : "未开启"}
+            </span>
           </button>
         </div>
 
         <div className="rail-section">
           <div className="rail-section-head">
             <span>协作成员</span>
-            <span>
-              {members.length + assistants.length} 人
-            </span>
+            <span>{members.length + assistants.length} 人</span>
           </div>
           <div className="rail-people">
             {[...members, ...assistants].slice(0, 12).map((person) => (
@@ -129,7 +193,7 @@ export function Rail({ project }: { project: Project }) {
                       {agent.name}
                       {agent.primary ? <i className="badge warn">主</i> : null}
                     </strong>
-                    <span>{agent.role || "协作助手"}</span>
+                    <span>{agent.model ? `自报模型 · ${agent.model}` : agent.role || "协作助手"}</span>
                   </div>
                   <button
                     className="icon-btn"
@@ -167,6 +231,14 @@ export function Rail({ project }: { project: Project }) {
               <span>件等你</span>
             </div>
           </div>
+          {latest ? (
+            <div className="rail-latest" title={latest.text || ""}>
+              <span>
+                {latest.author || "系统"} · {timeLabel(latest.at)}
+              </span>
+              <p>{latest.text || "（无文字内容）"}</p>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -174,6 +246,7 @@ export function Rail({ project }: { project: Project }) {
       {inviteOpen && <InviteModal project={project} onClose={() => setInviteOpen(false)} />}
       {configSection && <ConfigModal project={project} section={configSection} onClose={() => setConfigSection(null)} />}
       {checkpointsOpen && <CheckpointsModal project={project} onClose={() => setCheckpointsOpen(false)} />}
+      {usageOpen && <UsageModal project={project} onClose={() => setUsageOpen(false)} />}
     </aside>
   );
 }

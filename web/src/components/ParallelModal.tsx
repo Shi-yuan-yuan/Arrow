@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { AgentProcessModal } from "@/components/AgentProcessModal";
 import { CheckpointsModal } from "@/components/CheckpointsModal";
 import DiffPanel from "@/components/DiffPanel";
 import { Icon } from "@/components/icons";
@@ -22,6 +23,7 @@ export function ParallelModal({ project, onClose }: { project: Project; onClose:
   const [busy, setBusy] = useState("");
   const [diff, setDiff] = useState<{ agentId: string; name: string } | null>(null);
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
+  const [processView, setProcessView] = useState<{ agentId: string; name: string } | null>(null);
 
   const load = useCallback(async () => {
     const payload = await apiGet<Payload>(`/api/projects/${encodeURIComponent(project.id)}/worktrees`);
@@ -142,6 +144,13 @@ export function ParallelModal({ project, onClose }: { project: Project; onClose:
                       <button
                         className="btn btn-ghost btn-sm"
                         type="button"
+                        onClick={() => setProcessView({ agentId: worktree.agentId, name: worktree.agentName ?? "Agent" })}
+                      >
+                        看过程
+                      </button>
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        type="button"
                         disabled={busy === worktree.agentId || (!worktree.changed && !worktree.ahead)}
                         onClick={() => void merge(worktree)}
                       >
@@ -172,6 +181,14 @@ export function ParallelModal({ project, onClose }: { project: Project; onClose:
         </button>
       </div>
       {checkpointsOpen && <CheckpointsModal project={project} onClose={() => setCheckpointsOpen(false)} />}
+      {processView && (
+        <AgentProcessModal
+          project={project}
+          agentId={processView.agentId}
+          agentName={processView.name}
+          onClose={() => setProcessView(null)}
+        />
+      )}
     </Modal>
   );
 }

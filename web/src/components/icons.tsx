@@ -118,6 +118,12 @@ const PATHS = {
       <path d="M12 7.8V12l2.8 1.8" />
     </>
   ),
+  chart: (
+    <>
+      <path d="M4 20.5h16" />
+      <path d="M7 20.5v-6M12 20.5V8M17 20.5v-9" />
+    </>
+  ),
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof PATHS;

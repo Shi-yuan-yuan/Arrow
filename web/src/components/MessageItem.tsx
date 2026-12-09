@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AgentProcessModal } from "@/components/AgentProcessModal";
 import { Avatar } from "@/components/Avatar";
 import { HandoffModal } from "@/components/HandoffModal";
 import { Icon } from "@/components/icons";
@@ -42,6 +43,7 @@ function LoginCard({ message }: { message: Message }) {
 export function MessageItem({ message, project, me, onAnswer, onAction }: Props) {
   const team = useApp((store) => store.data?.teamAssistant);
   const [handoff, setHandoff] = useState<"handoff" | "review" | null>(null);
+  const [processOpen, setProcessOpen] = useState(false);
 
   if (message.kind === "login") {
     return (
@@ -124,7 +126,9 @@ export function MessageItem({ message, project, me, onAnswer, onAction }: Props)
     <div className="msg assistant">
       <div className="a-meta">
         <Avatar name={author} color={assistant?.color ?? "#1c1c20"} size="sm" />
-        <strong>{author}</strong>
+        <button className="a-name" type="button" title="看它干过什么" onClick={() => setProcessOpen(true)}>
+          {author}
+        </button>
         {message.platform ? (
           <i className="platform-tag">平台</i>
         ) : (
@@ -143,6 +147,14 @@ export function MessageItem({ message, project, me, onAnswer, onAction }: Props)
       {body}
       {relay}
       {handoff && <HandoffModal project={project} message={message} mode={handoff} onClose={() => setHandoff(null)} />}
+      {processOpen && (
+        <AgentProcessModal
+          project={project}
+          agentId={String(message.agentId ?? assistant?.id ?? author)}
+          agentName={author}
+          onClose={() => setProcessOpen(false)}
+        />
+      )}
     </div>
   );
 }
