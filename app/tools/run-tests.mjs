@@ -6,9 +6,9 @@ import * as path from "node:path";
 const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const SUITES = [
   ["diff 解析", "app/tools/diff-parse-test.mjs"],
-  ["基础模块（配置 / 身份 / 工作区 git）", "app/tools/modules-test.mjs"],
+  ["基础模块（配置 / 身份 / 工作区 git / 租约）", "app/tools/modules-test.mjs"],
   ["用量统计", "app/tools/usage-test.mjs"],
-  ["接口回归（diff / 检查点 / 用量 / 续跑）", "app/tools/api-tests.mjs"],
+  ["接口回归（diff / 检查点 / 用量 / 续跑 / 租约）", "app/tools/api-tests.mjs"],
 ];
 
 let failed = 0;

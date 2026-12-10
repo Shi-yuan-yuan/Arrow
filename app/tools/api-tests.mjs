@@ -34,13 +34,14 @@ function makeStub(dir) {
     file,
     `const fs=require("node:fs");const path=require("node:path");
 const emit=(o)=>process.stdout.write(JSON.stringify(o)+"\\n");
+const delay=Number(process.env.STUB_DELAY_MS??0)||0;
 emit({type:"thread.started",thread_id:"t_stub"});
 emit({type:"item.completed",item:{type:"reasoning",text:"先看看资料再动手。"}});
 fs.writeFileSync(path.join(process.cwd(),"汇总.md"),"# 汇总\\n\\n读完了。\\n","utf8");
 emit({type:"item.completed",item:{type:"command_execution",command:"cat 项目说明.txt",aggregated_output:"hi",exit_code:0,status:"completed"}});
 emit({type:"item.completed",item:{type:"file_change",changes:[{path:"汇总.md"}],status:"completed"}});
 emit({type:"item.completed",item:{type:"agent_message",text:"读完了，已经整理成 汇总.md。"}});
-emit({type:"turn.completed"});
+setTimeout(()=>emit({type:"turn.completed"}),delay);
 `,
     "utf8",
   );
@@ -55,7 +56,7 @@ const STUB = makeStub(sandbox);
 let BASE = "";
 let cookie = "";
 
-function startServer(port) {
+function startServer(port, extraEnv = {}) {
   return spawn(process.execPath, [ENTRY], {
     cwd: ROOT,
     env: {
@@ -67,6 +68,7 @@ function startServer(port) {
       SUPABASE_URL: "",
       SUPABASE_SERVICE_KEY: "",
       CODEX_CLI: STUB,
+      ...extraEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -263,6 +265,83 @@ try {
   check("超时的一轮也能续跑 202", timeoutResume.status === 202 && timeoutResume.body.ok === true, JSON.stringify(timeoutResume.body).slice(0, 140));
   const incompleteResume = await call(`/api/projects/${projectId}/runs/m_incomplete/resume`, { method: "POST" });
   check("只说了打算也能续跑 202", incompleteResume.status === 202 && incompleteResume.body.ok === true, JSON.stringify(incompleteResume.body).slice(0, 140));
+
+  // ---------- 四、租约：有任务在跑时不许回滚 ----------
+  await stop(child);
+  child = startServer(port, { STUB_DELAY_MS: "5000" });
+  await ready();
+  await call("/api/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ email: "api@test.local", password: "123456" }),
+  });
+
+  const dispatched = await call(`/api/projects/${projectId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text: "@测试助手 再把资料过一遍", channel: "collab" }),
+  });
+  check("派活请求被接受", dispatched.status < 400, `${dispatched.status} ${JSON.stringify(dispatched.body).slice(0, 140)}`);
+
+  let held = null;
+  for (let i = 0; i < 40; i += 1) {
+    const leaseList = await call("/api/leases");
+    held = (leaseList.body.leases ?? [])[0] ?? null;
+    if (held) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  check("运行中的任务占用工作区租约", Boolean(held) && held.agentName === "测试助手", JSON.stringify(held));
+
+  const leasedCp = await call(`/api/projects/${projectId}/checkpoints`);
+  check("检查点列表标出占用中", (leasedCp.body.checkpoints ?? []).some((item) => item.leased === true), JSON.stringify(leasedCp.body.checkpoints?.[0] ?? null).slice(0, 160));
+
+  // 第二个任务撞上同一个工作区：应该排队，而不是抢着写。
+  const queuedDispatch = await call(`/api/projects/${projectId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({ text: "@测试助手 顺带再检查一遍", channel: "collab" }),
+  });
+  check("第二个任务派活被接受", queuedDispatch.status < 400, String(queuedDispatch.status));
+  let queuedNotice = "";
+  for (let i = 0; i < 40; i += 1) {
+    const state = await call("/api/state");
+    const p = state.body.projects.find((item) => item.id === projectId);
+    queuedNotice = (p?.messages ?? []).map((m) => String(m.text ?? "")).find((text) => text.includes("先排队")) ?? "";
+    if (queuedNotice) break;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  check("撞车时提示排队而不是并行写", queuedNotice.includes("先排队") && queuedNotice.includes("测试助手"), queuedNotice.slice(0, 120));
+
+  const blockedRestore = await call(`/api/projects/${projectId}/checkpoints/${baseCp.body.checkpoint.id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ force: true }),
+  });
+  check(
+    "占用中回滚被拒并说明原因",
+    blockedRestore.status === 409 && String(blockedRestore.body.error ?? "").includes("干活") && blockedRestore.body.lease?.agentName === "测试助手",
+    JSON.stringify(blockedRestore.body).slice(0, 200),
+  );
+
+  let drained = false;
+  for (let i = 0; i < 120; i += 1) {
+    const leaseList = await call("/api/leases");
+    const state = await call("/api/state");
+    const working = (state.body.executions ?? []).filter((item) => item.status === "working");
+    if ((leaseList.body.leases ?? []).length === 0 && working.length === 0) {
+      // 连查两次，避免两轮之间那一瞬间的空档。
+      await new Promise((r) => setTimeout(r, 300));
+      const againLeases = await call("/api/leases");
+      if ((againLeases.body.leases ?? []).length === 0) {
+        drained = true;
+        break;
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  check("排队的两轮都跑完后租约清空", drained);
+
+  const restoreAfter = await call(`/api/projects/${projectId}/checkpoints/${baseCp.body.checkpoint.id}/restore`, {
+    method: "POST",
+    body: JSON.stringify({ force: true }),
+  });
+  check("没有任务在跑时可以正常回滚", restoreAfter.status === 200 && restoreAfter.body.ok === true, JSON.stringify(restoreAfter.body).slice(0, 160));
 } catch (error) {
   console.error(error);
   failed += 1;

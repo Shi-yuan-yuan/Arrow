@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { normalizeConfig, defaultConfig, CONFIG_SECTIONS } from "../lib/config.mjs";
 import { pairCode, readCookies, signCookie, verifyCookie, hashPassword, verifyPassword } from "../lib/auth.mjs";
 import { GIT_IDENTITY, gitSync, snapshotGitTree, restoreCheckpoint, safeWorkspacePath } from "../lib/git.mjs";
+import { createLeaseRegistry, describeLease, leaseKey } from "../lib/leases.mjs";
 
 let failed = 0;
 const check = (name, ok, detail = "") => {
@@ -36,6 +37,37 @@ check("换密钥拒绝", verifyCookie(cookie, "other") === null);
 check("篡改签名拒绝", verifyCookie(`${cookie.slice(0, -1)}x`, secret) === null);
 check("缺签名拒绝", verifyCookie("abc", secret) === null);
 check("读 cookie 并解码", readCookies({ headers: { cookie: "a=1; b=%E4%B8%AD" } }).b === "中");
+
+// ---------- 工作区租约 ----------
+await (async () => {
+  const leases = createLeaseRegistry();
+  const first = leases.acquire("D:\\ws\\p1", { agentName: "小淀", label: "整理资料" });
+  check("首个任务拿到租约", first.ok && Boolean(first.lease?.token));
+  const second = leases.acquire("D:\\ws\\p1", { agentName: "阿蓝" });
+  check("同目录第二个任务被挡住", !second.ok && second.holder?.agentName === "小淀", JSON.stringify(second));
+  check("冲突话术带名字和任务", describeLease(second.holder).includes("小淀") && describeLease(second.holder).includes("整理资料"));
+  check("不同目录互不影响", leases.acquire("D:\\ws\\p2", { agentName: "阿蓝" }).ok);
+  check("同 token 重入放行", leases.acquire("D:\\ws\\p1", { agentName: "小淀" }, { token: first.lease.token }).ok);
+  check("路径大小写归同一个键", leaseKey("D:\\WS\\P1") === leaseKey("d:\\ws\\p1"));
+
+  let granted = null;
+  leases.wait("D:\\ws\\p1", { agentName: "阿蓝", label: "接手" }).then((got) => { granted = got; });
+  check("排队人数统计", leases.waitingCount("D:\\ws\\p1") === 1);
+  check("释放未知 token 不误伤", leases.release("lease_nope") === false);
+  leases.release(first.lease.token);
+  await Promise.resolve();
+  check("前一个释放后排队者接手", Boolean(granted?.lease) && granted.lease.agentName === "阿蓝", JSON.stringify(granted));
+  check("接手后占用者是排队者", leases.holder("D:\\ws\\p1")?.agentName === "阿蓝");
+  check("租约列表带目录与开始时间", leases.list().every((item) => item.key && item.since));
+  leases.release(granted.lease.token);
+  check("释放后目录空出来", leases.holder("D:\\ws\\p1") === null);
+
+  const kept = leases.acquire("D:\\ws\\p3", { agentName: "小淀" });
+  const timedOut = await leases.wait("D:\\ws\\p3", { agentName: "阿蓝" }, { timeoutMs: 25 });
+  check("排队超时会退出", timedOut.ok === false && timedOut.timedOut === true, JSON.stringify(timedOut));
+  check("超时后不再占排队位", leases.waitingCount("D:\\ws\\p3") === 0);
+  leases.release(kept.lease.token);
+})();
 
 // ---------- 工作区 git ----------
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "arrow-mod-test-"));

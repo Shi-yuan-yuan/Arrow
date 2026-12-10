@@ -29,6 +29,11 @@ import {
   listWorkspaceFiles,
   restoreCheckpoint,
 } from "./lib/git.mjs";
+import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
+
+// 工作区租约：同一目录同一时间只让一个任务写。运行中的任务重启后本来就会中断，
+// 所以只放内存，不落盘，避免留下永远释放不了的幽灵锁。
+const workspaceLeases = createLeaseRegistry();
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
@@ -1343,16 +1348,26 @@ function dispatchPrompt(userText, primary, others) {
 
 function scheduleRealReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
+  if (!project) {
+    releaseQueuedLease(options);
+    return;
+  }
   // 远端 Agent：活投给它的连接，不在这台机器上起进程。
   if (assistant.transport === "remote") return scheduleRemoteReply(projectId, userText, assistant, options);
   const instanceId = assistant.instanceId || "demo";
   // Codex 的 ACP 适配器依赖 ChatGPT 登录，本机走 CLI 更稳（模型、worktree、流式都支持）。
   if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant, options);
   if (providerKind(instanceId) === "custom") return scheduleCustomReply(projectId, userText, assistant, options);
-  setTyping(findProject(projectId), assistant.name);
 
   // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
-  const workspaceDir = project?.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
+    scheduleRealReply(projectId, userText, assistant, { ...options, leaseToken: token }),
+  );
+  if (leaseResult.queued) return;
+  const leaseToken = leaseResult.lease.token;
+  setTyping(project, assistant.name);
+
   // 同一个 CLI 实例下的不同 Agent 各自一个 ACP 会话，避免人设和上下文互相串。
   const sessionScope = assistant.id || assistant.name || "";
   const pickedModel = agentModel(assistant);
@@ -1808,7 +1823,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           text: `没能启动${assistant.name}：${error?.message ?? code}`,
         });
       }
-    });
+    })
+    .finally(() => workspaceLeases.release(leaseToken));
 }
 
 // ---------- Codex：走本机 CLI，模型和 worktree 都能按 Agent 生效 ----------
@@ -1826,9 +1842,13 @@ function codexCliPath() {
 
 function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
-  if (!project) return;
+  if (!project) {
+    releaseQueuedLease(options);
+    return;
+  }
   const cli = codexCliPath();
   if (!cli) {
+    releaseQueuedLease(options);
     postMessage(project, {
       channel: "collab", author: "Arrow", role: "system", kind: "text",
       text: "没找到本机 Codex CLI，先装好 Codex 再让这位 Agent 接活。",
@@ -1848,9 +1868,15 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     }
   }
   const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
+    scheduleCodexReply(projectId, userText, assistant, { ...options, leaseToken: token }),
+  );
+  if (leaseResult.queued) return;
+  const leaseToken = leaseResult.lease.token;
   const sessionKey = sessionKeyFor("codex", workspaceDir);
   for (const run of codexRuns.values()) {
     if (run.sessionKey === sessionKey && !run.stopped) {
+      workspaceLeases.release(leaseToken);
       postMessage(project, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
@@ -1911,6 +1937,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   const MAX_AUTO_CONTINUE = 2;
   let toolCount = 0;
   let timedOut = false;
+  const releaseLease = () => workspaceLeases.release(leaseToken);
 
   const finish = (failed) => {
     if (finished) return;
@@ -1920,11 +1947,15 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     const target = live?.messages.find((message) => message.id === run.id);
     const ex = executions.get(run.id);
     codexRuns.delete(run.id);
-    if (!live || !target) return;
+    if (!live || !target) {
+      releaseLease();
+      return;
+    }
     if (target.stopped) {
       if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
       save();
       broadcast();
+      releaseLease();
       return;
     }
     const spoke = Boolean(finalText.trim());
@@ -1966,7 +1997,8 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         `你上一条回复是：\n${carry}\n\n但你只描述了打算，没有真正执行：没有任何命令执行，也没有改动任何文件。` +
           "现在直接动手：需要读就用命令读，需要改就直接改，不要再只写计划。",
         assistant,
-        { ...options, autoContinue: autoContinue + 1 },
+        // 自动续跑属于同一条任务链，把租约 token 带上，不释放也不重新排队。
+        { ...options, autoContinue: autoContinue + 1, leaseToken },
       );
       return;
     }
@@ -1979,6 +2011,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       });
       save();
       broadcast();
+      releaseLease();
       return;
     }
     Object.assign(target, {
@@ -2020,6 +2053,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
     save();
     broadcast();
+    releaseLease();
   };
 
   timer = setTimeout(() => {
@@ -2331,9 +2365,13 @@ async function customChat(provider, model, messages, controller, options = {}) {
 function scheduleCustomReply(projectId, userText, assistant, options = {}) {
   const project = findProject(projectId);
   const provider = customModelForInstance(assistant.instanceId);
-  if (!project || !provider) return;
+  if (!project || !provider) {
+    releaseQueuedLease(options);
+    return;
+  }
   for (const running of customRuns.values()) {
     if (running.projectId === projectId && running.assistantId === assistant.id && !running.stopped) {
+      releaseQueuedLease(options);
       postMessage(project, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `${assistant.name} 还在处理上一件事。等它做完，或先点「停止运行」。`,
@@ -2344,6 +2382,11 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
 
   const model = agentModel(assistant) || provider.model;
   const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
+    scheduleCustomReply(projectId, userText, assistant, { ...options, leaseToken: token }),
+  );
+  if (leaseResult.queued) return;
+  const leaseToken = leaseResult.lease.token;
   const sessionKey = sessionKeyFor(assistant.instanceId, workspaceDir);
   const run = postMessage(project, {
     channel: "collab", author: assistant.name, role: "assistant", kind: "run",
@@ -2399,7 +2442,8 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
     .catch((error) => {
       const stopped = customRuns.get(run.id)?.stopped;
       finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error, handoffMeta(options), diffBase);
-    });
+    })
+    .finally(() => workspaceLeases.release(leaseToken));
 }
 
 function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}, diffBase = null) {
@@ -3021,6 +3065,62 @@ function workspaceFor(projectId) {
   }
   ensureWorkspaceGit(dir);
   return dir;
+}
+
+// 排队重试时如果任务已经没条件跑了（Agent 被删、CLI 没了），要把排队拿到的租约还回去。
+function releaseQueuedLease(options = {}) {
+  if (options.leaseToken) workspaceLeases.release(options.leaseToken);
+}
+
+// 排队最多等多久：前一个任务卡死时不能让后来的活无限挂着。默认 30 分钟。
+const LEASE_QUEUE_TIMEOUT_MS = Math.max(30, Number(process.env.TZ_LEASE_QUEUE_TIMEOUT_SEC ?? 1800) || 1800) * 1000;
+
+// 拿到工作区租约才开始动手；已被占用就排队，前一个释放后带着同一个 token 重新调度。
+function acquireWorkspaceLease(project, dir, assistant, userText, options, retry) {
+  const meta = {
+    kind: "run",
+    projectId: project.id,
+    agentId: assistant.id,
+    agentName: assistant.name,
+    label: String(userText ?? "").replace(/\s+/g, " ").slice(0, 80),
+  };
+  const got = workspaceLeases.acquire(dir, meta, { token: options.leaseToken });
+  if (got.ok) return { lease: got.lease };
+
+  const ahead = workspaceLeases.waitingCount(dir);
+  postMessage(project, {
+    channel: "collab", author: "Arrow", role: "system", kind: "text",
+    text: `${describeLease(got.holder)}正在这个工作区里干活，${assistant.name} 这一轮先排队${ahead ? `（前面还有 ${ahead} 个）` : ""}，等它做完自动开始。`,
+  });
+
+  workspaceLeases.wait(dir, meta, { timeoutMs: LEASE_QUEUE_TIMEOUT_MS }).then((granted) => {
+    const live = findProject(project.id);
+    if (!granted.ok) {
+      if (live) {
+        postMessage(live, {
+          channel: "collab", author: "Arrow", role: "system", kind: "text",
+          text: `${assistant.name} 排了 ${Math.round((granted.waitedMs ?? LEASE_QUEUE_TIMEOUT_MS) / 60000)} 分钟还没等到工作区，这一轮先取消；可以稍后重发。`,
+        });
+      }
+      return;
+    }
+    const release = () => workspaceLeases.release(granted.lease.token);
+    const still = live && (live.assistants ?? []).some((item) => item.id === assistant.id);
+    if (!still) {
+      release();
+      return;
+    }
+    try {
+      retry(granted.lease.token);
+    } catch (error) {
+      release();
+      postMessage(live, {
+        channel: "collab", author: "Arrow", role: "system", kind: "text",
+        text: `排队中的这一轮没能开始：${String(error?.message ?? error).slice(0, 200)}`,
+      });
+    }
+  });
+  return { queued: true };
 }
 
 // ---------- 检查点：给工作区拍快照，可按轮次回滚 ----------
@@ -5587,6 +5687,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       });
     }
 
+    // 工作区租约：同一时间谁在哪个目录里干活。界面上用来提前把冲突操作置灰。
+    if (pathname === "/api/leases" && req.method === "GET") {
+      return json(res, 200, { leases: workspaceLeases.list() });
+    }
+
     // 用量与成本：全站汇总 / 单项目汇总。成本是估算，口径由 usage.mjs 负责。
     if (pathname === "/api/usage" && req.method === "GET") {
       const result = aggregateUsage(db.projects ?? [], usageRange(url));
@@ -5627,7 +5732,7 @@ const server = NodeHttp.createServer(async (req, res) => {
             dir = "";
           }
           if (dir && !readyByDir.has(dir)) readyByDir.set(dir, Boolean(workspaceRepo(dir)));
-          return { ...item, restorable: Boolean(dir && readyByDir.get(dir)) };
+          return { ...item, restorable: Boolean(dir && readyByDir.get(dir)), leased: Boolean(dir && workspaceLeases.holder(dir)) };
         });
         return json(res, 200, { checkpoints: list });
       }
@@ -5667,6 +5772,15 @@ const server = NodeHttp.createServer(async (req, res) => {
 
       if (op === "restore" && req.method === "POST") {
         const body = await readBody(req);
+        // 有人正在这个工作区里干活时不允许回滚：force 只表示「覆盖冲突文件」，
+        // 不能拿来跨过正在跑的 Agent，否则它这一轮的改动和结论就都错位了。
+        const holder = workspaceLeases.holder(dir);
+        if (holder) {
+          return json(res, 409, {
+            error: `${describeLease(holder)}正在这个工作区里干活，等这一轮结束再回滚`,
+            lease: holder,
+          });
+        }
         try {
           const result = restoreCheckpoint(dir, checkpoint.sha, { force: Boolean(body.force) });
           if (result.conflict.length) {
@@ -5764,6 +5878,11 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
 
       if (agentId && op === "merge" && req.method === "POST") {
+        // 合并会写主工作区，丢弃会写这位 Agent 的 worktree：两边有人在跑都先拒绝。
+        const busy = workspaceLeases.holder(workspaceFor(project.id)) ?? workspaceLeases.holder(agentWorktree(project.id, agentId));
+        if (busy) {
+          return json(res, 409, { error: `${describeLease(busy)}正在这个工作区里干活，等这一轮结束再合并`, lease: busy });
+        }
         try {
           const output = mergeAgentWorktree(project.id, agentId);
           save();
@@ -5776,6 +5895,10 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
 
       if (agentId && op === "discard" && req.method === "POST") {
+        const busy = workspaceLeases.holder(agentWorktree(project.id, agentId));
+        if (busy) {
+          return json(res, 409, { error: `${describeLease(busy)}还在这个 worktree 里干活，等这一轮结束再丢弃`, lease: busy });
+        }
         try {
           discardAgentWorktree(project.id, agentId);
         } catch {
@@ -6552,6 +6675,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       return json(res, 200, {
         cacheDir: DATA_DIR,
         workspaceDir: workspaceRoot(),
+        defaultWorkspaceDir: WORKSPACE_DIR,
         dbFile: DB_FILE,
         disk,
         platform: process.platform,
