@@ -6,7 +6,15 @@ import * as path from "node:path";
 
 import { normalizeConfig, defaultConfig, CONFIG_SECTIONS } from "../lib/config.mjs";
 import { pairCode, readCookies, signCookie, verifyCookie, hashPassword, verifyPassword } from "../lib/auth.mjs";
-import { GIT_IDENTITY, gitSync, snapshotGitTree, restoreCheckpoint, safeWorkspacePath } from "../lib/git.mjs";
+import {
+  GIT_IDENTITY,
+  gitSync,
+  snapshotGitTree,
+  restoreCheckpoint,
+  revertWorkspacePatch,
+  diffAgainstTree,
+  safeWorkspacePath,
+} from "../lib/git.mjs";
 import { createLeaseRegistry, describeLease, leaseKey } from "../lib/leases.mjs";
 
 let failed = 0;
@@ -95,6 +103,57 @@ try {
 
   check("越界路径被拦截", safeWorkspacePath(dir, "../escape.txt") === null);
   check("工作区内路径放行", Boolean(safeWorkspacePath(dir, "a.txt")));
+
+  // 按轮撤销：只反向应用这一轮的 diff，之后的改动不碰。
+  const aFile = path.join(dir, "a.txt");
+  const bFile = path.join(dir, "b.txt");
+  fs.writeFileSync(aFile, "第二版\n", "utf8");
+  fs.writeFileSync(bFile, "新增\n", "utf8");
+  const turnPatch = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+  const reverted = revertWorkspacePatch(dir, turnPatch, {
+    untrackedFiles: [{ path: "b.txt", content: "新增\n", binary: false, truncated: false }],
+  });
+  check("按轮撤销恢复修改过的文件", fs.readFileSync(aFile, "utf8") === "第一版\n");
+  check("按轮撤销清掉这一轮新增的文件", !fs.existsSync(bFile));
+  check("按轮撤销报告恢复与删除", reverted.restored.includes("a.txt") && reverted.removed.includes("b.txt"));
+
+  fs.writeFileSync(aFile, "第二版\n", "utf8");
+  fs.writeFileSync(bFile, "新增\n", "utf8");
+  const turnPatch2 = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+  fs.writeFileSync(bFile, "后来改的\n", "utf8");
+  const blockedByNewFile = revertWorkspacePatch(dir, turnPatch2, {
+    untrackedFiles: [{ path: "b.txt", content: "新增\n", binary: false, truncated: false }],
+  });
+  check(
+    "新增文件被后人改过时整体拒绝",
+    (blockedByNewFile.conflict ?? []).includes("b.txt") && fs.readFileSync(aFile, "utf8") === "第二版\n",
+  );
+
+  fs.writeFileSync(aFile, "第二版\n", "utf8");
+  const turnPatch3 = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+  fs.writeFileSync(aFile, "第三版\n", "utf8");
+  const blockedByPatch = revertWorkspacePatch(dir, turnPatch3, {});
+  check(
+    "文件内容和记录对不上时整体拒绝",
+    Boolean(blockedByPatch.error) && fs.readFileSync(aFile, "utf8") === "第三版\n",
+  );
+
+  fs.writeFileSync(aFile, "第一版\n", "utf8");
+  fs.writeFileSync(bFile, "只新增\n", "utf8");
+  const onlyNew = revertWorkspacePatch(dir, "", {
+    untrackedFiles: [{ path: "b.txt", content: "只新增\n", binary: false, truncated: false }],
+  });
+  check("只有新增文件也能撤", !fs.existsSync(bFile) && onlyNew.removed.includes("b.txt"));
+
+  // 快照基线：开工前就有的未跟踪文件在快照树里，不能被算成「这一轮删了它」。
+  const keepFile = path.join(dir, "keep.txt");
+  fs.writeFileSync(keepFile, "早就有的\n", "utf8");
+  const baseSnap = snapshotGitTree(dir);
+  fs.writeFileSync(aFile, "第二版\n", "utf8");
+  fs.writeFileSync(path.join(dir, "fresh.txt"), "这轮新增\n", "utf8");
+  const baseDiff = diffAgainstTree(dir, baseSnap?.sha ?? "");
+  check("快照基线不把旧未跟踪文件当删除", !/keep\.txt/.test(baseDiff?.patch ?? ""));
+  check("快照基线带上这一轮新增文件", /fresh\.txt/.test(baseDiff?.patch ?? ""));
 } finally {
   try {
     fs.rmSync(dir, { recursive: true, force: true });

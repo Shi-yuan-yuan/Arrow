@@ -243,6 +243,32 @@ try {
   check("续跑结果带过程记录", (resultCard?.activities ?? []).length >= 1, JSON.stringify(resultCard?.activities ?? []).slice(0, 120));
   check("续跑结果带思考留痕", (resultCard?.activities ?? []).some((item) => item.kind === "reasoning"), JSON.stringify(resultCard?.activities ?? []).slice(0, 160));
 
+  const runWs = resultCard?.worktree || ws;
+  // 结果卡落库时这一轮的租约可能刚在释放，等到它真正松手再撤。
+  let reverted = await call(`/api/projects/${projectId}/messages/${resultCard?.id}/revert`, {
+    method: "POST",
+    body: "{}",
+  });
+  for (let i = 0; i < 20 && reverted.status === 409 && reverted.body?.lease; i += 1) {
+    await new Promise((r) => setTimeout(r, 150));
+    reverted = await call(`/api/projects/${projectId}/messages/${resultCard?.id}/revert`, {
+      method: "POST",
+      body: "{}",
+    });
+  }
+  check("撤销这一轮成功", reverted.status === 200 && reverted.body.ok === true, JSON.stringify(reverted.body).slice(0, 140));
+  check("撤销后这一轮新增的文件消失", !fs.existsSync(path.join(runWs, "汇总.md")));
+  const stateAfterRevert = await call("/api/state");
+  const revertedCard = stateAfterRevert.body.projects
+    .find((item) => item.id === projectId)
+    ?.messages.find((item) => item.id === resultCard?.id);
+  check("撤销后消息标记已撤销", revertedCard?.reverted === true, JSON.stringify(revertedCard?.reverted));
+  const revertAgain = await call(`/api/projects/${projectId}/messages/${resultCard?.id}/revert`, {
+    method: "POST",
+    body: "{}",
+  });
+  check("重复撤销被拒", revertAgain.status === 400, String(revertAgain.status));
+
   // 按 Agent 看工作进程：跨轮聚合 + 改文件清单
   const process = await call(`/api/projects/${projectId}/agents/a_reg/process`);
   check(
