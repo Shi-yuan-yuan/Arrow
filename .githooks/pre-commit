@@ -1,0 +1,9 @@
+#!/bin/sh
+# 提交前做一次轻量校验：版本文件必须一致，app/public 不能被重新入库。
+root=$(git rev-parse --show-toplevel)
+
+if command -v node >/dev/null 2>&1; then
+  node "$root/scripts/check-release.mjs" --source-only || exit 1
+else
+  echo "[pre-commit] node not found on PATH; skip version check"
+fi

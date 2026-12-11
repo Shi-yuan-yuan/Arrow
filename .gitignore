@@ -31,6 +31,13 @@ git/t3code.git/
 # 打包产物：安装包和解包目录本地重新生成，不进版本库
 desktop/release/
 
+# 前端构建产物：发布时由 cd web && npm run build 生成，不入库
+# （旧文件需要先 git rm -r --cached app/public 取消跟踪，发布脚本会做）
+app/public/
+
+# 独立 worktree 的运行时数据
+Arrow-worktrees/
+
 # 临时试验数据
 .tmp/
 
