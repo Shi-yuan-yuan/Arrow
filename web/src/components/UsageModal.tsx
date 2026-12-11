@@ -81,6 +81,22 @@ export function UsageModal({ project, onClose }: { project: Project; onClose: ()
             <p className="modal-note">还没有任何一轮上报过用量。</p>
           )}
 
+          <p className="usage-label">按模型</p>
+          {(data.byModel ?? []).length ? (
+            <div className="usage-table">
+              {(data.byModel ?? []).map((row) => (
+                <div className="usage-row" key={row.model}>
+                  <strong>{row.model}</strong>
+                  <span>{row.turns} 轮</span>
+                  <span>{fmtTokens(row.used)} tokens</span>
+                  <span className={row.cost === null ? "usage-unknown" : ""}>{fmtCost(row.cost)}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="modal-note">还没有可归到模型上的用量。</p>
+          )}
+
           <p className="usage-label">覆盖率</p>
           <div className="usage-covered">
             <span>有用量：{covered?.withUsage ?? 0} 轮</span>

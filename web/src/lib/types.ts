@@ -25,6 +25,14 @@ export interface Member {
   color?: string;
 }
 
+/** 远端 Agent 接入码：按人签发，Agent 连上来时服务端据此认定主人。 */
+export interface AgentPair {
+  code: string;
+  owner: string;
+  at?: number;
+  by?: string;
+}
+
 export interface Assistant {
   id: string;
   name: string;
@@ -199,6 +207,7 @@ export interface Project {
   messages: Message[];
   members?: Member[];
   assistants?: Assistant[];
+  agentPairs?: AgentPair[];
   tasks?: Task[];
   plan?: PlanItem[];
   announcements?: Announcement[];
@@ -357,6 +366,8 @@ export interface Checkpoint {
   files?: CheckpointFile[];
   summary?: { files?: number; additions?: number; deletions?: number };
   restorable?: boolean;
+  /** 工作区正被某个任务占用：这时回滚会踩到别人，界面要置灰。 */
+  leased?: boolean;
   [key: string]: unknown;
 }
 
@@ -426,6 +437,7 @@ export interface UsagePayload {
   total: UsageBucket;
   byProject: Array<UsageBucket & { projectId?: string; projectName?: string }>;
   byAgent: Array<UsageBucket & { agentName: string }>;
+  byModel: Array<UsageBucket & { model: string }>;
   byDay: Array<UsageBucket & { day: string }>;
   covered: UsageCovered;
   unknownModels: string[];

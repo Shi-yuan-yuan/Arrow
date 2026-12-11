@@ -130,6 +130,7 @@ export function aggregateUsage(projects, options = {}) {
   };
   const projectMap = new Map();
   const agentMap = new Map();
+  const modelMap = new Map();
   const dayMap = new Map();
   const unknownModels = new Set();
 
@@ -183,6 +184,11 @@ export function aggregateUsage(projects, options = {}) {
       if (!agentMap.has(agentName)) agentMap.set(agentName, { agentName, ...emptyBucket() });
       addTo(agentMap.get(agentName), row);
 
+      // 按模型分一次：用户要能回答「钱花在哪个模型上」，没标模型的单独一档。
+      const modelName = model || "未标注模型";
+      if (!modelMap.has(modelName)) modelMap.set(modelName, { model: modelName, ...emptyBucket() });
+      addTo(modelMap.get(modelName), row);
+
       if (at !== null) {
         const day = dayOf(at);
         if (!dayMap.has(day)) dayMap.set(day, { day, ...emptyBucket() });
@@ -199,6 +205,7 @@ export function aggregateUsage(projects, options = {}) {
     total: totalOut,
     byProject: [...projectMap.values()].map(finishBucket).sort(byUsedDesc("projectName")),
     byAgent: [...agentMap.values()].map(finishBucket).sort(byUsedDesc("agentName")),
+    byModel: [...modelMap.values()].map(finishBucket).sort(byUsedDesc("model")),
     byDay: [...dayMap.values()].map(finishBucket).sort((a, b) => a.day.localeCompare(b.day)),
     covered,
     unknownModels: [...unknownModels].sort(),
@@ -263,6 +270,14 @@ export function formatUsageReport(result) {
   if (!agents.length) lines.push("  （暂无数据）");
   agents.forEach((agent, index) => {
     lines.push(`  ${index + 1}. ${agent.agentName}：${agent.turns} 轮，${fmtInt(agent.used)} token，${fmtCost(agent.cost)}`);
+  });
+
+  lines.push("");
+  lines.push("前 5 个模型（按用量）：");
+  const models = (r.byModel ?? []).slice(0, 5);
+  if (!models.length) lines.push("  （暂无数据）");
+  models.forEach((model, index) => {
+    lines.push(`  ${index + 1}. ${model.model}：${model.turns} 轮，${fmtInt(model.used)} token，${fmtCost(model.cost)}`);
   });
 
   lines.push("");

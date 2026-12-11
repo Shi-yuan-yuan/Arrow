@@ -32,7 +32,7 @@ function run(author, at, usage, extra = {}) {
 {
   const r = aggregateUsage([]);
   eq("空数组：总计", r.total, { turns: 0, used: 0, size: 0, cost: 0 });
-  eq("空数组：分组都为空", [r.byProject.length, r.byAgent.length, r.byDay.length], [0, 0, 0]);
+  eq("空数组：分组都为空", [r.byProject.length, r.byAgent.length, r.byModel.length, r.byDay.length], [0, 0, 0, 0]);
   eq("空数组：覆盖为 0", [r.covered.withUsage, r.covered.withoutUsage], [0, 0]);
   eq("undefined 输入不炸", aggregateUsage(undefined).total.turns, 0);
   eq("项目没有 messages 不炸", aggregateUsage([{ id: "p1" }, null]).total.turns, 0);
@@ -71,6 +71,20 @@ function run(author, at, usage, extra = {}) {
   eq("多 Agent：按 default 估成本", r.byAgent.map((a) => a.cost), [60, 50, 10]);
   eq("多项目：排序", r.byProject.map((p) => [p.projectId, p.used]), [["a", 7 * M], ["b", 5 * M]]);
   eq("多项目：总成本", r.total.cost, 120);
+  eq("多 Agent：没标模型归到未标注", r.byModel.map((row) => [row.model, row.turns]), [["未标注模型", 4]]);
+}
+
+// 3.1 按模型分组：同模型合并，没标模型的单独一档
+{
+  const msgs = [
+    run("A", t(3), { used: 2 * M, size: 0 }, { model: "gpt-5" }),
+    run("B", t(3), { used: 3 * M, size: 0 }, { model: "gpt-5" }),
+    run("B", t(3), { used: M, size: 0 }),
+  ];
+  const r = aggregateUsage([{ id: "m", name: "M", messages: msgs }], { price: { "gpt-5": 10, default: 1 } });
+  eq("按模型：合并与排序", r.byModel.map((row) => [row.model, row.turns, row.used]), [["gpt-5", 2, 5 * M], ["未标注模型", 1, M]]);
+  eq("按模型：各自算成本", r.byModel.map((row) => row.cost), [50, 1]);
+  check("按模型：报告里有模型段", formatUsageReport(r).includes("前 5 个模型"), formatUsageReport(r).slice(0, 120));
 }
 
 // 4. 时间过滤：from/to 闭区间

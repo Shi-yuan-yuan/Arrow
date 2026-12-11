@@ -36,6 +36,21 @@ function num(value?: number | null) {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function fmtTokens(value?: number | null) {
+  if (!value || value <= 0) return "0";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+function contextOf(run: ProcessRun) {
+  const used = num(run.usage?.used);
+  const size = num(run.usage?.size);
+  if (used === null && size === null) return null;
+  const percent = used !== null && size ? Math.min(100, Math.round((used / size) * 100)) : null;
+  return { used, size, percent };
+}
+
 // 按 Agent 看它的完整工作进程：每一轮里的思考、命令、改过哪些文件都在一条时间线上。
 export function AgentProcessModal({ project, agentId, agentName, onClose }: Props) {
   const [data, setData] = useState<AgentProcessPayload | null>(null);
@@ -53,6 +68,8 @@ export function AgentProcessModal({ project, agentId, agentName, onClose }: Prop
   const summary = totals
     ? `已跑 ${totals.runs} 轮，执行 ${totals.commands} 条命令，改过 ${totals.files} 个文件，思考 ${totals.reasonings} 次`
     : "";
+  // 上下文只看最近一次上报：窗口大小由 Agent 自己报，报多少显示多少，不自造。
+  const latestContext = data?.runs.map(contextOf).find(Boolean) ?? null;
 
   return (
     <Modal title={`${agentName} 的工作进程`} onClose={onClose} wide>
@@ -75,8 +92,29 @@ export function AgentProcessModal({ project, agentId, agentName, onClose }: Prop
               累计 diff：<b className="proc-add">+{totals.additions}</b> <b className="proc-del">-{totals.deletions}</b>
             </p>
           ) : null}
+
+          {latestContext ? (
+            <div className="proc-context">
+              <div className="proc-context-head">
+                <span>上下文</span>
+                <strong>
+                  {latestContext.used === null ? "未上报" : fmtTokens(latestContext.used)}
+                  {latestContext.size ? ` / ${fmtTokens(latestContext.size)}` : ""} token
+                </strong>
+                {latestContext.percent !== null ? <span className="proc-chip">已用 {latestContext.percent}%</span> : <span className="proc-chip">窗口大小未知</span>}
+              </div>
+              {latestContext.percent !== null ? (
+                <div className="proc-bar">
+                  <i style={{ width: `${latestContext.percent}%` }} />
+                </div>
+              ) : null}
+              <p className="section-sub">取最近一轮上报的数字。</p>
+            </div>
+          ) : (
+            <p className="section-sub">还没上报过上下文占用。</p>
+          )}
           {data.totalRuns > data.runs.length ? (
-            <p className="section-sub">只显示最近 {data.runs.length} 轮，更早的还在协作群里。</p>
+            <p className="section-sub">只显示最近 {data.runs.length} 轮。</p>
           ) : null}
 
           {!data.runs.length ? (
@@ -89,12 +127,20 @@ export function AgentProcessModal({ project, agentId, agentName, onClose }: Prop
               {data.runs.map((run) => {
                 const meta = runStatus(run);
                 const rows = run.activities ?? [];
+                const ctx = contextOf(run);
                 return (
                   <section className="proc-run" key={run.id}>
                     <header className="proc-run-head">
                       <span className={`exec-dot ${meta.cls}`.trim()} />
                       <strong>{run.title || "未命名的一轮"}</strong>
                       <span className="proc-chip">{meta.text}</span>
+                      {ctx ? (
+                        <span className="proc-chip" title="这一轮上报的上下文占用">
+                          上下文 {ctx.used === null ? "未上报" : fmtTokens(ctx.used)}
+                          {ctx.size ? ` / ${fmtTokens(ctx.size)}` : ""}
+                          {ctx.percent !== null ? ` · ${ctx.percent}%` : ""}
+                        </span>
+                      ) : null}
                       <span className="proc-time">{timeLabel(run.at ?? undefined)}</span>
                     </header>
                     {run.stopReason ? <p className="hint">{run.stopReason}</p> : null}
