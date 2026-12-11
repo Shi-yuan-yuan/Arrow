@@ -57,7 +57,7 @@ let BASE = "";
 let cookie = "";
 
 function startServer(port, extraEnv = {}) {
-  return spawn(process.execPath, [ENTRY], {
+  const child = spawn(process.execPath, [ENTRY], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -72,6 +72,9 @@ function startServer(port, extraEnv = {}) {
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
+  // 服务端要是崩了，把原因带出来；不然只看到 fetch ECONNRESET，不知道死因。
+  child.stderr.on("data", (chunk) => process.stderr.write(`[server] ${chunk}`));
+  return child;
 }
 
 async function ready() {
