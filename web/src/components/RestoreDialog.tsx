@@ -21,6 +21,7 @@ export function RestoreDialog({ projectId, checkpoint, onClose, onRestored }: Pr
   const [step, setStep] = useState<Step>("confirm");
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState<RestoreConflictItem[]>([]);
+  const [conflictMessage, setConflictMessage] = useState("");
   const [error, setError] = useState("");
 
   const files = checkpoint.summary?.files ?? checkpoint.files?.length ?? 0;
@@ -29,6 +30,7 @@ export function RestoreDialog({ projectId, checkpoint, onClose, onRestored }: Pr
 
   const run = async (force: boolean) => {
     setBusy(true);
+    setConflictMessage("");
     setError("");
     try {
       const result = await restoreCheckpoint(projectId, checkpoint.id, { force });
@@ -42,6 +44,9 @@ export function RestoreDialog({ projectId, checkpoint, onClose, onRestored }: Pr
     } catch (err) {
       if (err instanceof CheckpointConflictError) {
         setConflict(err.conflict);
+        // 409 不一定是文件冲突：工作区被别的任务占着时也会返回 409，
+        // 这时没有冲突文件，强制覆盖也没用，直接说明原因。
+        setConflictMessage(err.conflict.length ? "" : err.message);
         setStep("conflict");
       } else {
         setError((err as Error).message);
@@ -85,7 +90,8 @@ export function RestoreDialog({ projectId, checkpoint, onClose, onRestored }: Pr
 
       {step === "conflict" && (
         <div className="conflict-box">
-          <strong>这些文件在打点之后又被改过</strong>
+          <strong>{conflict.length ? "这些文件在打点之后又被改过" : "现在还不能回滚"}</strong>
+          {conflictMessage ? <p className="danger-copy">{conflictMessage}</p> : null}
           <div className="conflict-list">
             {conflict.map((item) => (
               <div className="conflict-row" key={item.path}>
@@ -93,15 +99,17 @@ export function RestoreDialog({ projectId, checkpoint, onClose, onRestored }: Pr
                 {item.reason ? <span>{item.reason}</span> : null}
               </div>
             ))}
-            {!conflict.length ? <div className="conflict-row">服务端没有列出具体文件</div> : null}
+            {!conflict.length && !conflictMessage ? <div className="conflict-row">服务端没有列出具体文件</div> : null}
           </div>
           <div className="danger-actions">
             <button className="btn btn-ghost" type="button" disabled={busy} onClick={onClose}>
               取消
             </button>
-            <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setStep("force")}>
-              强制覆盖
-            </button>
+            {conflict.length ? (
+              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setStep("force")}>
+                强制覆盖
+              </button>
+            ) : null}
           </div>
         </div>
       )}

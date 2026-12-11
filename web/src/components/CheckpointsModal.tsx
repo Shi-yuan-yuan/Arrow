@@ -83,7 +83,7 @@ export function CheckpointsModal({ project, onClose }: { project: Project; onClo
     <>
       <Modal title="检查点" onClose={onClose} wide>
         <div className="cp-head">
-          <p className="modal-note">按轮次记录的工作区快照。点一条可以预览改动，再决定回到那里还是只撤这一轮。</p>
+          <p className="modal-note">每轮干活前自动打点，可预览后回滚。</p>
           <div className="cp-head-actions">
             <button className="btn btn-ghost btn-sm" type="button" disabled={busy === "mark"} onClick={() => void mark()}>
               <Icon name="plus" className="size-3.5" />
@@ -111,6 +111,7 @@ export function CheckpointsModal({ project, onClose }: { project: Project; onClo
                       <span>
                         {authorOf(checkpoint)} · {timeLabel(checkpoint.at)}
                         {checkpoint.restorable === false ? " · 不可回滚" : ""}
+                        {checkpoint.leased ? " · 工作区占用中" : ""}
                       </span>
                     </span>
                     <span className="cp-stat">
@@ -127,12 +128,16 @@ export function CheckpointsModal({ project, onClose }: { project: Project; onClo
             })}
           </div>
         ) : (
-          <p className="modal-note">还没有检查点。每次 Agent 干活前会自动打点，也可以点上面「现在打个点」。</p>
+          <p className="modal-note">还没有检查点。每次干活前会自动打点。</p>
         )}
 
         <div className="cp-foot">
           <span className="cp-foot-copy">
-            {selected ? `已选：${selected.label || "未命名"} · ${timeLabel(selected.at)}` : "先选一条检查点"}
+            {selected
+              ? `已选：${selected.label || "未命名"} · ${timeLabel(selected.at)}${
+                  selected.leased ? " · 工作区占用中，等这一轮结束再回滚" : ""
+                }`
+              : "先选一条检查点"}
           </span>
           <div className="cp-foot-actions">
             <button className="btn btn-ghost btn-sm" type="button" onClick={onClose}>
@@ -149,7 +154,7 @@ export function CheckpointsModal({ project, onClose }: { project: Project; onClo
             <button
               className="btn btn-danger btn-sm"
               type="button"
-              disabled={!selected || selected.restorable === false}
+              disabled={!selected || selected.restorable === false || selected.leased === true}
               onClick={() => selected && setRestoring(selected)}
             >
               回到这里
