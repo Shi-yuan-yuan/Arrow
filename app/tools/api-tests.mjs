@@ -194,6 +194,8 @@ try {
     stopReason: "服务重启，本轮中断",
     instanceId: "codex",
     agentId: "a_reg",
+    model: "test-model",
+    usage: { used: 1024, size: 200000 },
     at: Date.now(),
   });
   fs.writeFileSync(dbFile, JSON.stringify(db, null, 2), "utf8");
@@ -228,6 +230,17 @@ try {
     JSON.stringify(process.body).slice(0, 160),
   );
   check("工作进程带改文件清单", (process.body.runs ?? []).some((run) => (run.files ?? []).length > 0), JSON.stringify(process.body.runs?.[0]?.files ?? []).slice(0, 120));
+  check(
+    "工作进程带上下文占用",
+    (process.body.runs ?? []).some((run) => run.usage?.used === 1024 && run.usage?.size === 200000),
+    JSON.stringify(process.body.runs?.[0]?.usage ?? null),
+  );
+  const usageByModel = await call("/api/usage");
+  check(
+    "用量按模型分组",
+    (usageByModel.body.byModel ?? []).some((row) => row.model === "test-model" && row.used === 1024),
+    JSON.stringify(usageByModel.body.byModel ?? []).slice(0, 160),
+  );
   const byName = await call(`/api/projects/${projectId}/agents/${encodeURIComponent("测试助手")}/process`);
   check("按名字也能查工作进程", byName.status === 200, String(byName.status));
   const noAgent = await call(`/api/projects/${projectId}/agents/a_nobody/process`);
@@ -317,6 +330,15 @@ try {
     "占用中回滚被拒并说明原因",
     blockedRestore.status === 409 && String(blockedRestore.body.error ?? "").includes("干活") && blockedRestore.body.lease?.agentName === "测试助手",
     JSON.stringify(blockedRestore.body).slice(0, 200),
+  );
+  const blockedSnapshot = await call(`/api/projects/${projectId}/checkpoints`, {
+    method: "POST",
+    body: JSON.stringify({ label: "占用中打点" }),
+  });
+  check(
+    "占用中手动打点被拒",
+    blockedSnapshot.status === 409 && String(blockedSnapshot.body.error ?? "").includes("打检查点") && blockedSnapshot.body.lease?.agentName === "测试助手",
+    JSON.stringify(blockedSnapshot.body).slice(0, 200),
   );
 
   let drained = false;
