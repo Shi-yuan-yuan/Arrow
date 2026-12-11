@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Icon } from "@/components/icons";
 import { Modal } from "@/components/Modal";
-import { apiGet } from "@/lib/api";
+import { apiDelete, apiGet, apiPost } from "@/lib/api";
 import type { Project, ScanItem } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { useUi } from "@/store/ui";
@@ -26,6 +26,9 @@ export function AssistantModal({ project, onClose }: { project: Project; onClose
   const [scan, setScan] = useState<ScanItem[]>([]);
   const [busy, setBusy] = useState("");
   const [ready, setReady] = useState(false);
+  const [pairOwner, setPairOwner] = useState(project.members?.[0]?.name ?? "");
+  const [pairBusy, setPairBusy] = useState("");
+  const [pairs, setPairs] = useState(project.agentPairs ?? []);
 
   useEffect(() => {
     void apiGet<{ items?: ScanItem[] }>("/api/agents/scan")
@@ -38,6 +41,49 @@ export function AssistantModal({ project, onClose }: { project: Project; onClose
 
   const scanOf = (instanceId?: string) => scan.find((item) => item.instanceId === instanceId);
   const joined = new Set((project.assistants ?? []).map((assistant) => assistant.agentId).filter(Boolean));
+
+  // 项目数据经 SSE 更新后，接入码列表跟着刷新。
+  useEffect(() => {
+    setPairs(project.agentPairs ?? []);
+  }, [project.agentPairs]);
+
+  const issuePair = async () => {
+    if (!pairOwner) {
+      notify("先选一位项目成员");
+      return;
+    }
+    setPairBusy("new");
+    try {
+      const data = await apiPost<{ code: string }>(`/api/projects/${encodeURIComponent(project.id)}/agents/pair`, {
+        owner: pairOwner,
+      });
+      setPairs((list) => [
+        ...list.filter((pair) => pair.owner !== pairOwner),
+        { code: data.code, owner: pairOwner, at: Date.now() },
+      ]);
+      notify(`接入码 ${data.code} 已生成，发给「${pairOwner}」`);
+    } catch (error) {
+      notify((error as Error).message);
+    } finally {
+      setPairBusy("");
+    }
+  };
+
+  const revokePair = async (code: string) => {
+    setPairBusy(code);
+    try {
+      await apiDelete(
+        `/api/projects/${encodeURIComponent(project.id)}/agents/pair?code=${encodeURIComponent(code)}`,
+        {},
+      );
+      setPairs((list) => list.filter((pair) => pair.code !== code));
+      notify("接入码已撤销");
+    } catch (error) {
+      notify((error as Error).message);
+    } finally {
+      setPairBusy("");
+    }
+  };
 
   const attach = async (agent: (typeof agents)[number]) => {
     setBusy(agent.id);
@@ -117,10 +163,66 @@ export function AssistantModal({ project, onClose }: { project: Project; onClose
             );
           })
         ) : (
-          <p className="modal-note">还没有真正能干活的 Agent。先去「设置 → Agent」接一个本机 CodeBuddy / Codex，或在「模型」里添加 API 模型。</p>
+          <p className="modal-note">还没有能用的 Agent：去「设置 → Agent」接一个。</p>
         )}
       </div>
       {hiddenDemo > 0 ? <p className="modal-note">已隐藏 {hiddenDemo} 个演示 Agent（不会真正干活）。</p> : null}
+
+      <section className="pair-box">
+        <div className="pair-box-head">
+          <strong>远端 Agent 接入码</strong>
+          <span>同事的 Agent 从他自己的电脑连过来</span>
+        </div>
+        <p className="modal-note">
+          接入码按人签发：对方用哪张码连上来，服务端就认哪位成员；他的 Agent 也只能在他所在的项目里干活。
+        </p>
+        {project.isAdmin ? (
+          <>
+            <div className="pair-form">
+              <select value={pairOwner} onChange={(event) => setPairOwner(event.target.value)}>
+                {(project.members ?? []).map((member) => (
+                  <option key={member.name} value={member.name}>
+                    {member.name}
+                    {member.role ? `（${member.role}）` : ""}
+                  </option>
+                ))}
+              </select>
+              <button
+                className="btn btn-dark btn-sm"
+                type="button"
+                disabled={pairBusy === "new" || !pairOwner}
+                onClick={() => void issuePair()}
+              >
+                {pairBusy === "new" ? "生成中…" : "生成接入码"}
+              </button>
+            </div>
+            {pairs.length ? (
+              <div className="pair-list">
+                {pairs.map((pair) => (
+                  <div className="pair-row" key={pair.code}>
+                    <code>{pair.code}</code>
+                    <span>{pair.owner}</span>
+                    <button
+                      className="icon-btn"
+                      type="button"
+                      title="撤销这个接入码"
+                      disabled={pairBusy === pair.code}
+                      onClick={() => void revokePair(pair.code)}
+                    >
+                      <Icon name="x" className="size-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="modal-note">还没签发过接入码。</p>
+            )}
+          </>
+        ) : (
+          <p className="modal-note">只有组长或管理员能签发接入码。</p>
+        )}
+      </section>
+
       <div className="modal-actions">
         <button className="btn btn-ghost btn-sm" type="button" onClick={openSettings}>
           <Icon name="settings" className="size-3.5" />
