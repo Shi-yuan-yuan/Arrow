@@ -75,7 +75,7 @@ function startServer(port, extraEnv = {}) {
   // 服务端要是崩了，把原因带出来；不然只看到 fetch ECONNRESET，不知道死因。
   child.stderr.on("data", (chunk) => process.stderr.write(`[server] ${chunk}`));
   child.on("exit", (code, signal) => {
-    if (code !== 0) process.stderr.write(`[server] 退出了 code=${code} signal=${signal}\n`);
+    if (code !== 0) process.stderr.write(`[server pid=${child.pid}] 退出了 code=${code} signal=${signal}\n`);
   });
   return child;
 }
@@ -93,11 +93,26 @@ async function ready() {
 }
 
 async function call(pathname, init = {}) {
-  const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(cookie ? { Cookie: cookie } : {}) };
-  const res = await fetch(BASE + pathname, { ...init, headers });
-  const set = res.headers.getSetCookie?.() ?? [];
-  if (set.length) cookie = set.map((item) => item.split(";")[0]).join("; ");
-  return { status: res.status, body: await res.json().catch(() => ({})) };
+  const method = String(init.method ?? "GET").toUpperCase();
+  const attempt = async () => {
+    const headers = { ...(init.body ? { "Content-Type": "application/json" } : {}), ...(cookie ? { Cookie: cookie } : {}) };
+    const res = await fetch(BASE + pathname, { ...init, headers });
+    const set = res.headers.getSetCookie?.() ?? [];
+    if (set.length) cookie = set.map((item) => item.split(";")[0]).join("; ");
+    return { status: res.status, body: await res.json().catch(() => ({})) };
+  };
+  // 轮询时偶尔会撞上 keep-alive 连接被服务端收掉（ECONNRESET）；只读请求重试两次，
+  // 写请求不重试，免得重复派活。
+  for (let round = 0; ; round += 1) {
+    try {
+      return await attempt();
+    } catch (error) {
+      const code = String(error?.cause?.code ?? "");
+      const retryable = method === "GET" && (code === "ECONNRESET" || code === "ECONNREFUSED");
+      if (!retryable || round >= 2) throw error;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
 }
 
 async function stop(child) {
@@ -349,17 +364,23 @@ try {
 
   let drained = false;
   for (let i = 0; i < 120; i += 1) {
-    const leaseList = await call("/api/leases");
-    const state = await call("/api/state");
-    const working = (state.body.executions ?? []).filter((item) => item.status === "working");
-    if ((leaseList.body.leases ?? []).length === 0 && working.length === 0) {
-      // 连查两次，避免两轮之间那一瞬间的空档。
-      await new Promise((r) => setTimeout(r, 300));
-      const againLeases = await call("/api/leases");
-      if ((againLeases.body.leases ?? []).length === 0) {
-        drained = true;
-        break;
+    try {
+      const leaseList = await call("/api/leases");
+      const state = await call("/api/state");
+      const working = (state.body.executions ?? []).filter((item) => item.status === "working");
+      if ((leaseList.body.leases ?? []).length === 0 && working.length === 0) {
+        // 连查两次，避免两轮之间那一瞬间的空档。
+        await new Promise((r) => setTimeout(r, 300));
+        const againLeases = await call("/api/leases");
+        if ((againLeases.body.leases ?? []).length === 0) {
+          drained = true;
+          break;
+        }
       }
+    } catch (error) {
+      // 把「第几轮、服务端还在不在」打出来，ECONNRESET 才定位得到是网络抖动还是服务端死了。
+      process.stderr.write(`[drain] 第 ${i} 轮失败：${error?.cause?.code ?? error?.message} pid=${child.pid} exitCode=${child.exitCode}\n`);
+      throw error;
     }
     await new Promise((r) => setTimeout(r, 250));
   }
