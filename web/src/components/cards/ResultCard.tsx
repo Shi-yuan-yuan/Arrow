@@ -83,8 +83,15 @@ export function ResultCard({ message, project, onRevert }: Props) {
           >
             {hasDiff ? "看改动" : "看对比"}
           </button>
-          <button className="btn btn-ghost btn-sm" type="button" onClick={() => void onRevert()}>
-            撤销
+          <button
+            className="btn btn-ghost btn-sm"
+            type="button"
+            onClick={() => {
+              if (!window.confirm("只撤销这一轮写过的文件？之后别人改过的内容不会动。")) return;
+              void onRevert();
+            }}
+          >
+            撤销这一轮
           </button>
           <RestoreTurnButton project={project} message={message} />
           {abnormal && message.prompt ? (
