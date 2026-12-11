@@ -28,6 +28,8 @@ import {
   snapshotGitTree,
   listWorkspaceFiles,
   restoreCheckpoint,
+  revertWorkspacePatch,
+  diffAgainstTree,
 } from "./lib/git.mjs";
 import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
 
@@ -1623,7 +1625,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
 
       // 跑完对照这张快照，就知道这一轮真实动过哪些文件。
       const beforeFiles = snapshotWorkspace(workspaceDir);
-      const diffBase = gitInfo(workspaceDir);
+      const diffBase = { head: gitInfo(workspaceDir)?.head ?? "", base: checkpoint?.sha ?? "" };
       let stopReason = "end_turn";
       let promptError = "";
       try {
@@ -1725,6 +1727,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
               : "这一步做完了。"),
         files: touched.map((item) => item.name),
         diff: changeDiff,
+        worktree: workspaceDir,
         dispatchedBy: options.dispatchedBy ?? null,
         ...handoffMeta(options),
       });
@@ -1912,6 +1915,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         agentId: assistant.id,
       })
     : null;
+  const baseCheckpoint = checkpoint?.sha || String(options.baseCheckpoint ?? "");
 
   const saved = db.acpSessions?.[sessionKey];
   const history = (saved?.transcript ?? []).slice(-10).join("\n");
@@ -1930,7 +1934,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
   let finished = false;
   let timer = null;
   const activities = [];
-  const diffBase = gitInfo(workspaceDir);
+  const diffBase = { head: gitInfo(workspaceDir)?.head ?? "", base: baseCheckpoint };
   // 有些模型会把「我打算先读文件」当成回答发出来就收工，一次工具都不调。
   // 这种「只说了打算」不能算完成：先自动催它动手，最多两次；仍然不动才如实标记。
   const autoContinue = Number(options.autoContinue ?? 0);
@@ -1998,7 +2002,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
           "现在直接动手：需要读就用命令读，需要改就直接改，不要再只写计划。",
         assistant,
         // 自动续跑属于同一条任务链，把租约 token 带上，不释放也不重新排队。
-        { ...options, autoContinue: autoContinue + 1, leaseToken },
+        { ...options, autoContinue: autoContinue + 1, leaseToken, baseCheckpoint },
       );
       return;
     }
@@ -2033,6 +2037,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       autoContinued: autoContinue,
       incomplete: looksLikePlan,
       timedOut,
+      worktree: workspaceDir,
       dispatchedBy: options.dispatchedBy ?? null,
       ...handoffMeta(options),
     });
@@ -2401,7 +2406,13 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
   });
   const controller = new AbortController();
   customRuns.set(run.id, { projectId, assistantId: assistant.id, stopped: false, controller });
-  const diffBase = gitInfo(workspaceDir);
+  // 自定义模型这一轮也先拍检查点：撤销和「回到动手之前」都要用它当基线。
+  const checkpoint = recordCheckpoint(project, workspaceDir, {
+    label: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
+    messageId: run.id,
+    agentId: assistant.id,
+  });
+  const diffBase = { head: gitInfo(workspaceDir)?.head ?? "", base: checkpoint?.sha ?? "" };
   delete project.typing;
   save();
   broadcast();
@@ -2475,6 +2486,7 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     text: text || "这一步做完了。",
     files: [],
     diff: captureTurnDiff(executions.get(runId)?.worktree, diffBase),
+    worktree: ex?.worktree ?? executions.get(runId)?.worktree ?? null,
     ...handoff,
   });
   delete target.lines;
@@ -3036,13 +3048,76 @@ function resendRun(project, messageId) {
 
 function revertResult(project, messageId) {
   const message = project.messages.find((m) => m.id === messageId);
-  if (!message || message.kind !== "result" || message.reverted) return false;
+  if (!message || message.kind !== "result" || message.reverted) {
+    return { ok: false, status: 400, error: "这一步现在不能这样改" };
+  }
+  const diff = message.diff ?? null;
+  // 这一轮压根没动文件：直接标记撤销，别去碰工作区。
+  if (!diff) {
+    message.reverted = true;
+    postMessage(project, {
+      channel: "collab", author: "Arrow", role: "system", kind: "text",
+      text: `已撤销「${message.title}」这一轮：这一轮没有改文件。`,
+    });
+    return { ok: true, restored: [], removed: [] };
+  }
+  if (diff?.truncated) {
+    return {
+      ok: false,
+      status: 409,
+      error: "这一轮改动太大，差异被截断，没法按差异撤销；请用「回到这一步之前」按检查点回滚。",
+    };
+  }
+  // 老版本记下的 diff 没带基线，可能混着开工前就有的改动，不能拿来反向应用。
+  if (!diff.base) {
+    return {
+      ok: false,
+      status: 409,
+      error: "这一步的记录来自旧版本，没有可靠基线，没法按差异撤销；请用「回到这一步之前」按检查点回滚。",
+    };
+  }
+  if (diff?.headBefore && diff?.headAfter && diff.headBefore !== diff.headAfter) {
+    return {
+      ok: false,
+      status: 409,
+      error: "这一轮里助手自己提交过代码，没法按差异撤销；请用「回到这一步之前」按检查点回滚。",
+    };
+  }
+  const dir = message.worktree || workspaceFor(project.id);
+  const holder = workspaceLeases.holder(dir);
+  if (holder) {
+    return {
+      ok: false,
+      status: 409,
+      error: `${describeLease(holder)}正在这个工作区里干活，等这一轮结束再撤销`,
+      lease: holder,
+    };
+  }
+  let result;
+  try {
+    result = revertWorkspacePatch(dir, diff?.patch ?? "", {
+      untrackedFiles: diff?.untrackedFiles ?? [],
+    });
+  } catch (error) {
+    return { ok: false, status: 409, error: String(error?.message ?? error).slice(0, 300) };
+  }
+  if (result.error || result.conflict?.length) {
+    return {
+      ok: false,
+      status: 409,
+      error: result.error || "这一轮之后文件又被改过，没法自动撤销",
+      conflict: result.conflict ?? [],
+    };
+  }
   message.reverted = true;
+  const parts = [];
+  if (result.restored?.length) parts.push(`恢复 ${result.restored.length} 个文件`);
+  if (result.removed?.length) parts.push(`清掉 ${result.removed.length} 个新增文件`);
   postMessage(project, {
     channel: "collab", author: "Arrow", role: "system", kind: "text",
-    text: `已撤销「${message.title}」的改动，资料恢复到之前的样子。`,
+    text: `已撤销「${message.title}」这一轮的改动：${parts.join("，") || "这一轮没有改文件"}。之后别人改过的内容没有动。`,
   });
-  return true;
+  return { ok: true, restored: result.restored ?? [], removed: result.removed ?? [] };
 }
 
 // ---------- 项目工作区：助手能真正读写的文件夹 ----------
@@ -3365,26 +3440,48 @@ function captureTurnDiff(dir, before) {
   const after = gitInfo(dir);
   if (!after) return null;
   try {
+    const base = before?.base || before?.head || "HEAD";
     const parts = [];
     let stat = "";
-    if (before?.head && before.head !== after.head) {
+    const committed = Boolean(before?.head && before.head !== after.head);
+    if (committed) {
       // 助手自己 commit 了也要能看见：先取提交之间的差异。
       parts.push(gitSync(["diff", "--no-color", "--unified=3", `${before.head}..${after.head}`], dir));
       stat = gitSync(["diff", "--stat", `${before.head}..${after.head}`], dir);
     }
-    const working = gitSync(["diff", "--no-color", "--unified=3", "HEAD"], dir);
+    // 没提交时以开工前快照为基线，diff 只包含这一轮真正动过的文件；
+    // 已提交时 HEAD 已包含提交内容，只看提交之后的工作区，避免重复。
+    const workingBase = committed ? after.head : base;
+    // 未提交时用临时索引对照快照取差异：新增文件算进来，快照里本就有的未跟踪文件不算删。
+    const fromTree = !committed && workingBase && workingBase !== "HEAD" ? diffAgainstTree(dir, workingBase) : null;
+    const working = fromTree ? fromTree.patch : gitSync(["diff", "--no-color", "--unified=3", workingBase], dir);
     if (working) {
       parts.push(working);
-      stat = [stat, gitSync(["diff", "--stat", "HEAD"], dir)].filter(Boolean).join("\n");
+      stat = [stat, fromTree ? fromTree.stat : gitSync(["diff", "--stat", workingBase], dir)]
+        .filter(Boolean)
+        .join("\n");
     }
     const status = gitSync(["status", "--porcelain", "-uall"], dir);
-    const untracked = parseUntracked(status).slice(0, 50);
+    let untracked = parseUntracked(status);
+    if (base && base !== "HEAD") {
+      try {
+        // 开工前就存在的未跟踪文件已经在快照里，不算这一轮新增的。
+        const known = new Set(
+          gitSync(["ls-tree", "-r", "--name-only", "-z", base], dir).split("\0").filter(Boolean),
+        );
+        untracked = untracked.filter((name) => !known.has(name));
+      } catch {
+        /* 快照读不到就退回全量，宁可多显示也不漏 */
+      }
+    }
+    untracked = untracked.slice(0, 50);
     const patch = parts.filter(Boolean).join("\n");
     if (!patch && !untracked.length) return null;
     const cap = DIFF_PATCH_CAP;
     return {
       headBefore: before?.head ?? "",
       headAfter: after.head,
+      base,
       stat: stat.trim(),
       patch: patch.length > cap ? `${patch.slice(0, cap)}\n…（diff 过长，已截断）` : patch,
       untracked,
@@ -6488,16 +6585,26 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (messageMatch && req.method === "POST") {
       const project = findProject(messageMatch[1]);
       if (!project) return json(res, 404, { error: "没有这个项目" });
-      const ok =
+      const outcome =
         messageMatch[3] === "stop"
-          ? stopRun(project, messageMatch[2])
+          ? { ok: stopRun(project, messageMatch[2]) }
           : messageMatch[3] === "resend"
-            ? resendRun(project, messageMatch[2])
+            ? { ok: resendRun(project, messageMatch[2]) }
             : revertResult(project, messageMatch[2]);
-      if (!ok) return json(res, 400, { error: "这一步现在不能这样改" });
+      if (!outcome.ok) {
+        return json(res, outcome.status ?? 400, {
+          error: outcome.error ?? "这一步现在不能这样改",
+          ...(outcome.conflict ? { conflict: outcome.conflict } : {}),
+          ...(outcome.lease ? { lease: outcome.lease } : {}),
+        });
+      }
       save();
       broadcast();
-      return json(res, 200, { ok: true });
+      return json(res, 200, {
+        ok: true,
+        ...(outcome.restored ? { restored: outcome.restored } : {}),
+        ...(outcome.removed ? { removed: outcome.removed } : {}),
+      });
     }
 
     const taskMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
