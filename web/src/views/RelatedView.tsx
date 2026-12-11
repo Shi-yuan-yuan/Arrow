@@ -48,11 +48,6 @@ export function RelatedView({ project }: { project: Project }) {
   return (
     <div className="view-page">
       <PageHead title="与我相关" meta="我手上的事和 @ 我的消息" />
-      <div className="page-note">
-        <Icon name="info" className="size-3.5" />
-        人和 Agent @ 你，都会落到这里。所有对话都靠 @ 建立联系。
-      </div>
-
       <section className="panel">
         <div className="panel-head">
           <div>

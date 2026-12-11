@@ -110,7 +110,7 @@ function AssignDialog({ project, people, onClose }: { project: Project; people: 
     <div className="modal-mask" onClick={onClose}>
       <div className="modal" onClick={(event) => event.stopPropagation()}>
         <h3>派任务</h3>
-        <p className="modal-note">任务派给别人（人或 Agent）。完成打勾后，会自动出现在「成员动态」。</p>
+        <p className="modal-note">派给人或 Agent；勾完会记一笔到成员动态。</p>
         <div className="field">
           <label>要做的事</label>
           <input autoFocus placeholder="例如：把访谈记录拆成问题清单" value={title} onChange={(event) => setTitle(event.target.value)} />

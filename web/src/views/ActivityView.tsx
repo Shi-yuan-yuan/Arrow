@@ -205,11 +205,6 @@ export function ActivityView({ project }: { project: Project }) {
           ) : undefined
         }
       />
-      <div className="page-note">
-        <Icon name="info" className="size-3.5" />
-        公告是给成员看的，不是给 Agent 的留言；「谁在干活」也并到了这里。
-      </div>
-
       <section className="panel">
         <div className="panel-head">
           <div>

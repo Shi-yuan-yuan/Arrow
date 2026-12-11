@@ -42,9 +42,7 @@ export function InviteModal({ project, onClose }: { project: Project; onClose: (
 
   return (
     <Modal title="邀请同事加入" onClose={onClose}>
-      <p className="modal-note">
-        同一局域网里的另一台机器打开下面的地址即可访问同一个工作区。当前版本强制账号登录：对方先注册或登录，再用自己的账号协作。配对码只用来识别这台主机。
-      </p>
+      <p className="modal-note">同一局域网内打开地址即可加入；对方需先登录，配对码只认这台主机。</p>
       <div className="invite-grid">
         <div>
           <span className="invite-label">配对码</span>

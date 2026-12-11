@@ -55,11 +55,6 @@ export function PlanView({ project }: { project: Project }) {
           </button>
         }
       />
-      <div className="page-note">
-        <Icon name="info" className="size-3.5" />
-        计划是个人清单：只有你自己能看、能勾。别人看不到你的计划，也改不了。
-      </div>
-
       <section className="panel">
         <div className="panel-head">
           <div>

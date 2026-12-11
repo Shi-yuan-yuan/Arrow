@@ -102,7 +102,7 @@ export function QuestionCard({ message, onAnswer }: Props) {
           </div>
         )
       ) : !hasOptions ? (
-        <p className="hint">助手这次没给可选方案。直接在下面「自定义回话」里说你想怎么做。</p>
+        <p className="hint">没给选项，直接写你想怎么做。</p>
       ) : (
         <>
           <p className="decide">{pickedOption ? `按 ${pickedOption.letter ?? ""} 回复助手` : "先在上面选一个"}</p>
@@ -115,9 +115,7 @@ export function QuestionCard({ message, onAnswer }: Props) {
             就按这个
           </button>
           <p className="hint">
-            {isPermission
-              ? "选一个选项，或在下面「自定义回话」里告诉它该怎么做（会中止这次操作并按你的话重发）。"
-              : "也可以直接在下面回一句，比如「选 B」，或用「自定义回话」。"}
+            {isPermission ? "选一个，或在下面写你的做法（会按你写的重发）。" : "也可以直接回一句，比如「选 B」。"}
           </p>
         </>
       )}

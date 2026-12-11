@@ -255,7 +255,7 @@ export function AgentSettingsModal({ onClose }: { onClose: () => void }) {
         </>
       ) : (
         <>
-          <p className="modal-note">先在这里配好 Agent（身份、能力、连接哪个助手），再去项目里「接入 Agent」直接调用。每位 Agent 的模型分开设置。</p>
+          <p className="modal-note">先配好 Agent，再去项目里接入。模型按 Agent 分开设置。</p>
 
           <div className="agent-settings-list">
             {agents.length ? (
@@ -334,7 +334,7 @@ export function AgentSettingsModal({ onClose }: { onClose: () => void }) {
                 value={form.artifactFolder}
                 onChange={(event) => setForm({ ...form, artifactFolder: event.target.value })}
               />
-              <div className="hint">Agent 生成的文件放哪儿；项目里没有这个文件夹会自动建。</div>
+              <div className="hint">Agent 产物放这里，没有会自动建。</div>
             </div>
 
             <div className="field">
@@ -395,7 +395,6 @@ export function AgentSettingsModal({ onClose }: { onClose: () => void }) {
                 ))}
               </select>
               {provider?.reason ? <div className="hint">{provider.reason}</div> : null}
-              <div className="hint">只对这个 Agent 生效；换模型不会影响其他 Agent。</div>
             </div>
 
             <label className="checkline">

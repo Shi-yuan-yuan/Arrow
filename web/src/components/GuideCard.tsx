@@ -27,7 +27,6 @@ export function GuideCard() {
       </div>
       <div className="guide-body">
         <strong>这里是团队和 Agent 一起做事的地方</strong>
-        <p>每个页签管一件事，别混着用：</p>
         <ul>
           <li>
             <b>协作群</b>：和 Agent 干活的地方。输入 @ 指定谁接，不写 @ 由主 Agent 兜底。

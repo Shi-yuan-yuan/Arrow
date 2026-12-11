@@ -106,7 +106,7 @@ export function ParallelModal({ project, onClose }: { project: Project; onClose:
           <div className="parallel-head">
             <div className="parallel-copy">
               <b>{enabled ? "已开启并行" : "并行还没开"}</b>
-              <p>开启后，每位 Agent 在独立 worktree 里干活，互不覆盖；做完可以逐个合并或丢弃。</p>
+              <p>每位 Agent 一个独立工作区，做完逐个合并或丢弃。</p>
             </div>
             <button
               className={`btn ${enabled ? "btn-ghost" : "btn-dark"} btn-sm`}

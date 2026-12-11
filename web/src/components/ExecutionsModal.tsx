@@ -47,7 +47,6 @@ export function ExecutionsModal({ onClose }: { onClose: () => void }) {
         </div>
       ) : (
         <>
-          <p className="modal-note">谁在干活、干到哪一步都在这。点一张卡片，进入那条消息看完整过程。</p>
           <div className="exec-list">
             {list.map((execution) => {
               const meta = META[String(execution.status)] ?? META.done;
