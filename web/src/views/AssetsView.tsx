@@ -66,6 +66,9 @@ export function AssetsView({ project }: { project: Project }) {
   const [folder, setFolder] = useState("未分类");
   const [openFolders, setOpenFolders] = useState<Set<string>>(() => new Set());
   const [busy, setBusy] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [creatingBusy, setCreatingBusy] = useState(false);
 
   const files = project.files ?? [];
   const folders = Array.isArray(project.assetFolders) && project.assetFolders.length ? [...project.assetFolders] : ["未分类"];
@@ -87,14 +90,22 @@ export function AssetsView({ project }: { project: Project }) {
     });
   };
 
+  // Electron 不支持 window.prompt，改成页内输入行。
   const addFolder = async () => {
-    const name = window.prompt("新建文件夹名字");
-    if (!name?.trim()) return;
+    const name = folderName.trim();
+    if (!name || creatingBusy) return;
+    setCreatingBusy(true);
     try {
-      await createFolder(project.id, name.trim());
+      await createFolder(project.id, name);
+      setOpenFolders((current) => new Set(current).add(name));
+      setFolder(name);
+      setCreating(false);
+      setFolderName("");
       notify("文件夹建好了");
     } catch (error) {
       notify((error as Error).message);
+    } finally {
+      setCreatingBusy(false);
     }
   };
 
@@ -127,7 +138,14 @@ export function AssetsView({ project }: { project: Project }) {
                 </option>
               ))}
             </select>
-            <button className="btn btn-ghost btn-sm" type="button" onClick={() => void addFolder()}>
+            <button
+              className="btn btn-ghost btn-sm"
+              type="button"
+              onClick={() => {
+                setCreating((open) => !open);
+                setFolderName("");
+              }}
+            >
               新建文件夹
             </button>
             <button className="btn btn-ghost btn-sm" type="button" disabled={busy} onClick={() => inputRef.current?.click()}>
@@ -138,6 +156,28 @@ export function AssetsView({ project }: { project: Project }) {
         }
       />
       <input ref={inputRef} type="file" multiple hidden onChange={(event) => void upload(event.target.files)} />
+      {creating ? (
+        <div className="asset-new-folder">
+          <input
+            className="inline-input"
+            autoFocus
+            placeholder="文件夹名字，例如：访谈记录"
+            autoComplete="off"
+            value={folderName}
+            onChange={(event) => setFolderName(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") void addFolder();
+              if (event.key === "Escape") setCreating(false);
+            }}
+          />
+          <button className="btn btn-dark btn-sm" type="button" disabled={creatingBusy || !folderName.trim()} onClick={() => void addFolder()}>
+            {creatingBusy ? "创建中…" : "建好"}
+          </button>
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => setCreating(false)}>
+            取消
+          </button>
+        </div>
+      ) : null}
       {groups.map(({ folder: name, items }) => (
         <section className="asset-folder" key={name}>
           <button className="asset-folder-head" type="button" title="点击折叠或展开" onClick={() => toggleFolder(name)}>

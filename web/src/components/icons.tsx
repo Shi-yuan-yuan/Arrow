@@ -2,6 +2,12 @@ import type { ReactNode } from "react";
 
 const PATHS = {
   chat: <path d="M20.5 11.8c0 4.3-3.8 7.7-8.5 7.7-1.3 0-2.6-.3-3.7-.8L4 20.5l1.4-3.7a7.3 7.3 0 0 1-2.4-5c0-4.3 3.8-7.8 8.5-7.8s9 3.5 9 7.8z" />,
+  terminal: (
+    <>
+      <rect x="3.5" y="4.5" width="17" height="15" rx="2.6" />
+      <path d="M7.5 9.5l3 2.8-3 2.7M12.8 15.5h4" />
+    </>
+  ),
   task: (
     <>
       <rect x="4" y="4" width="16" height="16" rx="4" />

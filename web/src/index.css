@@ -264,7 +264,8 @@ body.rail-resizing {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 10px 10px 14px;
+  height: 50px;
+  padding: 0 12px 0 18px;
   border-bottom: 1px solid var(--line);
   background: var(--surface);
 }
@@ -309,41 +310,34 @@ body.rail-resizing {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 10px 12px 18px;
+  padding: 14px 16px 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
 }
 
-/* 卡片分组：一个圆角容器内多行，行间细分隔线 */
-.rail-group {
+/* 配置卡片：沿用旧版一张卡一行的样式，卡间留 9px */
+.rail-cards {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--surface);
-  overflow: hidden;
-  box-shadow: var(--shadow);
+  gap: 9px;
 }
 
 .config-card {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 11px;
   width: 100%;
-  padding: 8px 9px;
-  border: 0;
-  border-top: 1px solid var(--line);
-  border-radius: 0;
-  background: transparent;
+  padding: 11px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--ink);
   text-align: left;
 }
 
-.config-card:first-child {
-  border-top: 0;
-}
-
 .config-card:hover {
+  border-color: var(--line-2);
   background: var(--soft);
 }
 
@@ -351,18 +345,16 @@ body.rail-resizing {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 32px;
+  height: 32px;
   flex: none;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--soft);
-  color: var(--muted);
+  color: var(--ink-2);
 }
 
 .config-card:hover .cfg-icon {
   background: var(--surface);
-  color: var(--ink-2);
 }
 
 .cfg-copy {
@@ -371,19 +363,18 @@ body.rail-resizing {
   display: flex;
   flex-direction: column;
   gap: 1px;
+  line-height: 1.45;
 }
 
 .cfg-copy strong {
-  font-size: 12.5px;
+  font-size: 13px;
   font-weight: 500;
-  line-height: 1.5;
   color: var(--ink);
 }
 
 .cfg-copy small {
-  font-size: 10.5px;
-  line-height: 1.5;
-  color: var(--faint);
+  font-size: 11.5px;
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -391,26 +382,27 @@ body.rail-resizing {
 
 .cfg-count {
   flex: none;
-  padding: 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--soft);
-  font-size: 10px;
-  line-height: 1.6;
+  font-size: 11px;
   color: var(--faint);
 }
 
 .cfg-count.is-on {
-  background: var(--green-soft);
-  border-color: transparent;
   color: var(--green);
+}
+
+.cfg-add {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--faint);
 }
 
 .rail-section {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding-top: 12px;
+  margin-top: 6px;
+  padding-top: 14px;
   border-top: 1px solid var(--line);
 }
 
@@ -429,31 +421,28 @@ body.rail-resizing {
   color: var(--faint);
 }
 
-/* 头像堆叠 */
+/* 成员头像：旧版是留 5px 间距的平铺，不叠压 */
 .rail-people {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0;
+  gap: 5px;
 }
 
 .rail-person {
   display: inline-flex;
   border-radius: 999px;
-  box-shadow: 0 0 0 2px var(--surface);
-}
-
-.rail-person + .rail-person {
-  margin-left: -6px;
-}
-
-.rail-person:hover {
-  z-index: 1;
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--line);
 }
 
 .rail-person.is-offline {
-  opacity: 0.45;
+  opacity: 0.42;
+  filter: grayscale(1);
+}
+
+.rail-more {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--faint);
 }
 
 .rail-dim {
@@ -551,32 +540,77 @@ body.rail-resizing {
   color: var(--faint);
 }
 
-/* 最近一条消息：标题一行，正文两行截断 */
-.rail-latest {
+/* Agent 自报的模型 */
+.rail-models {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 7px 9px;
+  gap: 6px;
+}
+
+.rail-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 6px 8px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--surface);
 }
 
-.rail-latest > span {
+.rail-model-row strong {
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.rail-model-row span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.rail-model-row small {
   font-size: 10.5px;
   color: var(--faint);
 }
 
-.rail-latest p {
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  margin: 0;
+/* 最近动态：作者 + 一句话摘要 */
+.rail-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.rail-link:hover {
+  color: var(--ink-2);
+  text-decoration: underline;
+}
+
+.rail-activity {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
   font-size: 11.5px;
   line-height: 1.6;
+}
+
+.rail-activity strong {
+  flex: none;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
   color: var(--ink-2);
-  word-break: break-word;
+}
+
+.rail-activity span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--faint);
 }
 
 @media (max-width: 1180px) {
@@ -585,7 +619,7 @@ body.rail-resizing {
   }
 
   .app.has-rail {
-    grid-template-columns: 224px minmax(0, 1fr) min(272px, var(--rail-width, 272px));
+    grid-template-columns: 224px minmax(0, 1fr) min(320px, var(--rail-width, 320px));
   }
 
   .app.has-rail.rail-closed {
@@ -760,6 +794,7 @@ body.rail-resizing {
 }
 
 .side-foot {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -778,6 +813,116 @@ body.rail-resizing {
   border-radius: 9px;
   padding: 4px 6px;
   color: var(--ink);
+  text-align: left;
+}
+
+.me-card:hover,
+.me-card[aria-expanded="true"] {
+  background: var(--soft);
+}
+
+/* 身份卡：贴着左下角弹出，列出在线设备与工作区地址 */
+.identity-pop {
+  position: absolute;
+  left: -2px;
+  bottom: calc(100% + 10px);
+  width: min(272px, calc(100% + 4px));
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line-2);
+  border-radius: 14px;
+  box-shadow: var(--shadow-lg);
+  z-index: 60;
+}
+
+.ip-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.ip-head strong {
+  font-size: 13px;
+}
+
+.ip-sec {
+  margin: 10px 0 5px;
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.ip-list {
+  display: grid;
+  gap: 3px;
+}
+
+.ip-dev {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding: 4px 2px;
+  font-size: 12px;
+}
+
+.ip-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--line-2);
+  transform: translateY(-1px);
+}
+
+.ip-dot.on {
+  background: var(--green);
+}
+
+.ip-name {
+  flex: none;
+}
+
+.ip-name em {
+  font-style: normal;
+  color: var(--muted);
+}
+
+.ip-meta {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.ip-line {
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+
+.ip-line.mono {
+  font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+
+.ip-empty {
+  padding: 4px 2px 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ip-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
 }
 
 .me {
@@ -2021,6 +2166,41 @@ html[data-theme="dark"] .msg.own .bubble {
   color: var(--muted);
 }
 
+.proc-context {
+  margin: 6px 0 4px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+}
+
+.proc-context-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  flex-wrap: wrap;
+}
+
+.proc-context-head span:first-child {
+  color: var(--faint);
+}
+
+.proc-bar {
+  margin-top: 6px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.proc-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--green), #6fbf9b);
+}
+
 /* ---------- 引导卡 / 空状态 ---------- */
 
 .guide-card {
@@ -2900,6 +3080,23 @@ html[data-theme="dark"] .msg.own .bubble {
   overflow: hidden;
 }
 
+/* 新建文件夹：页内输入行，替代 Electron 不支持的 window.prompt */
+.asset-new-folder {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 24px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.asset-new-folder .inline-input {
+  flex: 1;
+  min-width: 0;
+}
+
 .asset-folder-head {
   width: 100%;
   display: flex;
@@ -3057,6 +3254,91 @@ html[data-theme="dark"] .msg.own .bubble {
 }
 
 /* ---------- Agent 设置 ---------- */
+
+/* 远端 Agent 接入码 */
+.pair-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 4px 0 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--soft);
+}
+
+.pair-box-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pair-box-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.pair-box-head span {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.pair-box .modal-note {
+  margin: 0;
+}
+
+.pair-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pair-form select {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.pair-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.pair-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.pair-row code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  letter-spacing: 0.08em;
+  color: var(--ink);
+}
+
+.pair-row span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--muted);
+}
 
 .agent-settings-list {
   display: flex;

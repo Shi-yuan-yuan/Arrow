@@ -14,9 +14,9 @@ import { useApp } from "@/store/app";
 
 const RAIL_COLLAPSED_KEY = "tongzhou-rail-collapsed";
 const RAIL_WIDTH_KEY = "tongzhou-rail-width";
-const RAIL_WIDTH_DEFAULT = 296;
-const RAIL_WIDTH_MIN = 248;
-const RAIL_WIDTH_MAX = 460;
+const RAIL_WIDTH_DEFAULT = 384;
+const RAIL_WIDTH_MIN = 300;
+const RAIL_WIDTH_MAX = 680;
 
 const clampWidth = (value: number) => Math.min(RAIL_WIDTH_MAX, Math.max(RAIL_WIDTH_MIN, Math.round(value)));
 

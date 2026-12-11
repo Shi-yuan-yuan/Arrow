@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Avatar } from "@/components/Avatar";
 import { Icon } from "@/components/icons";
 import { timeLabel } from "@/lib/format";
@@ -25,6 +25,18 @@ export function Sidebar() {
   const setActive = useApp((store) => store.setActive);
   const logout = useApp((store) => store.logout);
   const [filter, setFilter] = useState<"all" | "pending">("all");
+  const [identityOpen, setIdentityOpen] = useState(false);
+  const footRef = useRef<HTMLDivElement>(null);
+
+  // 点别处收起身份卡（和旧版一致）。
+  useEffect(() => {
+    if (!identityOpen) return;
+    const close = (event: PointerEvent) => {
+      if (!footRef.current?.contains(event.target as Node)) setIdentityOpen(false);
+    };
+    window.addEventListener("pointerdown", close);
+    return () => window.removeEventListener("pointerdown", close);
+  }, [identityOpen]);
 
   if (!data) return null;
   const projects = data.projects ?? [];
@@ -93,8 +105,14 @@ export function Sidebar() {
         )}
       </div>
 
-      <div className="side-foot">
-        <div className="me-card" title="当前登录的账号">
+      <div className="side-foot" ref={footRef}>
+        <button
+          className="me-card"
+          type="button"
+          aria-expanded={identityOpen}
+          title="看看谁连在这台工作区上"
+          onClick={() => setIdentityOpen((open) => !open)}
+        >
           <Avatar name={data.me?.name ?? "我"} color={data.me?.color ?? "#1c1c20"} size="md" />
           <span className="me">
             <strong>{data.me?.name ?? "我"}</strong>
@@ -102,10 +120,60 @@ export function Sidebar() {
               {data.online} 人在线 · {data.net?.machine ?? "本机"}
             </span>
           </span>
-        </div>
+        </button>
         <button className="btn btn-ghost btn-sm" type="button" title="退出登录" onClick={() => void logout().catch(() => {})}>
           退出
         </button>
+        {identityOpen ? (
+          <div className="identity-pop" role="dialog" aria-label="身份与在线设备">
+            <div className="ip-head">
+              <strong>{data.me?.name ?? "我"}</strong>
+              <span className="chip green">在线</span>
+            </div>
+            <div className="ip-sec">在线设备</div>
+            <div className="ip-list">
+              {(data.devices ?? []).length ? (
+                (data.devices ?? []).map((device) => (
+                  <div className="ip-dev" key={`${device.name}-${device.ip ?? ""}`}>
+                    <span className="ip-dot on" />
+                    <span className="ip-name">
+                      {device.name}
+                      {device.name === data.me?.name && data.me?.name !== "我" ? <em>（我）</em> : null}
+                    </span>
+                    <span className="ip-meta">
+                      {device.machine || "本机"} · {device.ip || "局域网"}
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <div className="ip-empty">还没有其他设备连上来</div>
+              )}
+            </div>
+            <div className="ip-sec">这台工作区</div>
+            <div className="ip-line">
+              {data.net?.machine ?? "本机"} · 端口 {data.net?.port ?? ""}
+            </div>
+            {(data.net?.urls ?? []).length ? (
+              (data.net?.urls ?? []).map((url) => (
+                <div className="ip-line mono" key={url}>
+                  {url}
+                </div>
+              ))
+            ) : (
+              <div className="ip-line">只在本机可访问</div>
+            )}
+            <div className="ip-actions">
+              {data.auth?.account ? (
+                <button className="btn btn-ghost btn-sm" type="button" onClick={() => void logout().catch(() => {})}>
+                  退出登录
+                </button>
+              ) : null}
+              <button className="btn btn-ghost btn-sm" type="button" onClick={() => setIdentityOpen(false)}>
+                收起
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
     </aside>
   );

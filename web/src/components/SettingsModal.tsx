@@ -99,6 +99,7 @@ const EMPTY_MODEL: CustomForm = { provider: "custom", name: "", baseUrl: "", api
 interface StoragePayload {
   cacheDir?: string;
   workspaceDir?: string;
+  defaultWorkspaceDir?: string;
   dbFile?: string;
   disk?: { total: number; free: number; used: number };
 }
@@ -409,11 +410,25 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
       return;
     }
     try {
-      await apiPost("/api/settings/storage/workspace", { path });
-      setStorageStatus("已保存，新任务会写到这个目录");
+      const result = await apiPost<{ workspaceDir?: string }>("/api/settings/storage/workspace", { path });
+      const saved = result?.workspaceDir || path;
+      setStorageStatus(`已保存，新任务会写到：${saved}`);
       await loadStorage();
     } catch (error) {
       setStorageStatus(`更改失败：${(error as Error).message}`);
+    }
+  };
+
+  const resetWorkspace = async () => {
+    const fallback = storage.defaultWorkspaceDir;
+    if (!fallback) return;
+    setWorkspaceInput(fallback);
+    try {
+      const result = await apiPost<{ workspaceDir?: string }>("/api/settings/storage/workspace", { path: fallback });
+      setStorageStatus(`已恢复到默认目录：${result?.workspaceDir || fallback}`);
+      await loadStorage();
+    } catch (error) {
+      setStorageStatus(`恢复失败：${(error as Error).message}`);
     }
   };
 
@@ -466,7 +481,6 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <>
               <section className="set-section">
                 <p className="set-label">我的头像</p>
-                <p className="set-desc">上传图片后，会存成一张 128×128 的小图。</p>
                 <div className="set-avatar-row">
                   <span className="set-avatar-preview">
                     {avatarDraft || avatar ? <img src={avatarDraft || avatar} alt="" /> : "我"}
@@ -495,7 +509,6 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
               <section className="set-section">
                 <p className="set-label">主题</p>
-                <p className="set-desc">跟随系统会随电脑外观自动切换。</p>
                 <div className="set-choices">
                   {THEMES.map((item) => (
                     <button
@@ -513,7 +526,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
               <section className="set-section">
                 <p className="set-label">界面大小</p>
-                <p className="set-desc">影响文字、间距和控件；立即生效，只保存在本机。</p>
+                <p className="set-desc">只保存在本机。</p>
                 <div className="set-choices">
                   {SIZES.map((item) => (
                     <button
@@ -535,7 +548,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <>
               <section className="set-section">
                 <p className="set-label">团队助手用哪个模型</p>
-                <p className="set-desc">谁 @ 团队助手，都用这一个模型。不选就只给本机摘要，不消耗额度。</p>
+                <p className="set-desc">@ 团队助手时用它；不选只用本机摘要。</p>
                 <select className="set-select" value={team.providerId ?? ""} onChange={(event) => void saveTeam(event.target.value)}>
                   <option value="">不配置（只用本机摘要）</option>
                   {(team.providers ?? []).map((item) => (
@@ -551,7 +564,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 <div className="set-section-head">
                   <div>
                     <p className="set-label">自定义模型</p>
-                    <p className="set-desc">OpenAI 兼容接口。保存后，在 Agent 设置的「调用模型」里选它。</p>
+                    <p className="set-desc">OpenAI 兼容接口；保存后在 Agent 设置里选。</p>
                   </div>
                   <button className="btn btn-dark btn-sm" type="button" onClick={() => openModelForm(null)}>
                     添加模型
@@ -579,7 +592,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                       </div>
                     ))
                   ) : (
-                    <p className="set-desc">还没有自定义模型。点「添加模型」接入一个 OpenAI 兼容接口。</p>
+                    <p className="set-desc">还没有自定义模型。</p>
                   )}
                 </div>
               </section>
@@ -686,7 +699,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 <div className="set-section-head">
                   <div>
                     <p className="set-label">本机检测到的 Agent</p>
-                    <p className="set-desc">检测到不等于能用，还要配好它的模型。</p>
+                    <p className="set-desc">还要配好模型才能用。</p>
                   </div>
                   <button className="btn btn-ghost btn-sm" type="button" onClick={() => void loadAgents()}>
                     <Icon name="refresh" className="size-3.5" />
@@ -712,7 +725,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
               <section className="set-section">
                 <p className="set-label">每位 Agent 独立模型</p>
-                <p className="set-desc">CodeBuddy、Codex、Trae 等 Agent 各自选择模型，换一个不会影响其他 Agent。</p>
+                <p className="set-desc">每个 Agent 单独选模型，互不影响。</p>
                 <div className="set-model-list">
                   {agents.length ? (
                     agents.map((agent) => (
@@ -752,7 +765,6 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
             <>
               <section className="set-section">
                 <p className="set-label">系统缓存目录</p>
-                <p className="set-desc">存放对话记录、运行缓存与临时文件。</p>
                 <div className="set-path-row">
                   <code>{storage.cacheDir ?? "读取中…"}</code>
                   <button className="btn btn-ghost btn-sm" type="button" onClick={() => void openStorageDir("cache")}>
@@ -770,7 +782,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               </section>
               <section className="set-section">
                 <p className="set-label">工作空间存储路径</p>
-                <p className="set-desc">新建任务、分组时自动存放在该路径下；修改后不影响已有数据。</p>
+                <p className="set-desc">只影响新任务，已有数据不动。</p>
                 <div className="set-path-row">
                   <code>{storage.workspaceDir ?? "读取中…"}</code>
                   <button className="btn btn-ghost btn-sm" type="button" onClick={() => void openStorageDir("workspace")}>
@@ -786,6 +798,14 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                   />
                   <button className="btn btn-dark btn-sm" type="button" onClick={() => void saveWorkspace()}>
                     更改
+                  </button>
+                  <button
+                    className="btn btn-ghost btn-sm"
+                    type="button"
+                    disabled={!storage.defaultWorkspaceDir || storage.workspaceDir === storage.defaultWorkspaceDir}
+                    onClick={() => void resetWorkspace()}
+                  >
+                    恢复默认
                   </button>
                 </div>
                 {storageStatus ? <div className="set-status">{storageStatus}</div> : null}
@@ -848,7 +868,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 </div>
                 {host.lanUrls?.length ? (
                   <>
-                    <p className="set-desc">把地址发给别人（你们要在同一个网络里）：</p>
+                    <p className="set-desc">同一网络内可访问：</p>
                     <div className="set-lan-list">
                       {host.lanUrls.map((url) => (
                         <code key={url}>{url}</code>
@@ -860,9 +880,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               </section>
               <section className="set-section">
                 <p className="set-label">两种登录方式</p>
-                <p className="set-desc">
-                  配对码模式适合自己电脑或同一局域网；账号模式适合公网、多人。如果地址暴露在公网，关掉登录后拿到配对码的人都能进。
-                </p>
+                <p className="set-desc">配对码适合自用或局域网；账号适合公网、多人。放到公网就一定开着登录。</p>
               </section>
             </>
           )}
@@ -889,7 +907,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                   />
                 </div>
               ))}
-              <p className="set-desc">提醒只保存在本机浏览器；系统通知权限由浏览器管理。</p>
+              <p className="set-desc">只保存在本机；系统权限由浏览器管。</p>
             </section>
           )}
 
@@ -903,7 +921,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 </div>
                 <div>
                   <dt>版本</dt>
-                  <dd>v2.0.0（React）</dd>
+                  <dd>v{__APP_VERSION__}（React）</dd>
                 </div>
                 <div>
                   <dt>数据</dt>

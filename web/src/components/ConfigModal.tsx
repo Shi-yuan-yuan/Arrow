@@ -11,6 +11,7 @@ const EXAMPLES: Record<string, string> = {
   experts: "水环境评审",
   skills: "资料梳理",
   schedules: "每周五汇总进展",
+  mcp: "文件系统",
 };
 
 export function ConfigModal({ project, section, onClose }: { project: Project; section: string; onClose: () => void }) {
@@ -23,6 +24,7 @@ export function ConfigModal({ project, section, onClose }: { project: Project; s
   const items = project.config?.[section] ?? [];
   const [label, setLabel] = useState("");
   const [detail, setDetail] = useState("");
+  const [command, setCommand] = useState("");
   const [busy, setBusy] = useState(false);
 
   const run = async (action: () => Promise<void>) => {
@@ -42,15 +44,16 @@ export function ConfigModal({ project, section, onClose }: { project: Project; s
       return;
     }
     await run(async () => {
-      await addConfig(project.id, section, { label: label.trim(), detail: detail.trim() });
+      await addConfig(project.id, section, { label: label.trim(), detail: detail.trim(), command: command.trim() });
       setLabel("");
       setDetail("");
+      setCommand("");
     });
   };
 
   return (
     <Modal title={meta?.title ?? "项目配置"} onClose={onClose}>
-      <p className="modal-note">{meta?.desc ?? ""}。改动会立刻存到这个项目里。</p>
+      <p className="modal-note">{meta?.desc ?? ""}</p>
       <div className="config-list">
         {items.length ? (
           items.map((item) => (
@@ -102,6 +105,17 @@ export function ConfigModal({ project, section, onClose }: { project: Project; s
             onChange={(event) => setDetail(event.target.value)}
           />
         </div>
+        {section === "mcp" ? (
+          <div className="field">
+            <label>启动命令</label>
+            <input
+              placeholder="例如：npx -y @modelcontextprotocol/server-filesystem D:\\资料"
+              autoComplete="off"
+              value={command}
+              onChange={(event) => setCommand(event.target.value)}
+            />
+          </div>
+        ) : null}
         <div className="modal-actions">
           <button className="btn btn-ghost" type="button" onClick={onClose}>
             关闭
