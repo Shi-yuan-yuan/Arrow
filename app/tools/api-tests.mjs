@@ -74,6 +74,9 @@ function startServer(port, extraEnv = {}) {
   });
   // 服务端要是崩了，把原因带出来；不然只看到 fetch ECONNRESET，不知道死因。
   child.stderr.on("data", (chunk) => process.stderr.write(`[server] ${chunk}`));
+  child.on("exit", (code, signal) => {
+    if (code !== 0) process.stderr.write(`[server] 退出了 code=${code} signal=${signal}\n`);
+  });
   return child;
 }
 
