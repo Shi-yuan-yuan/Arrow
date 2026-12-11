@@ -37,6 +37,7 @@ app/public/
 
 # 独立 worktree 的运行时数据
 Arrow-worktrees/
+.data/
 
 # 临时试验数据
 .tmp/
