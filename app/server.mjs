@@ -3082,7 +3082,9 @@ function acquireWorkspaceLease(project, dir, assistant, userText, options, retry
     projectId: project.id,
     agentId: assistant.id,
     agentName: assistant.name,
-    label: String(userText ?? "").replace(/\s+/g, " ").slice(0, 80),
+    // 主 Agent 收到的是带派活说明的长提示，但排队提示应该显示用户原话，
+    // 别把「用户这句话点了你的名……」这种内部模板暴露出来。
+    label: String(options.leaseLabel ?? userText ?? "").replace(/\s+/g, " ").slice(0, 80),
   };
   const got = workspaceLeases.acquire(dir, meta, { token: options.leaseToken });
   if (got.ok) return { lease: got.lease };
@@ -5743,6 +5745,15 @@ const server = NodeHttp.createServer(async (req, res) => {
         const dir = agentId && project.parallel
           ? agentWorktree(project.id, agentId)
           : workspaceFor(project.id);
+        // 手动打点也要避开正在写的工作区：半截的文件会被拍进快照，
+        // 还会和 Agent 自己的 git 命令抢 index.lock。
+        const holder = workspaceLeases.holder(dir);
+        if (holder) {
+          return json(res, 409, {
+            error: `${describeLease(holder)}正在这个工作区里干活，等这一轮结束再打检查点`,
+            lease: holder,
+          });
+        }
         const checkpoint = recordCheckpoint(project, dir, {
           label: String(body.label ?? ""),
           agentId: agentId || null,
@@ -6061,6 +6072,7 @@ const server = NodeHttp.createServer(async (req, res) => {
             scheduleRealReply(project.id, dispatchPrompt(text, primary, others), primary, {
               viaMention: true,
               expectDispatch: true,
+              leaseLabel: text,
             });
           }
         } else if (agentMentions.length === 1) {
