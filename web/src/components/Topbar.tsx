@@ -98,14 +98,11 @@ export function Topbar({
           >
             <Icon name="panel" className="size-4" />
           </button>
-          <button className="icon-btn" type="button" title="设置" aria-label="设置" onClick={() => openOverlay("settings")}>
-            <Icon name="settings" className="size-4" />
-          </button>
           <button className="icon-btn" type="button" title="谁在干活" aria-label="谁在干活" onClick={() => openOverlay("executions")}>
-            <Icon name="spark" className="size-4" />
+            <Icon name="activity" className="size-4" />
           </button>
           <button className="icon-btn" type="button" title="并行工作区" aria-label="并行工作区" onClick={() => openOverlay("parallel")}>
-            <Icon name="folder" className="size-4" />
+            <Icon name="columns" className="size-4" />
           </button>
           <ThemeToggle />
         </div>

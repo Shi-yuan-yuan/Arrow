@@ -846,6 +846,37 @@ body.rail-resizing {
   font-size: 13px;
 }
 
+/* 账号菜单：设置、退出登录 */
+.ip-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px -4px 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.ip-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.ip-item:hover {
+  background: var(--soft);
+}
+
+.ip-item svg {
+  color: var(--muted);
+}
+
 .ip-sec {
   margin: 10px 0 5px;
   font-size: 10.5px;

@@ -4,6 +4,7 @@ import { Icon } from "@/components/icons";
 import { timeLabel } from "@/lib/format";
 import type { Project } from "@/lib/types";
 import { useApp } from "@/store/app";
+import { useUi } from "@/store/ui";
 
 function openQuestions(project: Project) {
   return (project.messages ?? []).filter((message) => message.kind === "question" && !message.answer).length;
@@ -24,6 +25,7 @@ export function Sidebar() {
   const activeId = useApp((store) => store.activeId);
   const setActive = useApp((store) => store.setActive);
   const logout = useApp((store) => store.logout);
+  const openOverlay = useUi((store) => store.open);
   const [filter, setFilter] = useState<"all" | "pending">("all");
   const [identityOpen, setIdentityOpen] = useState(false);
   const footRef = useRef<HTMLDivElement>(null);
@@ -110,7 +112,7 @@ export function Sidebar() {
           className="me-card"
           type="button"
           aria-expanded={identityOpen}
-          title="看看谁连在这台工作区上"
+          title="账号与设置"
           onClick={() => setIdentityOpen((open) => !open)}
         >
           <Avatar name={data.me?.name ?? "我"} color={data.me?.color ?? "#1c1c20"} size="md" />
@@ -121,14 +123,28 @@ export function Sidebar() {
             </span>
           </span>
         </button>
-        <button className="btn btn-ghost btn-sm" type="button" title="退出登录" onClick={() => void logout().catch(() => {})}>
-          退出
-        </button>
         {identityOpen ? (
-          <div className="identity-pop" role="dialog" aria-label="身份与在线设备">
+          <div className="identity-pop" role="dialog" aria-label="账号与设置">
             <div className="ip-head">
               <strong>{data.me?.name ?? "我"}</strong>
               <span className="chip green">在线</span>
+            </div>
+            <div className="ip-menu">
+              <button
+                className="ip-item"
+                type="button"
+                onClick={() => {
+                  setIdentityOpen(false);
+                  openOverlay("settings");
+                }}
+              >
+                <Icon name="settings" className="size-4" />
+                <span>设置</span>
+              </button>
+              <button className="ip-item" type="button" onClick={() => void logout().catch(() => {})}>
+                <Icon name="logout" className="size-4" />
+                <span>退出登录</span>
+              </button>
             </div>
             <div className="ip-sec">在线设备</div>
             <div className="ip-list">
@@ -162,16 +178,6 @@ export function Sidebar() {
             ) : (
               <div className="ip-line">只在本机可访问</div>
             )}
-            <div className="ip-actions">
-              {data.auth?.account ? (
-                <button className="btn btn-ghost btn-sm" type="button" onClick={() => void logout().catch(() => {})}>
-                  退出登录
-                </button>
-              ) : null}
-              <button className="btn btn-ghost btn-sm" type="button" onClick={() => setIdentityOpen(false)}>
-                收起
-              </button>
-            </div>
           </div>
         ) : null}
       </div>
