@@ -6049,7 +6049,9 @@ const server = NodeHttp.createServer(async (req, res) => {
       const agentId = worktreeMatch[2];
       const op = worktreeMatch[3];
       // 统一返回约定：pending → 501；带 error → 用 status（默认 409）；成功 → okStatus。
-      const reply = (result, { okStatus = 200, persist = false } = {}) => {
+      // 允许功能函数返回 Promise（比如 F3 需要探测端口是否被占）。
+      const reply = async (resultOrPromise, { okStatus = 200, persist = false } = {}) => {
+        const result = await resultOrPromise;
         if (result?.pending) return json(res, 501, result);
         if (result?.error) return json(res, result.status ?? 409, result);
         if (persist) {
@@ -6066,7 +6068,7 @@ const server = NodeHttp.createServer(async (req, res) => {
 
       if (agentId && !op && req.method === "POST") {
         try {
-          const result = worktreeService.ensureWorktree(project, agentId);
+          const result = await worktreeService.ensureWorktree(project, agentId);
           if (result && !result.error) return reply({ ok: true, ...result }, { okStatus: 201, persist: true });
           return reply(result);
         } catch (error) {
