@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/Modal";
 import { WorktreesBoardSection } from "@/components/WorktreesBoardSection";
+import { WorktreesMergeSection } from "@/components/WorktreesMergeSection";
 import type { Project } from "@/lib/types";
 import { worktreeApi, type WorktreeView } from "@/lib/worktrees";
 
@@ -38,7 +39,7 @@ export function WorktreesModal({ project, onClose }: { project: Project; onClose
 
         <section>
           <p className="usage-label">F2 · 安全合并</p>
-          <p className="modal-note">合并前预检冲突和提交数，有冲突时列文件并禁用按钮。功能分支实现中。</p>
+          <WorktreesMergeSection project={project} />
         </section>
 
         <section>
