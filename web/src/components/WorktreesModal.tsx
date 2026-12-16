@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/Modal";
 import { WorktreesBoardSection } from "@/components/WorktreesBoardSection";
+import { WorktreesInstanceSection } from "@/components/WorktreesInstanceSection";
 import { WorktreesMergeSection } from "@/components/WorktreesMergeSection";
 import type { Project } from "@/lib/types";
 import { worktreeApi, type WorktreeView } from "@/lib/worktrees";
@@ -44,7 +45,7 @@ export function WorktreesModal({ project, onClose }: { project: Project; onClose
 
         <section>
           <p className="usage-label">F3 · 独立实例</p>
-          <p className="modal-note">复制启动命令，带上独立 DATA_DIR 与端口。功能分支实现中。</p>
+          <WorktreesInstanceSection project={project} />
         </section>
 
         <section>
