@@ -270,6 +270,29 @@ async function resolveWorktreeEnv(adapters, project, agentId) {
   return { agentId, dataDir, port: chosen, command: buildInstanceCommand({ dataDir, port: chosen }) };
 }
 
+// 回收时用到的几个小查询：只读，失败一律当成「没有 / 没合并」，不往外抛。
+function branchRefExists(git, repo, branch) {
+  try {
+    git(["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], repo);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function branchMergedIntoMain(git, repo, branch) {
+  try {
+    git(["merge-base", "--is-ancestor", branch, "main"], repo);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function gitErrorBrief(error) {
+  return String(error?.stderr ?? error?.message ?? error ?? "").trim().slice(0, 300);
+}
+
 export function createWorktreeService(adapters = {}) {
   const pending = (feature, shape) => ({
     ...shape,
@@ -585,8 +608,145 @@ export function createWorktreeService(adapters = {}) {
     },
 
     // F4：回收与占用统计。
-    gcWorktrees(_project, agentId) {
-      return pending("F4 回收与占用", { agentId, removed: [], kept: [] });
+    // 只回收「分支已合入 main + 没有未提交改动 + 没人占用」的工作区；
+    // 目录已经不在了的话走 prune 分支，清掉 git 里的残留记录和已合并分支。
+    gcWorktrees(project, agentId) {
+      // 骨架阶段（没有接 git / 仓库依赖）保持 pending 契约，方便前端先按 501 处理。
+      if (!adapters.git || !adapters.projectRepo || !adapters.worktreeDir) {
+        return pending("F4 回收与占用", { agentId, removed: [], kept: [] });
+      }
+
+      const agent = (project.assistants ?? []).find((item) => item.id === agentId);
+      if (!agent) return { error: "没有这位 Agent", status: 404 };
+
+      const git = adapters.git;
+      const exists = adapters.exists ?? ((target) => NodeFs.existsSync(target));
+      const repo = adapters.projectRepo(project.id);
+      const dir = adapters.worktreeDir(project.id, agentId);
+      const branch = `agent/${agentId}`;
+      const label = agent.name || agentId;
+
+      // 目录已经不在：可能是有人手动删了，先把 git 里的残留记录清掉，再处理分支。
+      if (!exists(dir)) {
+        let pruned = false;
+        try {
+          git(["worktree", "prune"], repo);
+          pruned = true;
+        } catch {
+          /* prune 失败不挡路，下面照样尝试清分支 */
+        }
+        if (!branchRefExists(git, repo, branch)) {
+          return {
+            ok: true,
+            removed: [],
+            kept: [],
+            pruned,
+            note: `「${label}」的工作区已经不在了，没有需要清理的残留`,
+          };
+        }
+        if (!branchMergedIntoMain(git, repo, branch)) {
+          return {
+            ok: true,
+            removed: [],
+            kept: [agentId],
+            pruned,
+            note: `「${label}」的工作区已经不在了，但 ${branch} 还没合并进 main，分支先留着`,
+          };
+        }
+        try {
+          git(["branch", "-d", branch], repo);
+        } catch (error) {
+          return {
+            ok: true,
+            removed: [],
+            kept: [],
+            pruned,
+            note: `「${label}」的工作区已经不在了，但 ${branch} 没删掉：${gitErrorBrief(error)}`,
+          };
+        }
+        return {
+          ok: true,
+          removed: [],
+          kept: [],
+          pruned,
+          note: `「${label}」的工作区已经不在了，已清掉残留的 ${branch}`,
+        };
+      }
+
+      // 有人正在这个工作区里干活：先不回收，等这一轮结束。
+      const holder = adapters.leaseHolder?.(dir) ?? null;
+      if (holder) {
+        return {
+          error: `${describeLease(holder)}正在这个工作区里干活，等这一轮结束再回收`,
+          lease: holder,
+          status: 409,
+          kept: [agentId],
+        };
+      }
+
+      const state = readWorktreeState({ git, dir, branch, exists: true });
+      if (state.dirty > 0) {
+        return {
+          error: `工作区还有 ${state.dirty} 处未提交的改动，先提交/合并后再回收`,
+          status: 409,
+          kept: [agentId],
+          dirty: state.dirty,
+          sizeBytes: state.sizeBytes,
+        };
+      }
+      if (!state.merged) {
+        return {
+          error: "分支还没合并进 main，不能回收",
+          status: 409,
+          kept: [agentId],
+          ahead: state.ahead,
+          sizeBytes: state.sizeBytes,
+        };
+      }
+
+      // 干净工作区直接删；git 觉得不干净（比如被忽略的残留）时退回 --force，并在返回里说明。
+      let forced = false;
+      try {
+        git(["worktree", "remove", dir], repo);
+      } catch {
+        try {
+          git(["worktree", "remove", "--force", dir], repo);
+          forced = true;
+        } catch (error) {
+          return {
+            error: `回收没成功：${gitErrorBrief(error)}`,
+            status: 409,
+            kept: [agentId],
+          };
+        }
+      }
+
+      const notes = [];
+      if (forced) notes.push("工作区里有 git 认为不干净的残留，已用 --force 清掉");
+
+      let branchRemoved = false;
+      if (branchRefExists(git, repo, branch)) {
+        try {
+          git(["branch", "-d", branch], repo);
+          branchRemoved = true;
+        } catch (error) {
+          notes.push(`工作区已回收，但 ${branch} 分支没删掉：${gitErrorBrief(error)}`);
+        }
+      }
+      try {
+        git(["worktree", "prune"], repo);
+      } catch {
+        /* prune 只是收尾，失败不影响回收结果 */
+      }
+
+      return {
+        ok: true,
+        removed: [agentId],
+        kept: [],
+        freedBytes: state.sizeBytes,
+        branchRemoved,
+        ...(notes.length ? { note: notes.join("；") } : {}),
+      };
     },
   };
 }
