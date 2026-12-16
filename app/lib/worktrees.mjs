@@ -6,8 +6,80 @@
 // 也避免 F1 的字段和 F2/F4 的判断对不上。
 import * as NodeFs from "node:fs";
 import * as NodePath from "node:path";
+import { describeLease } from "./leases.mjs";
 
 export const WORKTREE_PENDING = "还没实现（等对应的功能分支合入）";
+
+// 把 git 输出按行拆开，去掉空行与首尾空白。
+function outputLines(text) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+// gitSync / execFileSync 失败时，stderr/stdout 通常都在 error 上，取第一条有内容的给人看。
+function gitErrorText(error) {
+  for (const value of [error?.stderr, error?.stdout, error?.message]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return String(error ?? "");
+}
+
+// 解析 `git merge-tree --write-tree --name-only` 的输出。
+// 退出码 1（有冲突）时 stdout 形如：
+//   <tree-oid>
+//   <冲突文件1>
+//   <冲突文件2>
+//
+//   Auto-merging ...
+//   CONFLICT (content): ...
+// 冲突文件名在第一行树对象之后、第一个空行之前；信息行在空行之后（老版本可能直接在 stdout 里）。
+function parseMergeTreeConflicts(stdout) {
+  const lines = String(stdout ?? "").split(/\r?\n/);
+  const names = [];
+  let started = false;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!started) {
+      if (/^[0-9a-f]{40,64}$/i.test(line)) started = true;
+      continue;
+    }
+    if (!line) break;
+    if (/^(Auto-merging|CONFLICT|hint:|warning:|error:|fatal:)/i.test(line)) continue;
+    if (!names.includes(line)) names.push(line);
+  }
+  return names;
+}
+
+// 只读地判断 main 与 branch 合并会不会冲突：`merge-tree --write-tree` 不碰索引与工作树。
+// 老 git 不支持 --write-tree 或输出异常时降级为「两边都改过的文件」保守估计。
+function scanMergeConflicts(git, repo, mainRef, branch) {
+  try {
+    git(["merge-tree", "--write-tree", "--name-only", mainRef, branch], repo);
+    return { conflicts: [], conservative: false };
+  } catch (error) {
+    const status = Number(error?.status);
+    const stdout = typeof error?.stdout === "string" ? error.stdout : String(error?.stdout ?? "");
+    if (status === 1 || /^[0-9a-f]{40,64}\s*$/im.test(stdout)) {
+      const names = parseMergeTreeConflicts(stdout);
+      if (names.length) return { conflicts: names, conservative: false };
+    }
+  }
+  // 降级：没有可靠的 merge-tree 输出，只比较两边各自改过的文件。
+  try {
+    const base = git(["merge-base", mainRef, branch], repo);
+    const mainSide = new Set(outputLines(git(["diff", "--name-only", base, mainRef], repo)));
+    const branchSide = outputLines(git(["diff", "--name-only", base, branch], repo));
+    return { conflicts: branchSide.filter((file) => mainSide.has(file)), conservative: true };
+  } catch {
+    try {
+      return { conflicts: outputLines(git(["diff", "--name-only", `${mainRef}...${branch}`], repo)), conservative: true };
+    } catch {
+      return { conflicts: [], conservative: true };
+    }
+  }
+}
 
 // 磁盘占用与最近活动：排除 .git，不跟进符号链接。
 // 条目太多时放弃 size（返回 null），只保留 lastAt，避免看板卡住。
@@ -133,6 +205,23 @@ export function createWorktreeService(adapters = {}) {
     };
   };
 
+  // F2 需要共用依赖齐全才能真干活；单独 new 出来（比如骨架契约测试）仍回 pending。
+  const ready = Boolean(
+    adapters.git &&
+      adapters.identity &&
+      adapters.exists &&
+      adapters.projectWorkspace &&
+      adapters.worktreeDir &&
+      adapters.leaseHolder &&
+      adapters.recordCheckpoint,
+  );
+  const findAgent = (project, agentId) =>
+    (project?.assistants ?? []).find((agent) => agent.id === agentId) ?? null;
+  // 不调用 projectRepo：它会初始化仓库，预检和丢弃都不该有这种副作用。
+  const repoOf = (project) => NodePath.join(adapters.projectWorkspace(project.id), "repo");
+  const repoReady = (repo) => adapters.exists(NodePath.join(repo, ".git"));
+  const dirtyLines = (text) => outputLines(text).length;
+
   return {
     // F1：列表 / 详情。只读探测，不建目录、分支或仓库。
     listWorktrees(project) {
@@ -172,15 +261,222 @@ export function createWorktreeService(adapters = {}) {
       return adapters.ensure ? adapters.ensure(project, agentId) : pending("F1 工作区看板", { agentId });
     },
 
-    // F2：合并预检与执行。执行委托现有逻辑；预检是全新能力，先返回 pending。
-    previewMerge(_project, agentId) {
-      return pending("F2 安全合并", { agentId, clean: false, conflicts: [], commits: 0 });
+    // F2：合并预检与执行。
+    // 只读预检：不建仓库、不提交、不合并、不打点、不碰索引和工作树。
+    previewMerge(project, agentId) {
+      const empty = { agentId, clean: false, conflicts: [], commits: 0, mainDirty: false };
+      if (!ready) return pending("F2 安全合并", empty);
+      if (!findAgent(project, agentId)) return { error: "没有这位 Agent", status: 404 };
+      const branch = `agent/${agentId}`;
+      const repo = repoOf(project);
+      if (!repoReady(repo)) {
+        return { ...empty, error: "项目仓库还没初始化，先开启并行工作区", status: 409 };
+      }
+      const dir = adapters.worktreeDir(project.id, agentId);
+      if (!adapters.exists(dir)) {
+        return { ...empty, error: "这个 Agent 还没有工作区，先创建工作区", status: 404 };
+      }
+      const git = adapters.git;
+
+      let branchExists = true;
+      try {
+        git(["rev-parse", "--verify", `refs/heads/${branch}`], repo);
+      } catch {
+        branchExists = false;
+      }
+      if (!branchExists) {
+        return { ...empty, error: "这位 Agent 的分支还没建好", status: 409 };
+      }
+
+      let commits = 0;
+      try {
+        commits = Number(git(["rev-list", "--count", `main..${branch}`], repo)) || 0;
+      } catch {
+        commits = 0;
+      }
+
+      let mainStatus = "";
+      try {
+        mainStatus = git(["status", "--porcelain"], repo);
+      } catch {
+        mainStatus = "";
+      }
+      const mainDirty = Boolean(mainStatus && mainStatus.trim());
+      const mainChanges = dirtyLines(mainStatus);
+
+      let worktreeDirty = 0;
+      try {
+        worktreeDirty = dirtyLines(git(["status", "--porcelain"], dir));
+      } catch {
+        worktreeDirty = 0;
+      }
+
+      const scan = scanMergeConflicts(git, repo, "main", branch);
+      const conflicts = scan.conflicts;
+      const clean = conflicts.length === 0 && !mainDirty;
+      const notes = [];
+      if (scan.conservative) notes.push("当前 git 不支持 merge-tree 预演，已按两边改过的文件保守判断冲突");
+      if (worktreeDirty > 0) notes.push("工作区还有未提交改动，合并时会自动提交");
+      return {
+        agentId,
+        branch,
+        clean,
+        conflicts,
+        commits,
+        mainDirty,
+        mainChanges,
+        worktreeDirty,
+        ...(scan.conservative ? { conservative: true } : {}),
+        ...(notes.length ? { note: notes.join("；") } : {}),
+      };
     },
+
     mergeWorktree(project, agentId) {
-      return adapters.merge ? adapters.merge(project, agentId) : pending("F2 安全合并", { agentId });
+      if (!ready) return pending("F2 安全合并", { agentId });
+      if (!findAgent(project, agentId)) return { error: "没有这位 Agent", status: 404 };
+      const branch = `agent/${agentId}`;
+      const git = adapters.git;
+      const repo = repoOf(project);
+      const dir = adapters.worktreeDir(project.id, agentId);
+
+      // 合并会写主工作区，丢弃会写 Agent 工作区：任一处有人在跑都先拒绝。
+      const holder = adapters.leaseHolder(adapters.projectWorkspace(project.id)) ?? adapters.leaseHolder(dir);
+      if (holder) {
+        return { error: `${describeLease(holder)}正在这个工作区里干活，等这一轮结束再合并`, lease: holder, status: 409 };
+      }
+      if (!repoReady(repo)) {
+        return { error: "项目仓库还没初始化，先开启并行工作区", status: 409 };
+      }
+
+      let mainStatus = "";
+      try {
+        mainStatus = git(["status", "--porcelain"], repo);
+      } catch {
+        mainStatus = "";
+      }
+      const mainDirty = dirtyLines(mainStatus);
+      if (mainDirty > 0) {
+        return { error: "主工作区有未提交的改动，先处理再合并", status: 409, dirty: mainDirty };
+      }
+
+      if (!adapters.exists(dir)) {
+        return { error: "这个 Agent 还没有工作区，没有可合并的内容", status: 409 };
+      }
+
+      let pendingChanges = 0;
+      try {
+        pendingChanges = dirtyLines(git(["status", "--porcelain"], dir));
+      } catch {
+        pendingChanges = 0;
+      }
+      let ahead = 0;
+      try {
+        ahead = Number(git(["rev-list", "--count", `main..${branch}`], repo)) || 0;
+      } catch {
+        ahead = 0;
+      }
+      if (ahead === 0 && pendingChanges === 0) {
+        return { error: `${branch} 没有可合并的提交`, status: 409 };
+      }
+
+      // 先把 Agent 工作区里未提交的改动提交，合并拿到的才是最新内容。
+      if (pendingChanges > 0) {
+        try {
+          git([...adapters.identity, "add", "-A"], dir);
+          git([...adapters.identity, "commit", "-m", `提交 ${branch} 的工作`], dir);
+        } catch {
+          /* 提交失败不在这里报，后面按可合并提交数与冲突预检兜底 */
+        }
+      }
+      try {
+        ahead = Number(git(["rev-list", "--count", `main..${branch}`], repo)) || 0;
+      } catch {
+        ahead = 0;
+      }
+      if (ahead === 0) {
+        return { error: `${branch} 没有可合并的提交`, status: 409 };
+      }
+
+      // 合并前预检冲突：有冲突就不进入合并，主分支原样不动。
+      const scan = scanMergeConflicts(git, repo, "main", branch);
+      if (scan.conflicts.length) {
+        return {
+          error: `合并有冲突，先解决这些文件再合并：${scan.conflicts.slice(0, 5).join("、")}${scan.conflicts.length > 5 ? " 等" : ""}`,
+          conflicts: scan.conflicts,
+          status: 409,
+        };
+      }
+
+      // 合并前给主分支拍检查点，成功后可以回退到合并前的状态。
+      let checkpoint = null;
+      try {
+        checkpoint = adapters.recordCheckpoint(project, repo, { label: `合并 ${branch} 之前`, agentId });
+      } catch {
+        checkpoint = null;
+      }
+
+      try {
+        git([...adapters.identity, "checkout", "main"], repo);
+        const output = git([...adapters.identity, "merge", "--no-ff", "-m", `合并 ${branch}`, branch], repo);
+        let head = "";
+        try {
+          head = git(["rev-parse", "--short", "HEAD"], repo);
+        } catch {
+          head = "";
+        }
+        return {
+          ok: true,
+          output,
+          checkpoint: checkpoint
+            ? { id: checkpoint.id, label: checkpoint.label, sha: checkpoint.sha }
+            : null,
+          head,
+        };
+      } catch (error) {
+        let conflicts = [];
+        try {
+          conflicts = outputLines(git(["diff", "--name-only", "--diff-filter=U"], repo));
+        } catch {
+          conflicts = [];
+        }
+        try {
+          git(["merge", "--abort"], repo);
+        } catch {
+          /* 还没进入合并状态时 abort 会报错，忽略 */
+        }
+        if (checkpoint) {
+          project.checkpoints = (project.checkpoints ?? []).filter((item) => item.id !== checkpoint.id);
+        }
+        return {
+          error: `合并没成功：${gitErrorText(error).slice(0, 300)}`,
+          conflicts,
+          status: 409,
+        };
+      }
     },
+
     discardWorktree(project, agentId) {
-      return adapters.discard ? adapters.discard(project, agentId) : pending("F2 安全合并", { agentId });
+      if (!ready) return pending("F2 安全合并", { agentId });
+      if (!findAgent(project, agentId)) return { error: "没有这位 Agent", status: 404 };
+      const dir = adapters.worktreeDir(project.id, agentId);
+      const holder = adapters.leaseHolder(dir);
+      if (holder) {
+        return { error: `${describeLease(holder)}还在这个 worktree 里干活，等这一轮结束再丢弃`, lease: holder, status: 409 };
+      }
+      const repo = repoOf(project);
+      if (repoReady(repo)) {
+        try {
+          adapters.git(["worktree", "remove", "--force", dir], repo);
+        } catch {
+          /* 工作区已经没了 */
+        }
+        try {
+          adapters.git(["branch", "-D", `agent/${agentId}`], repo);
+        } catch {
+          /* 分支已经没了 */
+        }
+      }
+      return { ok: true };
     },
 
     // F3：独立实例启动信息。
