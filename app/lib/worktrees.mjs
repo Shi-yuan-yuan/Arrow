@@ -5,7 +5,9 @@
 // 四个功能共用同一份「只读探测」（readWorktreeState / measureDir），避免各写一遍 git 命令，
 // 也避免 F1 的字段和 F2/F4 的判断对不上。
 import * as NodeFs from "node:fs";
+import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import { fileURLToPath } from "node:url";
 import { describeLease } from "./leases.mjs";
 
 export const WORKTREE_PENDING = "还没实现（等对应的功能分支合入）";
@@ -79,6 +81,60 @@ function scanMergeConflicts(git, repo, mainRef, branch) {
       return { conflicts: [], conservative: true };
     }
   }
+}
+
+// F3 独立实例：app/ 目录用模块自身位置推导，在任一 worktree / 安装目录里都正确。
+const APP_DIR = NodePath.resolve(NodePath.dirname(fileURLToPath(import.meta.url)), "..");
+const INSTANCE_PORT_BASE = 4951;
+const INSTANCE_PORT_TRIES = 100;
+
+// 在 127.0.0.1 上试着 listen 一下，能绑上就算空闲；探完立刻关掉。
+function probePortFree(port) {
+  return new Promise((resolve) => {
+    const tester = NodeNet.createServer();
+    let settled = false;
+    const finish = (free) => {
+      if (settled) return;
+      settled = true;
+      resolve(free);
+    };
+    tester.once("error", () => finish(false));
+    tester.unref?.();
+    try {
+      tester.listen({ port, host: "127.0.0.1", exclusive: true }, () => {
+        tester.close(() => finish(true));
+      });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+// 从 startPort 起顺延找空闲端口，跳过 reserved（前面序号的 Agent 已经分到的端口），最多试 100 个。
+async function pickInstancePort(startPort, reserved = new Set()) {
+  for (let offset = 0; offset < INSTANCE_PORT_TRIES; offset += 1) {
+    const port = startPort + offset;
+    if (reserved.has(port)) continue;
+    if (await probePortFree(port)) return port;
+  }
+  return null;
+}
+
+function powershellQuote(value) {
+  return `"${String(value).replace(/`/g, "``").replace(/"/g, '`"').replace(/\$/g, "`$")}"`;
+}
+
+function posixQuote(value) {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+// 可直接复制运行的启动命令：cd 到项目根目录，带上独立 DATA_DIR 与 PORT 启动 app/server.mjs。
+function buildInstanceCommand({ dataDir, port }) {
+  const rootDir = NodePath.resolve(APP_DIR, "..");
+  if (process.platform === "win32") {
+    return `cd ${powershellQuote(rootDir)}; $env:DATA_DIR=${powershellQuote(dataDir)}; $env:PORT="${port}"; node app/server.mjs`;
+  }
+  return `cd ${posixQuote(rootDir)} && DATA_DIR=${posixQuote(dataDir)} PORT=${port} node app/server.mjs`;
 }
 
 // 磁盘占用与最近活动：排除 .git，不跟进符号链接。
@@ -171,6 +227,47 @@ export function readWorktreeState({ git, dir, branch, exists = true }) {
   }
   state.sizeBytes = measured.bytes;
   return state;
+}
+
+// F3：独立实例启动信息。只探测端口 + 在 git 工作区之外建实例数据目录，
+// 不创建 Agent 的 worktree，也不初始化项目 repo。
+async function resolveWorktreeEnv(adapters, project, agentId) {
+  const assistants = Array.isArray(project?.assistants) ? project.assistants : [];
+  const index = assistants.findIndex((item) => item.id === agentId);
+  if (index < 0) return { error: "没有这位 Agent", status: 404 };
+
+  // 序号 i 的 Agent 从 4951 + i 起找；前面序号已经分到的端口先占位，避免多 Agent 撞到同一个端口。
+  const reserved = new Set();
+  let chosen = null;
+  let start = INSTANCE_PORT_BASE + index;
+  for (let i = 0; i <= index; i += 1) {
+    start = INSTANCE_PORT_BASE + i;
+    const port = await pickInstancePort(start, reserved);
+    if (port === null) {
+      if (i === index) {
+        return {
+          error: `没有可用端口：从 ${start} 起连续 ${INSTANCE_PORT_TRIES} 个端口都被占用了`,
+          status: 409,
+        };
+      }
+      continue;
+    }
+    if (i === index) {
+      chosen = port;
+      break;
+    }
+    reserved.add(port);
+  }
+  if (chosen === null) {
+    return {
+      error: `没有可用端口：从 ${start} 起连续 ${INSTANCE_PORT_TRIES} 个端口都被占用了`,
+      status: 409,
+    };
+  }
+
+  const dataDir = NodePath.join(adapters.projectWorkspace(project.id), "instances", agentId);
+  NodeFs.mkdirSync(dataDir, { recursive: true });
+  return { agentId, dataDir, port: chosen, command: buildInstanceCommand({ dataDir, port: chosen }) };
 }
 
 export function createWorktreeService(adapters = {}) {
@@ -479,9 +576,12 @@ export function createWorktreeService(adapters = {}) {
       return { ok: true };
     },
 
-    // F3：独立实例启动信息。
-    worktreeEnv(_project, agentId) {
-      return pending("F3 独立实例", { agentId, dataDir: "", port: 0, command: "" });
+    // F3：独立实例启动信息。没有注入 projectWorkspace 依赖的裸服务（骨架契约测试）仍回 pending。
+    worktreeEnv(project, agentId) {
+      if (typeof adapters.projectWorkspace !== "function") {
+        return pending("F3 独立实例", { agentId, dataDir: "", port: 0, command: "" });
+      }
+      return resolveWorktreeEnv(adapters, project, agentId);
     },
 
     // F4：回收与占用统计。
