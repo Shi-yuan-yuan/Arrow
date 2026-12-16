@@ -75,7 +75,7 @@ const worktreeService = createWorktreeService({
   },
   get(project, agentId) {
     const agent = (project.assistants ?? []).find((item) => item.id === agentId);
-    if (!agent) return { error: "没有这位 Agent" };
+    if (!agent) return { error: "没有这位 Agent", status: 404 };
     const info = worktreeInfo(project.id, agent);
     const path = NodePath.join(workspaceRoot(), project.id, PARALLEL_WORKTREES, agentId);
     const holder = workspaceLeases.holder(path);
@@ -6048,60 +6048,78 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (!project) return json(res, 404, { error: "没有这个项目" });
       const agentId = worktreeMatch[2];
       const op = worktreeMatch[3];
-      const pendingReply = (result) => json(res, result?.pending ? 501 : 200, result);
+      // 统一返回约定：pending → 501；带 error → 用 status（默认 409）；成功 → okStatus。
+      const reply = (result, { okStatus = 200, persist = false } = {}) => {
+        if (result?.pending) return json(res, 501, result);
+        if (result?.error) return json(res, result.status ?? 409, result);
+        if (persist) {
+          save();
+          broadcast();
+        }
+        return json(res, okStatus, result);
+      };
+      const fail = (error) => json(res, 409, { error: String(error.stderr ?? error.message ?? error).slice(0, 400) });
 
       if (!agentId && req.method === "GET") {
-        return json(res, 200, worktreeService.listWorktrees(project));
+        return reply(worktreeService.listWorktrees(project));
       }
 
       if (agentId && !op && req.method === "POST") {
         try {
           const result = worktreeService.ensureWorktree(project, agentId);
-          if (result?.pending) return pendingReply(result);
-          save();
-          broadcast();
-          return json(res, 201, { ok: true, ...result });
+          if (result && !result.error) return reply({ ok: true, ...result }, { okStatus: 201, persist: true });
+          return reply(result);
         } catch (error) {
-          return json(res, 409, { error: String(error.stderr ?? error.message ?? error).slice(0, 400) });
+          return fail(error);
         }
       }
 
       if (agentId && !op && req.method === "GET") {
         try {
-          const result = worktreeService.getWorktree(project, agentId);
-          if (result?.error && !result.pending) return json(res, 404, result);
-          return pendingReply(result);
+          return reply(worktreeService.getWorktree(project, agentId));
         } catch (error) {
-          return json(res, 409, { error: String(error.stderr ?? error.message ?? error).slice(0, 400) });
+          return fail(error);
         }
       }
 
       if (agentId && !op && req.method === "DELETE") {
-        return pendingReply(worktreeService.gcWorktrees(project, agentId));
+        try {
+          return reply(worktreeService.gcWorktrees(project, agentId), { persist: true });
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       if (agentId && op === "preview-merge" && req.method === "POST") {
-        return pendingReply(worktreeService.previewMerge(project, agentId));
+        try {
+          return reply(worktreeService.previewMerge(project, agentId));
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       if (agentId && op === "env" && req.method === "GET") {
-        return pendingReply(worktreeService.worktreeEnv(project, agentId));
+        try {
+          return reply(worktreeService.worktreeEnv(project, agentId));
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       if (agentId && op === "merge" && req.method === "POST") {
-        const result = worktreeService.mergeWorktree(project, agentId);
-        if (result?.error) return json(res, result.status ?? 409, result);
-        save();
-        broadcast();
-        return json(res, 200, result);
+        try {
+          return reply(worktreeService.mergeWorktree(project, agentId), { persist: true });
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       if (agentId && op === "discard" && req.method === "POST") {
-        const result = worktreeService.discardWorktree(project, agentId);
-        if (result?.error) return json(res, result.status ?? 409, result);
-        save();
-        broadcast();
-        return json(res, 200, result);
+        try {
+          return reply(worktreeService.discardWorktree(project, agentId), { persist: true });
+        } catch (error) {
+          return fail(error);
+        }
       }
 
       return json(res, 404, { error: "没有这个操作" });
