@@ -41,6 +41,19 @@ const workspaceLeases = createLeaseRegistry();
 // 工作区能力骨架：路由只做参数校验和调用，业务逻辑由 F1~F4 往各自函数里填。
 // 骨架阶段 list/get/ensure/merge/discard 委托现有实现，已发布功能不回退。
 const worktreeService = createWorktreeService({
+  // —— 共用依赖：四个功能都从这里取，避免各自改 server.mjs 造成合并冲突 ——
+  git: (args, cwd) => gitSync(args, cwd),
+  identity: GIT_IDENTITY,
+  exists: (target) => NodeFs.existsSync(target),
+  projectRepo: (projectId) => ensureProjectRepo(projectId),
+  projectWorkspace: (projectId) => workspaceFor(projectId),
+  worktreeDir: (projectId, agentId) => NodePath.join(workspaceFor(projectId), PARALLEL_WORKTREES, agentId),
+  leaseHolder: (dir) => workspaceLeases.holder(dir),
+  recordCheckpoint: (project, dir, meta) => recordCheckpoint(project, dir, meta),
+  env: process.env,
+  now: () => Date.now(),
+
+  // —— 骨架阶段委托现有实现 ——
   list(project) {
     return {
       enabled: Boolean(project.parallel),
