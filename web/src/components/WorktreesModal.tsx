@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/Modal";
 import { WorktreesBoardSection } from "@/components/WorktreesBoardSection";
+import { WorktreesGcSection } from "@/components/WorktreesGcSection";
 import { WorktreesInstanceSection } from "@/components/WorktreesInstanceSection";
 import { WorktreesMergeSection } from "@/components/WorktreesMergeSection";
 import type { Project } from "@/lib/types";
@@ -50,7 +51,7 @@ export function WorktreesModal({ project, onClose }: { project: Project; onClose
 
         <section>
           <p className="usage-label">F4 · 回收与占用</p>
-          <p className="modal-note">已合并且无改动的工作区可回收，卡片显示磁盘占用。功能分支实现中。</p>
+          <WorktreesGcSection project={project} />
         </section>
       </div>
     </Modal>
