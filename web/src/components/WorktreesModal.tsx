@@ -1,6 +1,7 @@
 // 工作区看板骨架：四个分区占位，F1~F4 各自只填自己的那一块。
 import { useEffect, useState } from "react";
 import { Modal } from "@/components/Modal";
+import { WorktreesBoardSection } from "@/components/WorktreesBoardSection";
 import type { Project } from "@/lib/types";
 import { worktreeApi, type WorktreeView } from "@/lib/worktrees";
 
@@ -32,7 +33,7 @@ export function WorktreesModal({ project, onClose }: { project: Project; onClose
 
         <section>
           <p className="usage-label">F1 · 工作区列表</p>
-          <p className="modal-note">每位 Agent 一张卡：分支、改动数、领先/落后、最近活动、是否被占用。功能分支实现中。</p>
+          <WorktreesBoardSection project={project} />
         </section>
 
         <section>

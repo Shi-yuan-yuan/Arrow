@@ -108,13 +108,63 @@ export function createWorktreeService(adapters = {}) {
     pending: true,
   });
 
+  // 单个 Agent 的工作区视图：只读探测，不触发任何建目录 / 建分支操作。
+  const worktreeView = (project, agent) => {
+    const branch = `agent/${agent.id}`;
+    const dir = adapters.worktreeDir(project.id, agent.id);
+    const exists = Boolean(adapters.exists(dir));
+    const state = readWorktreeState({ git: adapters.git, dir, branch, exists });
+    const holder = exists ? adapters.leaseHolder(dir) : null;
+    return {
+      agentId: agent.id,
+      agentName: agent.name ?? "",
+      branch,
+      path: dir,
+      exists,
+      dirty: state.dirty,
+      ahead: state.ahead,
+      behind: state.behind,
+      lastAt: state.lastAt,
+      sizeBytes: state.sizeBytes,
+      leased: holder
+        ? { agentName: holder.agentName ?? "", task: holder.label ?? "", since: holder.since }
+        : null,
+      merged: state.merged,
+    };
+  };
+
   return {
-    // F1：列表 / 详情。骨架阶段委托现有实现；F1 改成只读，并补齐 dirty/ahead/behind/size 等字段。
+    // F1：列表 / 详情。只读探测，不建目录、分支或仓库。
     listWorktrees(project) {
-      return adapters.list ? adapters.list(project) : pending("F1 工作区看板", { enabled: false, worktrees: [] });
+      return {
+        enabled: Boolean(project.parallel),
+        worktrees: (project.assistants ?? []).map((agent) => {
+          try {
+            return worktreeView(project, agent);
+          } catch (error) {
+            return {
+              agentId: agent.id,
+              agentName: agent.name ?? "",
+              branch: `agent/${agent.id}`,
+              path: "",
+              exists: false,
+              dirty: 0,
+              ahead: 0,
+              behind: 0,
+              lastAt: null,
+              sizeBytes: null,
+              leased: null,
+              merged: false,
+              error: String(error?.message ?? error),
+            };
+          }
+        }),
+      };
     },
     getWorktree(project, agentId) {
-      return adapters.get ? adapters.get(project, agentId) : pending("F1 工作区看板", { agentId, exists: false });
+      const agent = (project.assistants ?? []).find((item) => item.id === agentId);
+      if (!agent) return { error: "没有这位 Agent", status: 404 };
+      return worktreeView(project, agent);
     },
 
     // 显式创建工作区：仍走现有 agentWorktree，避免列表读一次就建目录。
