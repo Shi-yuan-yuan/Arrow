@@ -32,10 +32,79 @@ import {
   diffAgainstTree,
 } from "./lib/git.mjs";
 import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
+import { createWorktreeService } from "./lib/worktrees.mjs";
 
 // 工作区租约：同一目录同一时间只让一个任务写。运行中的任务重启后本来就会中断，
 // 所以只放内存，不落盘，避免留下永远释放不了的幽灵锁。
 const workspaceLeases = createLeaseRegistry();
+
+// 工作区能力骨架：路由只做参数校验和调用，业务逻辑由 F1~F4 往各自函数里填。
+// 骨架阶段 list/get/ensure/merge/discard 委托现有实现，已发布功能不回退。
+const worktreeService = createWorktreeService({
+  list(project) {
+    return {
+      enabled: Boolean(project.parallel),
+      worktrees: (project.assistants ?? []).map((agent) => {
+        try {
+          return worktreeInfo(project.id, agent);
+        } catch (error) {
+          return {
+            agentId: agent.id,
+            agentName: agent.name,
+            branch: `agent/${agent.id}`,
+            changed: 0,
+            ahead: 0,
+            error: String(error.message ?? error),
+          };
+        }
+      }),
+    };
+  },
+  get(project, agentId) {
+    const agent = (project.assistants ?? []).find((item) => item.id === agentId);
+    if (!agent) return { error: "没有这位 Agent" };
+    const info = worktreeInfo(project.id, agent);
+    const path = NodePath.join(workspaceRoot(), project.id, PARALLEL_WORKTREES, agentId);
+    const holder = workspaceLeases.holder(path);
+    return {
+      ...info,
+      path,
+      exists: NodeFs.existsSync(path),
+      behind: 0,
+      lastAt: null,
+      sizeBytes: null,
+      leased: holder ? { agentName: holder.agentName ?? "", task: holder.label ?? "", since: holder.since } : null,
+      merged: false,
+    };
+  },
+  ensure(project, agentId) {
+    return { path: agentWorktree(project.id, agentId), branch: `agent/${agentId}` };
+  },
+  merge(project, agentId) {
+    // 合并会写主工作区，丢弃会写这位 Agent 的 worktree：两边有人在跑都先拒绝。
+    const busy = workspaceLeases.holder(workspaceFor(project.id)) ?? workspaceLeases.holder(agentWorktree(project.id, agentId));
+    if (busy) {
+      return { error: `${describeLease(busy)}正在这个工作区里干活，等这一轮结束再合并`, lease: busy, status: 409 };
+    }
+    try {
+      return { ok: true, output: mergeAgentWorktree(project.id, agentId) };
+    } catch (error) {
+      return { error: `合并没成功：${String(error.stderr ?? error.message ?? error).slice(0, 400)}`, status: 409 };
+    }
+  },
+  discard(project, agentId) {
+    const busy = workspaceLeases.holder(agentWorktree(project.id, agentId));
+    if (busy) {
+      return { error: `${describeLease(busy)}还在这个 worktree 里干活，等这一轮结束再丢弃`, lease: busy, status: 409 };
+    }
+    try {
+      discardAgentWorktree(project.id, agentId);
+      return { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  },
+});
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
@@ -5959,62 +6028,67 @@ const server = NodeHttp.createServer(async (req, res) => {
       }
     }
 
-    // 并行工作区：查看 / 合并 / 丢弃
-    const worktreeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/worktrees(?:\/([^/]+))?(?:\/(merge|discard))?$/);
+    // 并行工作区：骨架路由。业务逻辑在 app/lib/worktrees.mjs，由 F1~F4 各填自己的函数。
+    const worktreeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/worktrees(?:\/([^/]+))?(?:\/(preview-merge|merge|discard|env))?$/);
     if (worktreeMatch) {
       const project = findProject(worktreeMatch[1]);
       if (!project) return json(res, 404, { error: "没有这个项目" });
       const agentId = worktreeMatch[2];
       const op = worktreeMatch[3];
+      const pendingReply = (result) => json(res, result?.pending ? 501 : 200, result);
 
       if (!agentId && req.method === "GET") {
-        const list = (project.assistants ?? []).map((agent) => {
-          try {
-            return worktreeInfo(project.id, agent);
-          } catch (error) {
-            return {
-              agentId: agent.id,
-              agentName: agent.name,
-              branch: `agent/${agent.id}`,
-              changed: 0,
-              ahead: 0,
-              error: String(error.message ?? error),
-            };
-          }
-        });
-        return json(res, 200, { enabled: Boolean(project.parallel), worktrees: list });
+        return json(res, 200, worktreeService.listWorktrees(project));
+      }
+
+      if (agentId && !op && req.method === "POST") {
+        try {
+          const result = worktreeService.ensureWorktree(project, agentId);
+          if (result?.pending) return pendingReply(result);
+          save();
+          broadcast();
+          return json(res, 201, { ok: true, ...result });
+        } catch (error) {
+          return json(res, 409, { error: String(error.stderr ?? error.message ?? error).slice(0, 400) });
+        }
+      }
+
+      if (agentId && !op && req.method === "GET") {
+        try {
+          const result = worktreeService.getWorktree(project, agentId);
+          if (result?.error && !result.pending) return json(res, 404, result);
+          return pendingReply(result);
+        } catch (error) {
+          return json(res, 409, { error: String(error.stderr ?? error.message ?? error).slice(0, 400) });
+        }
+      }
+
+      if (agentId && !op && req.method === "DELETE") {
+        return pendingReply(worktreeService.gcWorktrees(project, agentId));
+      }
+
+      if (agentId && op === "preview-merge" && req.method === "POST") {
+        return pendingReply(worktreeService.previewMerge(project, agentId));
+      }
+
+      if (agentId && op === "env" && req.method === "GET") {
+        return pendingReply(worktreeService.worktreeEnv(project, agentId));
       }
 
       if (agentId && op === "merge" && req.method === "POST") {
-        // 合并会写主工作区，丢弃会写这位 Agent 的 worktree：两边有人在跑都先拒绝。
-        const busy = workspaceLeases.holder(workspaceFor(project.id)) ?? workspaceLeases.holder(agentWorktree(project.id, agentId));
-        if (busy) {
-          return json(res, 409, { error: `${describeLease(busy)}正在这个工作区里干活，等这一轮结束再合并`, lease: busy });
-        }
-        try {
-          const output = mergeAgentWorktree(project.id, agentId);
-          save();
-          broadcast();
-          return json(res, 200, { ok: true, output });
-        } catch (error) {
-          const detail = String(error.stderr ?? error.message ?? error).slice(0, 400);
-          return json(res, 409, { error: `合并没成功：${detail}` });
-        }
+        const result = worktreeService.mergeWorktree(project, agentId);
+        if (result?.error) return json(res, result.status ?? 409, result);
+        save();
+        broadcast();
+        return json(res, 200, result);
       }
 
       if (agentId && op === "discard" && req.method === "POST") {
-        const busy = workspaceLeases.holder(agentWorktree(project.id, agentId));
-        if (busy) {
-          return json(res, 409, { error: `${describeLease(busy)}还在这个 worktree 里干活，等这一轮结束再丢弃`, lease: busy });
-        }
-        try {
-          discardAgentWorktree(project.id, agentId);
-        } catch {
-          /* 已经清掉了 */
-        }
+        const result = worktreeService.discardWorktree(project, agentId);
+        if (result?.error) return json(res, result.status ?? 409, result);
         save();
         broadcast();
-        return json(res, 200, { ok: true });
+        return json(res, 200, result);
       }
 
       return json(res, 404, { error: "没有这个操作" });

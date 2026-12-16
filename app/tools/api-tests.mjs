@@ -154,6 +154,18 @@ try {
   check("打检查点", firstCp.status === 201 && Boolean(firstCp.body.checkpoint?.sha), JSON.stringify(firstCp.body).slice(0, 140));
   check("工作区自有 git", fs.existsSync(path.join(ws, ".git")));
 
+  // 工作区骨架：旧列表仍然可用，新路由先冻结契约（未实现的返回 501）。
+  const wtList = await call(`/api/projects/${projectId}/worktrees`);
+  check("工作区列表骨架保持可用", wtList.status === 200 && Array.isArray(wtList.body.worktrees), JSON.stringify(wtList.body).slice(0, 120));
+  const wtMissing = await call(`/api/projects/${projectId}/worktrees/a_skeleton`);
+  check("工作区详情骨架可达", wtMissing.status === 404, String(wtMissing.status));
+  const wtPreview = await call(`/api/projects/${projectId}/worktrees/a_skeleton/preview-merge`, { method: "POST", body: "{}" });
+  check("合并预检骨架返回 501", wtPreview.status === 501 && wtPreview.body.pending === true, JSON.stringify(wtPreview.body).slice(0, 140));
+  const wtEnv = await call(`/api/projects/${projectId}/worktrees/a_skeleton/env`);
+  check("独立实例骨架返回 501", wtEnv.status === 501 && wtEnv.body.pending === true, JSON.stringify(wtEnv.body).slice(0, 140));
+  const wtGc = await call(`/api/projects/${projectId}/worktrees/a_skeleton`, { method: "DELETE" });
+  check("回收骨架返回 501", wtGc.status === 501 && wtGc.body.pending === true, JSON.stringify(wtGc.body).slice(0, 140));
+
   // 先把 a.txt 写进去并打点，这样它才算检查点里的文件，改动它才会被判成冲突。
   fs.writeFileSync(path.join(ws, "a.txt"), "第一版\n", "utf8");
   const baseCp = await call(`/api/projects/${projectId}/checkpoints`, { method: "POST", body: JSON.stringify({ label: "基线" }) });

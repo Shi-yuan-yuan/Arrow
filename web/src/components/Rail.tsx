@@ -7,6 +7,7 @@ import DiffPanel from "@/components/DiffPanel";
 import { Icon } from "@/components/icons";
 import { InviteModal } from "@/components/InviteModal";
 import { UsageModal } from "@/components/UsageModal";
+import { WorktreesModal } from "@/components/WorktreesModal";
 import { CONFIG_SECTIONS } from "@/lib/configMeta";
 import type { Project } from "@/lib/types";
 import { useApp } from "@/store/app";
@@ -33,6 +34,7 @@ export function Rail({ project, width, onResize, onCollapse }: RailProps) {
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
   const [diffOpen, setDiffOpen] = useState(false);
+  const [worktreesOpen, setWorktreesOpen] = useState(false);
   const [removing, setRemoving] = useState("");
 
   const assistants = project.assistants ?? [];
@@ -172,6 +174,19 @@ export function Rail({ project, width, onResize, onCollapse }: RailProps) {
               <small>看工作区里还没提交的改动</small>
             </span>
             <span className="cfg-count">审阅</span>
+            <span className="cfg-add">
+              <Icon name="chevron" className="size-3.5" />
+            </span>
+          </button>
+          <button className="config-card" type="button" onClick={() => setWorktreesOpen(true)}>
+            <span className="cfg-icon">
+              <Icon name="terminal" className="size-4" />
+            </span>
+            <span className="cfg-copy">
+              <strong>工作区看板</strong>
+              <small>每个 Agent 一个独立工作区</small>
+            </span>
+            <span className="cfg-count">隔离</span>
             <span className="cfg-add">
               <Icon name="chevron" className="size-3.5" />
             </span>
@@ -319,6 +334,7 @@ export function Rail({ project, width, onResize, onCollapse }: RailProps) {
       {configSection && <ConfigModal project={project} section={configSection} onClose={() => setConfigSection(null)} />}
       {checkpointsOpen && <CheckpointsModal project={project} onClose={() => setCheckpointsOpen(false)} />}
       {usageOpen && <UsageModal project={project} onClose={() => setUsageOpen(false)} />}
+      {worktreesOpen && <WorktreesModal project={project} onClose={() => setWorktreesOpen(false)} />}
       {diffOpen && (
         <DiffPanel
           projectId={project.id}
