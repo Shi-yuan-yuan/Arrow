@@ -9,6 +9,7 @@ const SUITES = [
   ["基础模块（配置 / 身份 / 工作区 git / 租约）", "app/tools/modules-test.mjs"],
   ["用量统计", "app/tools/usage-test.mjs"],
   ["工作区探测（占用 / 领先落后 / 合并状态）", "app/tools/worktrees-core-test.mjs"],
+  ["F1 工作区看板（只读列表 / 详情 / 卡片字段）", "app/tools/worktrees-f1-test.mjs"],
   ["接口回归（diff / 检查点 / 用量 / 续跑 / 租约）", "app/tools/api-tests.mjs"],
 ];
 

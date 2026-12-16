@@ -47,7 +47,8 @@ const worktreeService = createWorktreeService({
   exists: (target) => NodeFs.existsSync(target),
   projectRepo: (projectId) => ensureProjectRepo(projectId),
   projectWorkspace: (projectId) => workspaceFor(projectId),
-  worktreeDir: (projectId, agentId) => NodePath.join(workspaceFor(projectId), PARALLEL_WORKTREES, agentId),
+  // 纯路径拼接：列表只读探测时不能顺带把项目工作区目录 / 项目说明.txt 建出来。
+  worktreeDir: (projectId, agentId) => NodePath.join(workspaceRoot(), projectId, PARALLEL_WORKTREES, agentId),
   leaseHolder: (dir) => workspaceLeases.holder(dir),
   recordCheckpoint: (project, dir, meta) => recordCheckpoint(project, dir, meta),
   env: process.env,
