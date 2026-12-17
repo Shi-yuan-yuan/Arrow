@@ -45,3 +45,6 @@ Arrow-worktrees/
 # 系统文件
 Thumbs.db
 .DS_Store
+
+# 打包用的 Electron 运行时：本地保留，不入库（体积超 GitHub 单文件限制）
+desktop/electron-dist/

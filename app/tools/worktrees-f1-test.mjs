@@ -321,12 +321,16 @@ try {
   });
   check("派活请求被接受", dispatched.status < 400, `${dispatched.status} ${JSON.stringify(dispatched.body).slice(0, 140)}`);
 
+  // 任务可能很快跑完把租约释放掉，所以详情和列表要在同一轮里一起判断。
   let leasedView = null;
+  let leasedRow = null;
   for (let i = 0; i < 60; i += 1) {
     const current = await call(detailUrl);
     if (current.body?.leased) {
       leasedView = current.body;
-      break;
+      const listed = await call(listUrl);
+      leasedRow = listed.body.worktrees?.find((item) => item.agentId === agentId) ?? null;
+      if (leasedRow?.leased) break;
     }
     await new Promise((r) => setTimeout(r, 100));
   }
@@ -339,8 +343,6 @@ try {
       typeof leasedView.leased.since === "number",
     JSON.stringify(leasedView?.leased ?? null),
   );
-  const leasedList = await call(listUrl);
-  const leasedRow = leasedList.body.worktrees?.find((item) => item.agentId === agentId);
   check("列表中同样带出 leased", Boolean(leasedRow?.leased) && leasedRow.leased.agentName === "测试助手", JSON.stringify(leasedRow?.leased ?? null));
 } catch (error) {
   console.error(error);

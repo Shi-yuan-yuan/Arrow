@@ -11,6 +11,8 @@ const SUITES = [
   ["工作区探测（占用 / 领先落后 / 合并状态）", "app/tools/worktrees-core-test.mjs"],
   ["F1 工作区看板（只读列表 / 详情 / 卡片字段）", "app/tools/worktrees-f1-test.mjs"],
   ["F2 安全合并（预检 / 冲突 / 合并检查点 / 丢弃）", "app/tools/worktrees-f2-test.mjs"],
+  ["F3 独立实例（env / 端口顺延 / 启动命令）", "app/tools/worktrees-f3-test.mjs"],
+  ["F4 回收与占用（未合并/有改动拒绝 / prune）", "app/tools/worktrees-f4-test.mjs"],
   ["接口回归（diff / 检查点 / 用量 / 续跑 / 租约）", "app/tools/api-tests.mjs"],
 ];
 
