@@ -67,7 +67,7 @@
 
 ### 4.1 每个 Agent 一个独立实例
 
-配置层面，T3 Code 的 `providerInstances` 已经是按实例管理的：
+配置层面，参考实现的 `providerInstances` 已经是按实例管理的：
 
 ```json
 {
@@ -131,13 +131,13 @@
 | 项 | 状态 |
 |---|---|
 | 单实例 ACP 接入 | ✅ 实测通过（CodeBuddy Code） |
-| 多实例配置结构 | ✅ T3 Code 原生支持 `providerInstances` |
+| 多实例配置结构 | ✅ 参考实现原生支持 `providerInstances` |
 | 每人一个节点的事件汇聚 | ⬜ 待实现（复用宿主模式的同步协议） |
 | 统一 Agent 注册表 | ⬜ 待实现 |
 | 按能力派任务 | ⬜ 待实现（依赖主管 Agent 层） |
 | 权限隔离 | ⬜ 待实现（复用 RBAC） |
 
-**下一步**：先验证「两个 provider 实例同时在 T3 Code 里工作」，再往上加汇聚视图。
+**下一步**：先验证「两个 provider 实例同时在参考实现里工作」，再往上加汇聚视图。
 
 ---
 

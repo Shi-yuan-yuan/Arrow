@@ -2,7 +2,7 @@
 
 > 本版把 v1.0 留下的五个决策点全部定稿，并按决策调整了流程与实施顺序。
 >
-> 配套原型：`t3code-fork/docs/fork/config/oneclick.mjs`（已实现扫描、握手、环境隔离、配置写入、登录探测）。
+> 配套原型：`tools/agent-scan/oneclick.mjs`（已实现扫描、握手、环境隔离、配置写入、登录探测）。
 
 ---
 
@@ -106,12 +106,12 @@
 
 ### 5.1 为什么必须做
 
-T3 Code 把宿主环境原样传给 Agent 子进程，而 provider 配置里**没有 `environment` 字段**。在 WorkBuddy 会话里启动时，`CODEBUDDY_*` 会让 CodeBuddy Code 静默退出（只输出 `serve 0`），且没有任何报错。
+参考实现把宿主环境原样传给 Agent 子进程，而 provider 配置里**没有 `environment` 字段**。在 WorkBuddy 会话里启动时，`CODEBUDDY_*` 会让 CodeBuddy Code 静默退出（只输出 `serve 0`），且没有任何报错。
 
 ### 5.2 做法
 
 ```
-T3 Code
+参考实现
    ↓ spawn
 node.exe  %USERPROFILE%\.t3\agents\<id>-acp-wrapper.mjs
    ↓ 剥掉 CODEBUDDY_* / CLAUDE_*，stdio 全继承
@@ -127,7 +127,7 @@ wrapper 的四条约定：
 
 ### 5.3 顺带解决 Windows 第二个坑
 
-T3 Code 启动本地命令时 `shell: false`，`.cmd`／`.bat` 直接失败。wrapper 内部自行决定是否走 shell，因此：
+参考实现启动本地命令时 `shell: false`，`.cmd`／`.bat` 直接失败。wrapper 内部自行决定是否走 shell，因此：
 
 - 扫描到 `.cmd` → 自动用 shell 启动
 - 扫描到无扩展名的 Node 脚本 → 自动改用 `node.exe` + 脚本路径

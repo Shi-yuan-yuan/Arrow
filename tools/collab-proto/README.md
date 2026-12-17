@@ -30,7 +30,7 @@ node server.mjs
 
 ## 下一步
 
-这个原型只验证技术可行性，不是最终产品。确认体验后移植进 T3 Code 的 `packages/docs`：
+这个原型只验证技术可行性，不是最终产品。确认体验后移植进参考实现的 `packages/docs`：
 
 - 换成 Tiptap 编辑器（富文本）
 - 接 `packages/contracts` 的线协议

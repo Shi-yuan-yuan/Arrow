@@ -18,7 +18,7 @@
 | 凭据 | 你的系统钥匙串，不上传 |
 | 平台做的事 | 编排、展示、状态同步、权限控制 |
 
-跟 T3 Code 的原则一样：**bring your own subscription**——你用自己已经付费的 Agent，平台不额外收费、不卖 token。
+跟参考实现的原则一样：**bring your own subscription**——你用自己已经付费的 Agent，平台不额外收费、不卖 token。
 
 ---
 

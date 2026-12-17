@@ -21,9 +21,9 @@ tools/codebuddy-probe/
 tools/collab-proto/node_modules/
 tools/collab-proto/install.log
 
-# 独立 git 仓库（T3 Code fork，自带 .git，单独管理）
-t3code-fork/
-git/t3code.git/
+# 本地参考源码与独立仓库（不随项目发布）
+*-fork/
+/git/
 
 # 会话记忆（本地保留，不入版本库）
 .workbuddy/

@@ -1,6 +1,6 @@
-# Arrow 协作台 × T3 Code 功能对照与差距清单
+# Arrow 协作台 × 参考实现功能对照与差距清单
 
-> 对照对象：`docs/t3code-全流程技术文档.md`（T3 Code 上游基线 `ca36afa`，2026-12-02）
+> 对照对象：`docs/参考实现-全流程技术文档.md`（参考实现上游基线 `ca36afa`，2026-12-02）
 > 被评估对象：`app/`（Arrow 协作台，`server.mjs` 5,709 行 + `public/app.js` 3,868 行）
 > 评估方式：逐章读文档 + grep 源码核实，不以文档自述为准
 > 评估日期：2026-12-06
@@ -9,8 +9,8 @@
 
 ## 0. 一句话结论
 
-Arrow 把 T3 的 **协议层（ACP）与审批交互**吃透了，并补上了 T3 完全没有的 **多人协作、产物资料区、交接复核**；
-但 T3 的 **编排层（事件溯源、检查点、Outbox）** 基本没有落地，属于「协议通了、编排没通」。
+Arrow 把参考实现的 **协议层（ACP）与审批交互**吃透了，并补上了参考实现完全没有的 **多人协作、产物资料区、交接复核**；
+但参考实现的 **编排层（事件溯源、检查点、Outbox）** 基本没有落地，属于「协议通了、编排没通」。
 
 整体完成度约 **45%**：
 
@@ -25,9 +25,9 @@ UI 层（对话、卡片、资产）        ███████░░░  70%
 
 ## 1. 九步链路逐步对照
 
-T3 的核心执行链路共 9 步，逐段核对 Arrow 的实现位置。
+参考实现的核心执行链路共 9 步，逐段核对 Arrow 的实现位置。
 
-| # | T3 Code | Arrow 实现 | 契合度 |
+| # | 参考实现 | Arrow 实现 | 契合度 |
 |---|---|---|---|
 | 1 | `orchestration.dispatchCommand` / `launchThread` RPC | `POST /api/projects/:id/messages` | ⚠️ 形似，无类型化命令 |
 | 2 | 组装命令对象（Effect/Schema 校验） | 直接 push 进 `project.messages` 数组 | ⚠️ 无校验 |
@@ -78,13 +78,13 @@ T3 的核心执行链路共 9 步，逐段核对 Arrow 的实现位置。
 |---|---|---|
 | 项目级 Git 仓库初始化 | `ensureProjectRepo()` | ✅ |
 | Agent 独立 worktree 创建 | `agentWorktree()` | ✅ |
-| **worktree 合并** | `mergeAgentWorktree()` | ✅（T3 文档未提及此项已有） |
+| **worktree 合并** | `mergeAgentWorktree()` | ✅（参考实现文档未提及此项已有） |
 | **worktree 丢弃** | `discardAgentWorktree()` | ✅ |
 | 产物自动分类归档 | `resolveArtifactFolder()` | ✅ |
 | 产物 blob 上传（Supabase） | `blobs.put()` | ✅ |
 | 资料区 assets 管理 | 资产页 | ✅ |
 
-### 2.3 协作（T3 没有的部分）
+### 2.3 协作（参考实现没有的部分）
 
 | 能力 | 实现位置 | 状态 |
 |---|---|---|
@@ -135,7 +135,7 @@ T3 的核心执行链路共 9 步，逐段核对 Arrow 的实现位置。
 | E6 | **PR 同步** | `grep pullRequest` = 0 | 不能一键开 PR |
 | E7 | **代码审查模块** | 仅「交接复核」标签，非独立 review | 无 diff 级审查能力 |
 | E8 | **MCP 服务端** | 有 gateway，非 MCP 协议 | 外部编排器不能用 MCP 调用我们 |
-| E9 | **访客只读链接** | `guest` 含义为「未登录」 | 无 T3 那种只读分享链接 |
+| E9 | **访客只读链接** | `guest` 含义为「未登录」 | 无参考实现那种只读分享链接 |
 | E10 | **桌面端** | 仅浏览器 | 无 Electron 壳 |
 | E11 | **移动端** | 无 | 无 iOS / Android |
 | E12 | **远程接入** | 仅局域网配对码 | 无 SSH / Tailscale / 中继 |
@@ -157,7 +157,7 @@ function discardAgentWorktree(projectId, agentId)// 丢弃
 ```
 
 真正缺口在**中间环节**：合并前没有 diff 视图，用户只能选择「合」或「扔」，看不到「改了什么」。
-补齐 Turn Diff 后，这一块即可达到 T3 水平。
+补齐 Turn Diff 后，这一块即可达到参考实现水平。
 
 ### 4.2 MCP 全空是最可惜的一项
 
@@ -165,7 +165,7 @@ function discardAgentWorktree(projectId, agentId)// 丢弃
 mcpServers: []   // 出现 4 次，均为空数组
 ```
 
-每个 Agent 都是孤岛，接不上外部工具链。T3 的 `mcp` 与 `mcpApps` 模块可注入 MCP server，
+每个 Agent 都是孤岛，接不上外部工具链。参考实现的 `mcp` 与 `mcpApps` 模块可注入 MCP server，
 这是 Agent 能力放大的关键杠杆，成本远低于事件溯源。
 
 ### 4.3 密钥明文
@@ -174,7 +174,7 @@ mcpServers: []   // 出现 4 次，均为空数组
 { "id": "deepseek-flash", "apiKey": "sk-8f0..." }
 ```
 
-`db.json` 与 `~/.workbuddy/models.json` 均为明文。T3 有独立 `secrets` 模块。
+`db.json` 与 `~/.workbuddy/models.json` 均为明文。参考实现有独立 `secrets` 模块。
 本地单机可接受，一旦走云端存储（当前 Supabase 模式）即是风险。
 
 ### 4.4 整包覆盖写入
@@ -212,9 +212,9 @@ Supabase 模式下，任何一次 `save()` 都是全量覆盖。两个用户同�
 
 ## 6. 架构取舍说明
 
-Arrow 走的是一条**与 T3 不同的路**：
+Arrow 走的是一条**与参考实现不同的路**：
 
-| 维度 | T3 Code | Arrow |
+| 维度 | 参考实现 | Arrow |
 |---|---|---|
 | 代码规模 | 533 个 TS 文件，monorepo | 9,639 行，单文件服务 |
 | 依赖 | Effect-TS、GraphQL、React、Electron | **零依赖**，仅 Node 内置模块 |
@@ -230,7 +230,7 @@ Arrow 走的是一条**与 T3 不同的路**：
 - ❌ 单文件已达 5,709 行，继续加功能将依赖改这个文件
 - ❌ 缺检查点 → 文件改动不可逆
 
-**建议定位：** 不与 T3 争「个人编码控制台」，沿「团队协作执行」深挖，
+**建议定位：** 不与参考实现争「个人编码控制台」，沿「团队协作执行」深挖，
 把多人可见性、产物流转、跨机同步做透，同时补齐 Diff 与增量推送这两个工程短板。
 
 ---

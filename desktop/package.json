@@ -43,8 +43,8 @@
         ]
       },
       {
-        "from": "../t3code-fork/docs/fork/config",
-        "to": "t3code-fork/docs/fork/config"
+        "from": "../tools/agent-scan",
+        "to": "tools/agent-scan"
       },
       {
         "from": "../tools/codex-acp/node_modules/codex-acp",

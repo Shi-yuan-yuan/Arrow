@@ -2,9 +2,9 @@
 
 **版本**：v1.0　　**日期**：2026-12-03　　**所属**：v1.2 方案 · S1 工作流 A
 
-> 本文基于已落地的 T3 Code 源码（commit `ca36afa`）逐行核对接口，不是推测。目标是把 WorkBuddy 接进 T3 Code 的 `ProviderAdapterV2`，复用现成的事件流、审批卡片和回传机制。
+> 本文基于已落地的参考实现源码（commit `ca36afa`）逐行核对接口，不是推测。目标是把 WorkBuddy 接进参考实现的 `ProviderAdapterV2`，复用现成的事件流、审批卡片和回传机制。
 
-> **补充发现（2026-12-03）**：ACP Registry 里有腾讯官方条目 `codebuddy-code`（`npx @tencent-ai/codebuddy-code@2.188.1 --acp`），T3 Code 内建 `AcpRegistryDriver` 可能直接可用。本文的自研适配器方案优先级因此下调，需先实测该 ACP 入口是否暴露团队／共享任务／信箱／会话回放。详见 `Trae适配器_接口对照与实施清单_v1.0.md` 第四节。
+> **补充发现（2026-12-03）**：ACP Registry 里有腾讯官方条目 `codebuddy-code`（`npx @tencent-ai/codebuddy-code@2.188.1 --acp`），参考实现内建 `AcpRegistryDriver` 可能直接可用。本文的自研适配器方案优先级因此下调，需先实测该 ACP 入口是否暴露团队／共享任务／信箱／会话回放。详见 `Trae适配器_接口对照与实施清单_v1.0.md` 第四节。
 
 ---
 
@@ -20,11 +20,11 @@ ACP（Agent Client Protocol）是 Zed 主导、与 JetBrains 联合开放的标�
 
 - ❌ **WorkBuddy 不在 ACP 名单**，❌ **Trae 也不在**。ACP 解决不了最核心的两个目标。
 - ⚠️ 目录收录不等于方法齐全。Codex／Claude 都是适配器桥接，不是原生 ACP；生产要用 `protocolVersion 1`，v2 仍是草案。
-- ✅ 因此路线是：T3 Code 的 `ProviderAdapterV2`（自有适配层）为统一入口，ACP 只作为**可选的通用 Agent 来源**（T3 Code 已内建 `AcpRegistryDriver`），不作为 WorkBuddy／Trae 的方案。
+- ✅ 因此路线是：参考实现的 `ProviderAdapterV2`（自有适配层）为统一入口，ACP 只作为**可选的通用 Agent 来源**（参考实现已内建 `AcpRegistryDriver`），不作为 WorkBuddy／Trae 的方案。
 
 ---
 
-## 二、T3 Code 侧的真实接口
+## 二、参考实现侧的真实接口
 
 ### 2.1 必须实现的层
 
@@ -78,22 +78,22 @@ ACP（Agent Client Protocol）是 Zed 主导、与 JetBrains 联合开放的标�
 | 会话回放 | `readThreadSnapshot` | 直接取 WorkBuddy 任务卡的真实会话回放作为快照 | P0 |
 | 计划审批 | `respondToRuntimeRequest` | `plan_approval_response` → 审批选项 | P0 |
 | 成员独立上下文 | `injectHistory` | 交接时把任务上下文注入新成员，注意成员**不继承主理人会话历史** | P1 |
-| 权限模式优先级 | `getCapabilities` | WorkBuddy 有 5 级权限优先级，映射成 T3 的权限模式 | P1 |
+| 权限模式优先级 | `getCapabilities` | WorkBuddy 有 5 级权限优先级，映射成参考实现的权限模式 | P1 |
 | 本地团队数据 | 持久化 | `~/.codebuddy/teams/{team}/config.json`、`inboxes/{member}.json`、`~/.codebuddy/tasks/{team}` | P0 |
 | 会话回放 | `rawRef` | 原始回放数据另存，便于适配层升级后重新解释 | P1 |
 
 ### 3.1 选项回传的具体做法（最关键）
 
-T3 Code 已有范式：`CodexMcpElicitation.ts` 把 MCP 表单的 `enum`／`oneOf` 转成 `ProviderApprovalOption`（`{ value, label }`），并识别 `_meta` 里的持久授权字段，映射为 `acceptForSession`／`acceptAlways`。
+参考实现已有范式：`CodexMcpElicitation.ts` 把 MCP 表单的 `enum`／`oneOf` 转成 `ProviderApprovalOption`（`{ value, label }`），并识别 `_meta` 里的持久授权字段，映射为 `acceptForSession`／`acceptAlways`。
 
 WorkBuddy 照做：
 
 1. 捕获成员发出的询问＋选项 → 构造 `ProviderApprovalOption[]`，复用同一类型，不要另造结构。
-2. 界面审批卡展示选项，用户点选 → 走 T3 Code 现成的审批流。
+2. 界面审批卡展示选项，用户点选 → 走参考实现现成的审批流。
 3. 平台层追加**回显校验**（`AnswerVerification.ts`）：检查 WorkBuddy 会话里是否出现所选选项的回显；不一致则标 `needs_review` 并保留原始证据。
 4. 幂等键＋`correlationId` 由平台层生成，避免重复点击导致重复下发。
 
-> 不要在 WorkBuddy 适配器里自己画审批 UI——T3 Code 的 Desktop／Web／手机三端审批是现成的。
+> 不要在 WorkBuddy 适配器里自己画审批 UI——参考实现的 Desktop／Web／手机三端审批是现成的。
 
 ---
 
@@ -114,7 +114,7 @@ WorkBuddy 照做：
 
 ```typescript
 // apps/server/src/provider/builtInDrivers.ts
-import { WorkBuddyDriver, type WorkBuddyDriverEnv } from "@t3tools/provider-workbuddy/server";
+import { WorkBuddyDriver, type WorkBuddyDriverEnv } from "@arrow/provider-workbuddy/server";
 
 export type BuiltInDriversEnv = ... | WorkBuddyDriverEnv;
 export const BUILT_IN_DRIVERS = [ ..., WorkBuddyDriver, AcpRegistryDriver ];

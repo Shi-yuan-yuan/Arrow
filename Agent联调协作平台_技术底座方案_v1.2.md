@@ -1,8 +1,8 @@
-# Agent 联调协作平台：基于 T3 Code 二次开发
+# Agent 联调协作平台：技术底座方案
 
 **版本**：v1.2　　**日期**：2026-12-02　　**基于**：v1.0 调研、v1.1 MVP 技术规格（自研方案，已被本版替代）
 
-> **方案变更**：不再从零实现控制平面。以 T3 Code（MIT）为底座，只做差异化三块——WorkBuddy／Trae 适配器、多人协同与治理层、文档／任务／科研平台。v1.1 里的 W1～W3（事件信封、SQLite 库、节点—宿主同步）由 T3 Code 现成能力覆盖，直接砍掉。
+> **方案变更**：不再从零实现控制平面。以参考实现（MIT）为底座，只做差异化三块——WorkBuddy／Trae 适配器、多人协同与治理层、文档／任务／科研平台。v1.1 里的 W1～W3（事件信封、SQLite 库、节点—宿主同步）由参考实现现成能力覆盖，直接砍掉。
 
 ---
 
@@ -15,31 +15,31 @@
 | D3 | 主管 Agent  | 平台自研可切换调度器，默认挂 WorkBuddy 主理人                                            | ⚠️ 默认假设      |
 | D4 | 是否对外服务    | 不对外，仅本机／团队内网；按对外标准预留标识与审计字段                                             | ⚠️ 默认假设      |
 | D5 | 科研平台边界    | 轻量版：实验记录＋轨迹分析＋资料库＋Fork 复现                                               | ⚠️ 默认假设      |
-| D6 | 技术底座      | **T3 Code fork**，MIT 源码可改可分发；商标与品牌必须替换                                  | ✅ 本版新增       |
-| D7 | 远端仓库      | 本地 `origin` 已指向 `Shi-yuan-yuan/t3code`，`upstream` 指向 `pingdotgg/t3code` | ⚠️ fork 尚未创建 |
+| D6 | 技术底座      | **参考实现 fork**，MIT 源码可改可分发；商标与品牌必须替换                                  | ✅ 本版新增       |
+| D7 | 远端仓库      | 本地 `origin` 已指向 `Shi-yuan-yuan/参考实现`，`upstream` 指向 `pingdotgg/参考实现` | ⚠️ fork 尚未创建 |
 
 ### 当前阻塞项
 
 | 事项            | 状态                                                                 | 处理                                        |
 | ------------- | ------------------------------------------------------------------ | ----------------------------------------- |
 | GitHub 建 fork | ❌ 连接器返回 403「Resource not accessible by integration」                | 需要你在网页上点 Fork，或给连接器授予仓库创建权限；**不要反复重试连接器** |
-| 本地源码          | ✅ 已落地 `D:/多agent联调应用/t3code-fork`，commit `ca36afa`，33935 文件／631 MB | 已就绪                                       |
+| 本地源码          | ✅ 已落地 `D:/多agent联调应用/参考实现-fork`，commit `ca36afa`，33935 文件／631 MB | 已就绪                                       |
 | 工具链           | ⚠️ 需 Node 26.13.1＋pnpm 12.14.0；官方用 Vite+ 的 `vp` 锁定                 | 见第六节                                      |
 
 ---
 
-## 二、T3 Code 已覆盖的能力（可直接省掉的自研量）
+## 二、参考实现已覆盖的能力（可直接省掉的自研量）
 
-| 我们的模块       | T3 Code 现成实现                                                                                                 | 代码位置                                                                                                |
+| 我们的模块       | 参考实现现成实现                                                                                                 | 代码位置                                                                                                |
 | ----------- | ------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
 | Agent 接入网关  | provider adapter 体系；已支持 Claude Code、Codex、Cursor、OpenCode、Grok Build、Antigravity、Kiro、Pi、Muse Code、fx、任意 ACP | `packages/provider-core`、`packages/provider-acp`、`packages/effect-codex-app-server`                 |
 | 会话状态镜像      | 事件溯源＋投影；Orchestrator 只做决策不做 I／O，EventSink 在一个事务里落事件／投影／回执／outbox                                             | `apps/server/src/orchestration-v2/Orchestrator.ts`、`EventSink.ts`、`EventStore.ts`、`EffectWorker.ts` |
 | 中断与选项回传     | 权限模式（Supervised／Auto-accept／Auto／Full access）；审批请求集中到界面；手机端审批                                                | `apps/server/src/orchestration-v2/DelegatedTaskQuestionReactor.ts`、`docs/user/permission-modes.md`  |
 | 多人实时同步的基础设施 | 一个 server 多客户端（Desktop／Web／移动），认证 RPC，reconnect／多环境统一                                                        | `packages/contracts`、`packages/client-runtime`                                                      |
-| 本地部署＋远程接入   | server 跑在本机；LAN／Tailscale／T3 Connect；SQLite 状态                                                               | `packages/tailscale`、`docs/user/remote-access.md`                                                   |
+| 本地部署＋远程接入   | server 跑在本机；LAN／Tailscale／参考实现 Connect；SQLite 状态                                                               | `packages/tailscale`、`docs/user/remote-access.md`                                                   |
 | 文件冲突隔离      | 每线程独立 Git worktree；checkpoint 隐藏 Git ref；回滚前校验会话能否一起回退                                                       | `apps/server/src/orchestration-v2/Checkpoint*.ts`                                                   |
 | 跨 Agent 交接  | 对话中途把任务从 Claude 交给 Codex；subagent 并行＋Lineage                                                                 | `ContextHandoff*.ts`、`Delegated*.ts`                                                                |
-| 手机端         | iOS／Android App，配对码或 T3 Connect                                                                              | `apps/mobile`                                                                                       |
+| 手机端         | iOS／Android App，配对码或参考实现 Connect                                                                              | `apps/mobile`                                                                                       |
 
 > **结论**：v1.1 的 W1～W3 全部不用写了。省下的工作量转投到下面三块差异化。
 
@@ -58,13 +58,13 @@
 | A5 | 回传必须做**会话回显校验**：点 A 但 Agent 收到 B → `needs_review`，保留原始证据                                                                       | 扩展 `DelegatedTaskQuestionReactor.ts` 或新增 `AnswerVerification.ts` |
 | A6 | 验收：100 次选项点击回传准确 ≥99.5%；Trae 扩展版本不兼容时自动降级只读                                                                                    | 新增测试文件                                                           |
 
-**为什么这是最高优先级**：T3 Code 支持 10 个 Agent，唯独没有 WorkBuddy 和 Trae，而这两个正是你的目标。
+**为什么这是最高优先级**：参考实现支持 10 个 Agent，唯独没有 WorkBuddy 和 Trae，而这两个正是你的目标。
 
 ### 工作流 B：多人协同与治理层（第二优先）
 
 | 步骤 | 动作                                                   | 落点                                     |
 | -- | ---------------------------------------------------- | -------------------------------------- |
-| B1 | 增加「项目／空间」概念：多个用户共享线程、任务板、文档；T3 Code 原本是单人控制自己的 Agent | 新 package `packages/collab-space`      |
+| B1 | 增加「项目／空间」概念：多个用户共享线程、任务板、文档；参考实现原本是单人控制自己的 Agent | 新 package `packages/collab-space`      |
 | B2 | driver 锁：同一 Agent 线程同时只有一个驱动人，其他人观察；移交需显式并带未决中断清单    | server projection＋Redis／内存锁            |
 | B3 | 主管 Agent 星型编排：主管→干事；干事之间不许直连；委派深度上限 3                | 扩展 `apps/server/src/orchestration-v2/` |
 | B4 | 文件租约：写前认领，冲突直接拒绝，不靠 worktree 完全隔离（跨 Agent 共享文件时仍需）   | 新 `FileLeaseService.ts`                |
@@ -82,13 +82,13 @@
 | C2 | 任务板：状态机、看板、依赖、负责人、验收；Agent 结果须人工验收才算完成                      | 新 `packages/tasks`        |
 | C3 | 知识库：文档分段、来源引用、检索；Agent 写入自动加生成内容标识                          | 新 `packages/knowledge`    |
 | C4 | 学习科研轻量版：trajectory 入库、实验记录关联模型／提示词／数据集／种子、从任意节点 Fork 复现、资料库 | 新 `packages/research`     |
-| C5 | 移动端审批复用 T3 Code 现有 App 能力，只在 UI 增加文档／任务入口                   | `apps/mobile`（改动最小）       |
+| C5 | 移动端审批复用参考实现现有 App 能力，只在 UI 增加文档／任务入口                   | `apps/mobile`（改动最小）       |
 
 ---
 
 ## 四、版本策略与上游同步（新增，必须提前定）
 
-T3 Code 迭代很快（2026-11 一个月内 0.1.13 等多次发布，nightly 每天构建），fork 后必须防「改不回去」。
+参考实现迭代很快（2026-11 一个月内 0.1.13 等多次发布，nightly 每天构建），fork 后必须防「改不回去」。
 
 | 规则   | 做法                                                                    |
 | ---- | --------------------------------------------------------------------- |
@@ -108,11 +108,11 @@ T3 Code 迭代很快（2026-11 一个月内 0.1.13 等多次发布，nightly 每
 | 事项      | 要求                                                                                  |
 | ------- | ----------------------------------------------------------------------------------- |
 | MIT 许可  | 源码可改、可内部用、可再分发；保留 LICENSE 与版权声明                                                     |
-| 商标（硬约束） | MIT **不覆盖** T3 Code 名称／Logo／图标；对外 fork／分发／上架必须换成自己的品牌，并明确声明非官方、无关联；见 `TRADEMARK.md` |
-| 遥测      | 启动前设 `T3CODE_TELEMETRY_ENABLED=false` 或 `DO_NOT_TRACK=1`；`DO_NOT_TRACK` 优先          |
-| 独立开关    | 「Publish agent activity」会把项目／线程标题发给 T3 Connect 用于手机通知，须单独关闭                         |
-| 诊断上报    | 可 `T3CODE_OTEL_SDK_DISABLED`／`OTEL_SDK_DISABLED` 关掉；也可改指向本地 OTLP 接收端                |
-| 数据边界    | 内网部署下禁止启用 T3 Connect；只用 LAN／Tailscale                                               |
+| 商标（硬约束） | MIT **不覆盖** 参考实现名称／Logo／图标；对外 fork／分发／上架必须换成自己的品牌，并明确声明非官方、无关联；见 `TRADEMARK.md` |
+| 遥测      | 启动前设 `DO_NOT_TRACK=1`，或关闭客户端自身的遥测开关；`DO_NOT_TRACK` 优先          |
+| 独立开关    | 「Publish agent activity」会把项目／线程标题发给参考实现 Connect 用于手机通知，须单独关闭                         |
+| 诊断上报    | 可用 `OTEL_SDK_DISABLED` 关掉；也可改指向本地 OTLP 接收端                |
+| 数据边界    | 内网部署下禁止启用参考实现 Connect；只用 LAN／Tailscale                                               |
 
 ---
 
@@ -134,7 +134,7 @@ curl -fsSL https://vite.plus | bash
 # Windows PowerShell: irm https://vite.plus/ps1 | iex
 
 # 2. 进入仓库安装依赖
-cd D:/多agent联调应用/t3code-fork
+cd D:/多agent联调应用/参考实现-fork
 vp i
 
 # 3. 启动（server + web）
@@ -170,8 +170,8 @@ vp run dev
 | 上游迭代快，fork 落后导致合并冲突 | 高  | 两周同步节奏；差异化改动集中在新 package；禁止改 main   |
 | GitHub 连接器无建仓权限     | 中  | 用户网页手动 Fork；本地远端已预设，建好即可 push       |
 | Trae 无官方协议，T2 扩展易失效 | 高  | 能力探测＋兼容矩阵＋自动降级只读；保留 DOM／截图证据        |
-| T3 Code 默认权限偏宽      | 高  | 新线程统一 Supervised；不可逆操作强制人审；实测权限模式行为 |
-| 遥测／手机通知外发           | 高  | 三层开关全关；内网禁用 T3 Connect；抓包验证         |
+| 参考实现默认权限偏宽      | 高  | 新线程统一 Supervised；不可逆操作强制人审；实测权限模式行为 |
+| 遥测／手机通知外发           | 高  | 三层开关全关；内网禁用参考实现 Connect；抓包验证         |
 | 多人共编的错误传播           | 中  | 共享记忆写入白名单＋来源追踪＋失效机制                 |
 | 商标侵权                | 高  | 任何对外交付前完成品牌替换与非官方声明                 |
 | 内容标识合规              | 中  | 文档／知识库写入时打标识字段；预留导出标识               |
@@ -180,7 +180,7 @@ vp run dev
 
 ## 九、下一步（按顺序）
 
-1. **你**：在 GitHub 网页打开 `https://github.com/pingdotgg/t3code` 点 Fork（或给连接器仓库创建权限）。fork 名保持 `t3code`，本地远端已按此配置。
+1. **你**：在 GitHub 网页打开 `https://github.com/pingdotgg/参考实现` 点 Fork（或给连接器仓库创建权限）。fork 名保持 `参考实现`，本地远端已按此配置。
 2. **你**：装 Vite+ 并跑 `vp i && vp run dev`，确认基线可用；告诉我是否成功。
 3. **我**：基于跑通的基线进入 S1，先写 WorkBuddy 适配器文档与接口对照表，再落代码。
 

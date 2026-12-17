@@ -2,7 +2,7 @@
 
 > 目标：把「接一个 Agent」从填七八个字段、避三个坑，压缩成**扫描出来 → 点一下 → 出现在列表里**。
 >
-> 本文定义产品体验与规则；可运行的 P0 原型在 `t3code-fork/docs/fork/config/oneclick.mjs`。
+> 本文定义产品体验与规则；可运行的 P0 原型在 `tools/agent-scan/oneclick.mjs`。
 
 ---
 
@@ -128,16 +128,16 @@ traecli, trae-cli, codebuddy, codebuddy-code, qwen, kimi, droid
 
 ### 4.1 问题回顾
 
-在 WorkBuddy 会话里启动 T3 Code，宿主环境里的 `CODEBUDDY_*` 变量会原样传给 agent 子进程。CodeBuddy Code 启动时读到这些变量，直接走错分支、静默退出（只输出 `serve 0`）。
+在 WorkBuddy 会话里启动参考实现，宿主环境里的 `CODEBUDDY_*` 变量会原样传给 agent 子进程。CodeBuddy Code 启动时读到这些变量，直接走错分支、静默退出（只输出 `serve 0`）。
 
-更麻烦的是：**T3 Code 的 provider 配置里没有 `environment` 字段**，无法按实例隔离环境。
+更麻烦的是：**参考实现的 provider 配置里没有 `environment` 字段**，无法按实例隔离环境。
 
 ### 4.2 解法：启动包装层（wrapper）
 
-不修改 T3 Code 核心，改为给需要环境隔离的 Agent 生成一个中间层：
+不修改参考实现核心，改为给需要环境隔离的 Agent 生成一个中间层：
 
 ```
-T3 Code
+参考实现
    ↓ spawn（干净环境由 wrapper 负责）
 node.exe  acp-wrapper.mjs  <真实命令> <参数...>
    ↓ 剥掉 CODEBUDDY_* / CLAUDE_* 后 spawn
@@ -169,7 +169,7 @@ wrapper 做四件事：
 
 ### 4.3 Windows 的第二个坑
 
-T3 Code 启动本地命令时 `shell: false`，所以 `.cmd`／`.bat` 包装脚本会直接失败。
+参考实现启动本地命令时 `shell: false`，所以 `.cmd`／`.bat` 包装脚本会直接失败。
 
 wrapper 内部可以自己决定用 `shell: true`，所以扫描到 `.cmd` 时：
 
@@ -322,7 +322,7 @@ AgentBinding：
 | **O2** | wrapper 环境隔离 + 配置合并 + 备份回滚 | ✅ 原型已实现并实测 |
 | **O3** | Registry 一键安装（`npx` 包自动装） | 待做 |
 | **O4** | 登录态检测与引导 | 待做 |
-| **O5** | 做成 T3 Code 里的设置页（替代手填表单） | 待做 |
+| **O5** | 做成参考实现里的设置页（替代手填表单） | 待做 |
 | **O6** | 团队配置导出／导入 | 待做 |
 | **O7** | 加入项目分区时自动生成 AgentBinding | 待做 |
 
@@ -343,7 +343,7 @@ AgentBinding：
 
 ## 十二点五、P0 原型实测结果
 
-原型：`t3code-fork/docs/fork/config/oneclick.mjs`，2026-12-04 在本机跑通。
+原型：`tools/agent-scan/oneclick.mjs`，2026-12-04 在本机跑通。
 
 ```
 $ node oneclick.mjs scan

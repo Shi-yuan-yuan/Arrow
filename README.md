@@ -73,7 +73,7 @@ npm start
   - `docs/工作区隔离_方案与任务分配.md`
   - `docs/发布与版本管理.md`
   - `docs/发布记录.md`
-  - `docs/t3code-全流程技术文档.md`
+  - `docs/参考实现-全流程技术原理.md`
 
 ## 版本
 

@@ -146,8 +146,8 @@ try {
 const DATA_DIR = process.env.DATA_DIR ? NodePath.resolve(process.env.DATA_DIR) : NodePath.join(APP_DIR, "data");
 const WORKSPACE_DIR = NodePath.join(DATA_DIR, "workspaces");
 const DB_FILE = process.env.DB_FILE ? NodePath.resolve(process.env.DB_FILE) : NodePath.join(DATA_DIR, "db.json");
-const ONECLICK_DIR = NodePath.resolve(APP_DIR, "../t3code-fork/docs/fork/config");
-const T3_SETTINGS_FILE = NodePath.join(
+const AGENT_SCAN_DIR = NodePath.resolve(APP_DIR, "../tools/agent-scan");
+const LOCAL_PROVIDER_SETTINGS_FILE = NodePath.join(
   process.env.USERPROFILE || process.env.HOME || "",
   ".t3",
   "dev",
@@ -1676,7 +1676,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             },
           };
           client.pendingPermissions.set(question.id, entry);
-          // T3 把授权当成一颗持久的 turn item：人没答，这一轮就不结算，也不设超时。
+          // 参考实现把授权当成一颗持久的 turn item：人没答，这一轮就不结算，也不设超时。
           // 这里放宽到 30 分钟，只给彻底走开的会话兜底；两分钟太短，人还没看完就被取消了。
           entry.timer = setTimeout(() => {
             if (client.pendingPermissions?.get(question.id) !== entry) return;
@@ -3477,7 +3477,7 @@ function addAssetRecord(project, { name, by, size, folder = "未分类", path = 
 }
 
 // 助手可能用自己的 Write/Edit 工具直接落盘（不走 ACP 的 fs/write_text_file），
-// 只拦截协议会漏掉产物。T3 的做法是每轮结束用工作区快照算 turn diff；
+// 只拦截协议会漏掉产物。参考实现的做法是每轮结束用工作区快照算 turn diff；
 // 这里同样在开跑前拍一张、跑完再拍一张，新增或改动过的文件都算这一轮的产物。
 const WORKSPACE_SKIP = new Set([".git", "node_modules", "assets"]);
 
@@ -3907,7 +3907,7 @@ function discardAgentWorktree(projectId, agentId) {
   }
 }
 
-// ---------- ACP 助手会话（T3 的能力，藏在同舟后台） ----------
+// ---------- ACP 助手会话（参考实现的能力，藏在同舟后台） ----------
 
 const acpSessions = new Map();
 
@@ -3928,7 +3928,7 @@ function readProviderInstance(instanceId) {
       },
     };
   }
-  // Codex：走本机 codex-acp 适配器，模型在 ACP 会话里切换，不依赖 T3。
+  // Codex：走本机 codex-acp 适配器，模型在 ACP 会话里切换，不依赖参考实现。
   if (instanceId === "codex") {
     return {
       config: {
@@ -3942,7 +3942,7 @@ function readProviderInstance(instanceId) {
     };
   }
   try {
-    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    const settings = JSON.parse(NodeFs.readFileSync(LOCAL_PROVIDER_SETTINGS_FILE, "utf8"));
     return settings.providerInstances?.[instanceId] ?? null;
   } catch {
     return null;
@@ -4070,7 +4070,7 @@ try {
 }
 
 function codebuddyCliPath() {
-  // 优先用 T3 里配好的那台（就是实际会拉起来干活的那个可执行文件），
+  // 优先用参考实现里配好的那台（就是实际会拉起来干活的那个可执行文件），
   // 免得问了一个 CLI、干活的是另一个。
   const instance = readProviderInstance("codebuddy");
   const args = instance?.config?.commandArgs ?? [];
@@ -4298,10 +4298,10 @@ function knownProviderIds() {
   }
   for (const id of Object.keys(db.models ?? {})) ids.add(id);
   try {
-    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    const settings = JSON.parse(NodeFs.readFileSync(LOCAL_PROVIDER_SETTINGS_FILE, "utf8"));
     for (const id of Object.keys(settings.providerInstances ?? {})) if (id !== "devReplay") ids.add(id);
   } catch {
-    /* 没有 T3 配置也能跑 */
+    /* 没有参考实现配置也能跑 */
   }
   return [...ids];
 }
@@ -5124,15 +5124,15 @@ function cancelCodeBuddyLogin() {
 
 // ---------- 助手体检 ----------
 
-function t3ProviderInstances() {
+function localProviderInstances() {
   try {
-    const settings = JSON.parse(NodeFs.readFileSync(T3_SETTINGS_FILE, "utf8"));
+    const settings = JSON.parse(NodeFs.readFileSync(LOCAL_PROVIDER_SETTINGS_FILE, "utf8"));
     return Object.entries(settings.providerInstances ?? {})
       .filter(([id]) => id !== "devReplay")
       .map(([id, instance]) => ({
         status: "configured",
         name: instance.displayName ?? id,
-        message: "T3 Code 里已配好",
+        message: "本机已配好",
         instanceId: id,
         path: instance?.config?.commandPath ?? "",
       }));
@@ -5203,7 +5203,7 @@ function traeLoginState(force = false) {
 
 function runScan() {
   return new Promise((resolve) => {
-    const script = NodePath.join(ONECLICK_DIR, "oneclick.mjs");
+    const script = NodePath.join(AGENT_SCAN_DIR, "oneclick.mjs");
     // 打包版只带 app/ 目录，oneclick.mjs 可能不在；这时不能连本机已配好的执行器一起丢掉，
     // 否则「重新检测」永远返回 0 个助手，用户明明装着 Agent 也会被告知没检测到。
     if (!NodeFs.existsSync(script)) {
@@ -5212,7 +5212,7 @@ function runScan() {
     NodeChildProcess.execFile(
       process.execPath,
       [script, "scan"],
-      { cwd: ONECLICK_DIR, timeout: 20_000, windowsHide: true },
+      { cwd: AGENT_SCAN_DIR, timeout: 20_000, windowsHide: true },
       (error, stdout, stderr) => {
         const raw = `${stdout ?? ""}\n${stderr ?? ""}`;
         resolve(buildScanResult(String(stdout ?? ""), raw, Boolean(error && !stdout)));
@@ -5280,7 +5280,7 @@ function buildScanResult(stdout, raw, failed) {
       instanceId: `${CUSTOM_API_PREFIX}${provider.id}`,
     });
   }
-  for (const item of t3ProviderInstances()) merged.set(item.name, item);
+  for (const item of localProviderInstances()) merged.set(item.name, item);
   for (const item of scanned) {
     const found = [...merged.values()].find(
       (current) => current.name === item.name || current.instanceId === item.name,
@@ -7060,9 +7060,9 @@ const server = NodeHttp.createServer(async (req, res) => {
             };
           }),
         );
-        // T3 配置里已经配好的执行器（CodeBuddy Code 等）同样算「本机有」：
+        // 参考实现配置里已经配好的执行器（CodeBuddy Code 等）同样算「本机有」：
         // 它们不靠 PATH 找命令，只查 where 会漏掉，设置页就会说没检测到。
-        for (const item of t3ProviderInstances()) {
+        for (const item of localProviderInstances()) {
           if (found.some((current) => current.id === item.instanceId)) continue;
           const registeredAgent = db.agents.find((a) => a.instanceId === item.instanceId) ?? null;
           const models = cliModels(item.instanceId);

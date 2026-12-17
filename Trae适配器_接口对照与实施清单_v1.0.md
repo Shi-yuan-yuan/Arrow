@@ -10,7 +10,7 @@
 
 | 形态 | 协议／接口 | 接入方式 | 优先级 |
 |---|---|---|---|
-| **Trae CLI 2.0** | 官方 ACP v1（`traecli acp serve` 或 `traecli --acp`） | T1：直接接 ACP，复用 T3 Code 的 `provider-acp`／`effect-acp` | **P0** |
+| **Trae CLI 2.0** | 官方 ACP v1（`traecli acp serve` 或 `traecli --acp`） | T1：直接接 ACP，复用参考实现的 `provider-acp`／`effect-acp` | **P0** |
 | Trae IDE／SOLO 桌面版 | 无公开协议；中国版可导出 Markdown 对话 | T2：本地扩展读无障碍树；无扩展时只读 | P2 兜底 |
 | Trae 企业版 API | 官方**没有**公开 API 文档 | 不接 | ❌ |
 
@@ -26,12 +26,12 @@
 
 ### 1.2 为什么仍不是「零改动」
 
-- Trae CLI **不在 ACP Registry 当前清单里**（我拉取 `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` 核对过，45 个 agent 中没有 Trae）。所以 T3 Code 的 `AcpRegistryDriver` 无法自动发现它。
+- Trae CLI **不在 ACP Registry 当前清单里**（我拉取 `https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json` 核对过，45 个 agent 中没有 Trae）。所以参考实现的 `AcpRegistryDriver` 无法自动发现它。
 - 需要写一个本地 driver，把 `traecli acp serve` 作为本地 ACP server 启动；协议层复用 `packages/provider-acp`／`packages/effect-acp`，不重写 JSON-RPC。
 
 ---
 
-## 二、与 T3 Code 的映射
+## 二、与参考实现的映射
 
 ### 2.1 推荐路径：本地 ACP driver
 
@@ -39,8 +39,8 @@
 |---|---|---|
 | T1 | 新建 `packages/provider-trae-cli`，定义 `ProviderDriver`（id `trae-cli`，bin `traecli`） | 新包 |
 | T2 | 启动时拉起 `traecli acp serve`，通过 `packages/effect-acp` 做 initialize／能力协商 | 新包 server 目录 |
-| T3 | 把 ACP `session/update` 事件流转成 `ProviderAdapterV2Event` | `apps/server/src/orchestration-v2/Adapters/TraeAdapterV2.ts` |
-| T4 | 把 ACP `session/request_permission` 转成 `ProviderApprovalOption`，复用 T3 Code 审批卡 | 参考 `apps/server/src/provider/CodexMcpElicitation.ts` |
+| 参考实现 | 把 ACP `session/update` 事件流转成 `ProviderAdapterV2Event` | `apps/server/src/orchestration-v2/Adapters/TraeAdapterV2.ts` |
+| T4 | 把 ACP `session/request_permission` 转成 `ProviderApprovalOption`，复用参考实现审批卡 | 参考 `apps/server/src/provider/CodexMcpElicitation.ts` |
 | T5 | 用户选择 → ACP 权限回应 → 平台做会话回显校验 | `respondToRuntimeRequest()` + `AnswerVerification.ts` |
 | T6 | 注册到 `BUILT_IN_DRIVERS` | `apps/server/src/provider/builtInDrivers.ts` |
 | T7 | 镜像能力探测结果：不假设每个 client 都有文件、终端、elicitation | `getCapabilities()` |
@@ -109,7 +109,7 @@ ACP Registry 当前清单（45 个 agent）里有一条：
 
 启动命令：`npx @tencent-ai/codebuddy-code@2.188.1 --acp`。
 
-也就是说 **CodeBuddy／WorkBuddy Code 已有官方 ACP 入口**，T3 Code 内建的 `AcpRegistryDriver` 可能直接可用，`packages/provider-workbuddy` 的自研优先级要下调。
+也就是说 **CodeBuddy／WorkBuddy Code 已有官方 ACP 入口**，参考实现内建的 `AcpRegistryDriver` 可能直接可用，`packages/provider-workbuddy` 的自研优先级要下调。
 
 但必须先确认三件事：
 

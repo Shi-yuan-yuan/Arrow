@@ -28,7 +28,7 @@
 
 ### 2.1 入口：ACP 协议
 
-ACP（Agent Client Protocol）是「编辑器／客户端 ↔ Agent」的 JSON-RPC 标准，类似 LSP。T3 Code 已经内置 `acpRegistry` driver，专门干这件事。
+ACP（Agent Client Protocol）是「编辑器／客户端 ↔ Agent」的 JSON-RPC 标准，类似 LSP。参考实现已经内置 `acpRegistry` driver，专门干这件事。
 
 ```text
 我们的应用（客户端）
