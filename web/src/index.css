@@ -4869,3 +4869,57 @@ button.exec-card:hover {
   color: var(--green);
 }
 
+
+
+/* ---------- 工作区回收（F4） ---------- */
+.wt-gc-table .wt-gc-row {
+  grid-template-columns: minmax(0, 1fr) 84px minmax(0, 1.5fr) auto;
+}
+
+.wt-gc-row > span:last-child {
+  text-align: left;
+}
+
+.wt-gc-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.wt-gc-tag {
+  padding: 1px 6px;
+  border: 1px solid var(--line-2);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-style: normal;
+  color: var(--muted);
+}
+
+.wt-gc-tag.wt-gc-ok {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.wt-gc-tag.wt-gc-warn {
+  border-color: var(--amber-line);
+  color: var(--amber);
+}
+
+.wt-gc-action {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.wt-gc-reason {
+  font-size: 10.5px;
+  font-style: normal;
+  color: var(--faint);
+}
+
+.wt-gc-ok {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--green);
+}
