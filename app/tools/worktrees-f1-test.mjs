@@ -30,18 +30,25 @@ function freePort() {
   });
 }
 
-function makeStub(dir) {
+// 假 Codex 跑完会停在「等放行」上：只有看到放行文件才发 turn.completed。
+// 这样工作区租约稳定保持，不受 git 命令在慢机器上的耗时影响。
+function makeStub(dir, releaseFlag) {
   const file = path.join(dir, "stub-codex.cjs");
   fs.writeFileSync(
     file,
     `const fs=require("node:fs");const path=require("node:path");
 const emit=(o)=>process.stdout.write(JSON.stringify(o)+"\\n");
-const delay=Number(process.env.STUB_DELAY_MS??0)||0;
+const releaseFlag=${JSON.stringify(releaseFlag)};
 emit({type:"thread.started",thread_id:"t_stub"});
 emit({type:"item.completed",item:{type:"reasoning",text:"先看看资料再动手。"}});
 fs.writeFileSync(path.join(process.cwd(),"汇总.md"),"# 汇总\\n\\n读完了。\\n","utf8");
 emit({type:"item.completed",item:{type:"agent_message",text:"读完了，已经整理成 汇总.md。"}});
-setTimeout(()=>emit({type:"turn.completed"}),delay);
+const startedAt=Date.now();
+const tick=()=>{
+  if (fs.existsSync(releaseFlag) || Date.now()-startedAt > 30000) { emit({type:"turn.completed"}); return; }
+  setTimeout(tick, 100);
+};
+tick();
 `,
     "utf8",
   );
@@ -51,7 +58,8 @@ setTimeout(()=>emit({type:"turn.completed"}),delay);
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "arrow-wt-f1-"));
 const DATA = path.join(sandbox, "data");
 fs.mkdirSync(DATA, { recursive: true });
-const STUB = makeStub(sandbox);
+const RELEASE_FLAG = path.join(sandbox, "release-agent.flag");
+const STUB = makeStub(sandbox, RELEASE_FLAG);
 
 let BASE = "";
 let cookie = "";
@@ -132,7 +140,7 @@ async function waitPersisted(predicate) {
 
 const port = await freePort();
 BASE = `http://127.0.0.1:${port}`;
-let child = startServer(port, { STUB_DELAY_MS: "2000" });
+let child = startServer(port);
 
 try {
   await ready();
@@ -164,7 +172,7 @@ try {
   db.projects.find((p) => p.id === projectId).parallel = true;
   fs.writeFileSync(dbFile, JSON.stringify(db, null, 2), "utf8");
 
-  child = startServer(port, { STUB_DELAY_MS: "2000" });
+  child = startServer(port);
   await ready();
   await call("/api/auth/login", {
     method: "POST",
@@ -321,19 +329,20 @@ try {
   });
   check("派活请求被接受", dispatched.status < 400, `${dispatched.status} ${JSON.stringify(dispatched.body).slice(0, 140)}`);
 
-  // 任务可能很快跑完把租约释放掉，所以详情和列表要在同一轮里一起判断。
+  // 假 Codex 占着租约等我们放行，详情和列表都能稳定读到占用状态。
   let leasedView = null;
   let leasedRow = null;
-  for (let i = 0; i < 60; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     const current = await call(detailUrl);
     if (current.body?.leased) {
       leasedView = current.body;
       const listed = await call(listUrl);
       leasedRow = listed.body.worktrees?.find((item) => item.agentId === agentId) ?? null;
-      if (leasedRow?.leased) break;
+      break;
     }
     await new Promise((r) => setTimeout(r, 100));
   }
+  fs.writeFileSync(RELEASE_FLAG, "done", "utf8");
   check(
     "占用时 leased 非空并映射 agentName/task/since",
     Boolean(leasedView?.leased) &&
