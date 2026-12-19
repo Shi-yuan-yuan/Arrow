@@ -45,7 +45,9 @@ function eq(name, actual, expected) {
   eq("事件容器初始化", [migrated.runEvents, migrated.runIndex], [{}, {}]);
 
   const project = migrated.projects[0];
-  eq("派活容器初始化", project.dispatches, []);
+  eq("派活组从老数据推断出来", project.dispatches.length, 1);
+  eq("派活组 id 沿用父运行", project.dispatches[0].id, "dp_m_run");
+  eq("派活组任务绑定子运行", [project.dispatches[0].tasks.length, project.dispatches[0].tasks[0].childRunId], [1, "m_child"]);
   eq("自动配置容器初始化", [project.agentBlueprint, project.blueprintHistory], [null, []]);
   eq("仓库默认值", [project.repo.mode, project.repo.baseBranch, project.repo.dir, project.repo.pr.enabled], ["local", "main", "repo", false]);
 
@@ -62,7 +64,7 @@ function eq(name, actual, expected) {
   project.repo.url = "git@example.com:a/b.git";
   project.agentBlueprint = { id: "bp_keep" };
   const again = migrateToV10(project && migrated);
-  check("重复迁移保留派活组", again.projects[0].dispatches.length === 1);
+  check("重复迁移保留派活组", again.projects[0].dispatches.length === 2 && again.projects[0].dispatches.some((item) => item.id === "dp_m_run"));
   eq("重复迁移保留仓库地址", again.projects[0].repo.url, "git@example.com:a/b.git");
   eq("重复迁移保留方案", again.projects[0].agentBlueprint.id, "bp_keep");
   eq("空输入不炸", migrateToV10(null), null);
@@ -169,7 +171,7 @@ try {
     const project = (state.body.projects ?? []).find((item) => item.id === "p_mig");
     check("旧项目仍在", Boolean(project));
     if (project) {
-      eq("接口层：派活容器", project.dispatches, []);
+      eq("接口层：派活组已生成", [project.dispatches.length, project.dispatches[0]?.id], [1, "dp_m_old_run"]);
       eq("接口层：仓库默认", [project.repo.mode, project.repo.dir], ["none", "repo"]);
       eq("接口层：自动配置为空", project.agentBlueprint, null);
       const run = (project.messages ?? []).find((item) => item.id === "m_old_run");

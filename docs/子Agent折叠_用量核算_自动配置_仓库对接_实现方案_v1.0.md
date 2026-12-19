@@ -1418,7 +1418,56 @@ node app/tools/api-tests.mjs
 
 ---
 
-**文档结束**。本方案只描述设计与实施路径；阶段 0 的实施记录见上方第 17 节。
+## 18. 阶段 1 实施记录（2026-12-19）
+
+### 18.1 已落地范围
+
+| 能力 | 实现 |
+|---|---|
+| 四条路径事件 | ACP（文本/思考/工具/终端/权限/usage/session）、Codex（reasoning/command/file/text/usage）、custom（工具活动 + usage）、remote（delta/task.done/task.error）、本地演示助手 |
+| Token | ACP 可选分项字段、Codex `turn.completed.usage`、custom `data.usage`（多轮累加）、remote 新旧 usage 形状 |
+| 落库 | `db.runEvents[runId]` 全量事件 + `db.runIndex[runId]` 轻量索引；2 秒节流，run.end 强制收尾 |
+| 容量 | 单 run ≤120 条 / ≤300KB；全库 ≤300 run / 30 天；文本 500ms 合并；同 toolId 事件原地更新 |
+| 派活组 | `project.dispatches` 生成组对象；`<dispatch>`、结果 @ 接力、多 @、人工交接四类 source |
+| 老数据 | v10 迁移按 `dispatchedBy + 10 分钟时间窗` 推断父子，再按 2 分钟断点聚成组，标 `inferred:true` |
+| 接口 | `/runs`、`/runs/:runId/events`、`/dispatches`，见下 |
+
+### 18.2 接口契约
+
+```text
+GET /api/projects/:id/runs?rootId=&parentId=&dispatchId=&limit=50&before=
+→ { runs:[{ runId,messageId,parentRunId,rootRunId,dispatchId,agentId,agentName,
+            status,title,startedAt,endedAt,usage,tokensTotal,contextUsed,contextSize,
+            childrenCount }], hasMore }
+
+GET /api/projects/:id/runs/:runId/events?afterSeq=0&limit=50
+→ { runId, events:[RunEvent], nextSeq, hasMore, usage }
+
+GET /api/projects/:id/dispatches?limit=50&before=
+→ { dispatches:[DispatchSummary], hasMore }
+```
+
+- `limit` 上限：runs 200、events 200、dispatches 100。
+- `RunEvent.seq` 在单 run 内单调递增；`afterSeq` 分页不重复。
+- 老 run 没有 `runEvents` 时，接口从结果卡 `activities` 现场合成事件，返回结构一致。
+- `DispatchSummary` 的 `status` 由子任务派生：有 waiting → `partial`，有 working → `running`，全 done → `done`，否则 `failed/stopped`。
+
+### 18.3 改动文件
+
+- 新增：`app/lib/run-store.mjs`、`app/lib/dispatch.mjs`
+- 修改：`app/server.mjs`、`app/lib/schema.mjs`、`app/lib/run-events.mjs`、`app/tools/run-tests.mjs`、`app/tools/migration-test.mjs`
+- 新增回归：`app/tools/run-store-test.mjs`、`app/tools/runs-api-test.mjs`
+
+### 18.4 阶段 1 遗留
+
+- 事件只落 `db.json`，尚未外置为 JSONL/对象存储；30MB 预算到达前需要阶段 5。
+- ACP 适配器若只上报 `used/size`，token 仍为 `unknown`，前端需按「只展示上下文」处理。
+- remote/custom 的事件粒度受各自协议限制，暂无法记录细粒度命令输出。
+- `runIndex` 与消息双写，极端崩溃窗口内可能出现索引有、消息无；读取侧已做兜底合并。
+
+---
+
+**文档结束**。阶段 0 / 1 的实施记录见第 17、18 节。
 
 ### 参考来源（T3 Code 公开资料）
 

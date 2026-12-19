@@ -147,6 +147,7 @@ export function emptyRunRecord(meta = {}) {
     dispatchId: meta.dispatchId ? String(meta.dispatchId) : null,
     model: meta.model ? String(meta.model) : null,
     transport: meta.transport ? String(meta.transport) : null,
+    title: meta.title ? String(meta.title).slice(0, 200) : "",
     status: "working",
     startedAt: at,
     endedAt: null,

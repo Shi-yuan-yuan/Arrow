@@ -33,8 +33,17 @@ import {
 } from "./lib/git.mjs";
 import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
 import { createWorktreeService } from "./lib/worktrees.mjs";
-import { runLink } from "./lib/run-events.mjs";
+import { deriveRunStatus, runLink } from "./lib/run-events.mjs";
 import { migrateToV10 } from "./lib/schema.mjs";
+import { createRunStore } from "./lib/run-store.mjs";
+import {
+  addDispatchTask,
+  applyRunToDispatch,
+  bindDispatchRun,
+  createDispatchRecord,
+  pruneDispatches,
+} from "./lib/dispatch.mjs";
+import { mergeUsage, normalizeUsage, tokensTotal } from "./lib/usage-ledger.mjs";
 
 // 工作区租约：同一目录同一时间只让一个任务写。运行中的任务重启后本来就会中断，
 // 所以只放内存，不落盘，避免留下永远释放不了的幽灵锁。
@@ -391,6 +400,14 @@ const blobs = createBlobs({ root: WORKSPACE_DIR });
 let db = null;
 let detectCache = { at: 0, data: null };
 
+// 运行事件存储：事件写 db.runEvents，列表写 db.runIndex；默认 2 秒节流、300 个 run 上限。
+const runStore = createRunStore({
+  getDb: () => db,
+  save: () => save(),
+  onStart: (record) => attachRunToDispatch(record),
+  onFinish: (record) => syncFinishedRun(record),
+});
+
 // 候选模型清单：人工维护的 JSON，只做下拉提示，不代表那个 Agent 一定能用。
 function modelCatalog() {
   const file = NodePath.join(APP_DIR, "model-catalog.json");
@@ -428,6 +445,7 @@ async function gracefulShutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   try {
+    runStore.flush();
     if (saveTimer) await saveNow();
     await flushWrites();
   } catch (error) {
@@ -1072,18 +1090,35 @@ function dispatchAgentMentions(project, message) {
     (m) => m.name !== message.author && !chain.includes(m.name),
   );
   if (!mentions.length) return;
-  const dispatchId = uid("dp");
-  message.childDispatchId = dispatchId;
+  const targetList = [];
   const seen = new Set();
   for (const target of mentions) {
     if (seen.has(target.id)) continue;
     seen.add(target.id);
+    targetList.push(target);
+  }
+  if (!targetList.length) return;
+  const dispatch = newDispatch(project, {
+    rootRunId: message.rootRunId ?? message.runId ?? message.id,
+    parentRunId: message.id,
+    byAgentId: message.agentId,
+    byAgentName: message.author,
+    source: "mention",
+    at: now(),
+  });
+  message.childDispatchId = dispatch.id;
+  for (const target of targetList) {
+    addDispatchTask(dispatch, {
+      agentId: target.id,
+      agentName: target.name,
+      task: String(message.text ?? "").slice(0, 500),
+    });
     scheduleRealReply(project.id, String(message.text ?? ""), target, {
       viaMention: true,
       dispatchedBy: message.author,
       parentRunId: message.id,
       rootRunId: message.rootRunId ?? message.runId ?? message.id,
-      dispatchId,
+      dispatchId: dispatch.id,
       handoffDepth: depth + 1,
       handoffChain: [...chain, message.author],
     });
@@ -1269,6 +1304,58 @@ function postMessage(project, message) {
   return full;
 }
 
+// ---------- 派活组与运行落库 ----------
+
+function findDispatch(project, dispatchId) {
+  if (!project || !dispatchId) return null;
+  return (project.dispatches ?? []).find((dispatch) => dispatch.id === dispatchId) ?? null;
+}
+
+function newDispatch(project, input = {}) {
+  project.dispatches = Array.isArray(project.dispatches) ? project.dispatches : [];
+  const dispatch = createDispatchRecord({ ...input, id: input.id ?? uid("dp"), projectId: project.id });
+  project.dispatches.unshift(dispatch);
+  pruneDispatches(project);
+  return dispatch;
+}
+
+/** 运行卡出现时，把 runId 绑到派活组里同 Agent 的第一个任务。 */
+function attachRunToDispatch(record) {
+  const project = findProject(record?.projectId);
+  const dispatch = findDispatch(project, record?.dispatchId);
+  if (!dispatch) return;
+  bindDispatchRun(dispatch, {
+    runId: record.runId,
+    agentId: record.agentId,
+    agentName: record.agentName,
+    startedAt: record.startedAt,
+    status: record.status,
+  });
+}
+
+/** 运行收尾：把最终状态、usage 同时写回消息与派活组。 */
+function syncFinishedRun(record) {
+  const project = findProject(record?.projectId);
+  if (!project) return;
+  const message =
+    (project.messages ?? []).find((item) => item.id === record.messageId) ??
+    (project.messages ?? []).find((item) => item.id === record.runId);
+  if (message) {
+    message.status = record.status;
+    message.endedAt = record.endedAt;
+    if (record.usage) message.usage = record.usage;
+  }
+  const dispatch = findDispatch(project, record.dispatchId);
+  if (dispatch) {
+    applyRunToDispatch(dispatch, {
+      runId: record.runId,
+      status: record.status,
+      usage: record.usage,
+      endedAt: record.endedAt,
+    });
+  }
+}
+
 function setTyping(project, author) {
   project.typing = { author, until: now() + 2600 };
   save();
@@ -1359,28 +1446,48 @@ function scheduleAssistantReply(projectId, userText) {
 
   const flow = project.flow ?? "new";
   const shouldAsk = flow === "new" && project.askBeforeRun !== false && String(userText ?? "").length > 3;
+  const localRunId = uid("lr");
+  runStore.start(localRunId, {
+    projectId,
+    messageId: null,
+    agentId: primary.id,
+    agentName: primary.name,
+    transport: "local",
+    title: "本地演示助手",
+    step: "本地演示助手",
+  });
 
   setTyping(project, primary.name);
 
   setTimeout(() => {
     const live = findProject(projectId);
-    if (!live) return;
+    if (!live) {
+      runStore.finish(localRunId, { status: "stopped", error: "项目已关闭" });
+      return;
+    }
 
     if (shouldAsk) {
+      const text = `我看到了。按「${live.goal}」这个目标，接下来有三条路，你定一条我就往下做。`;
+      runStore.appendText(localRunId, "text", text);
       postMessage(live, {
         channel: "collab", author: primary.name, role: "assistant", kind: "text",
         meta: "看过项目目标",
-        text: `我看到了。按「${live.goal}」这个目标，接下来有三条路，你定一条我就往下做。`,
+        text,
       });
       setTyping(live, primary.name);
       setTimeout(() => {
         const still = findProject(projectId);
-        if (!still) return;
+        if (!still) {
+          runStore.finish(localRunId, { status: "stopped", error: "项目已关闭" });
+          return;
+        }
+        runStore.event(localRunId, "status", { status: "waiting", step: "等你选一条路" });
         postMessage(still, {
           channel: "collab", author: primary.name, role: "assistant", kind: "question",
           ...ASK_QUESTION, answer: null,
         });
         still.flow = "asked";
+        runStore.finish(localRunId, { status: "waiting" });
         save();
         broadcast();
       }, 1100);
@@ -1388,7 +1495,9 @@ function scheduleAssistantReply(projectId, userText) {
     }
 
     const text = OPENERS[Math.floor(Math.random() * OPENERS.length)];
+    runStore.appendText(localRunId, "text", text);
     postMessage(live, { channel: "collab", author: primary.name, role: "assistant", kind: "text", text });
+    runStore.finish(localRunId, { status: "done" });
   }, 900 + Math.random() * 500);
 }
 
@@ -1543,6 +1652,20 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         startedAt: now(),
         updatedAt: now(),
       });
+      runStore.start(run.id, {
+        projectId,
+        messageId: run.id,
+        agentId: assistant.id,
+        agentName: assistant.name,
+        model: pickedModel,
+        transport: "acp",
+        parentRunId: run.parentRunId,
+        rootRunId: run.rootRunId,
+        dispatchId: run.dispatchId,
+        startedAt: run.startedAt,
+        title: run.title,
+        step: "调用助手",
+      });
 
       client.busy = true;
       client.activeRunId = run.id;
@@ -1587,6 +1710,16 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         // 运行卡上也能实时看到工具清单，不用等这一轮结束。
         run.tools = list;
         ex.updatedAt = now();
+        runStore.event(run.id, /command|shell|terminal|exec/i.test(`${card.kind} ${card.name}`) ? "command" : "tool", {
+          toolId: card.id,
+          name: card.name,
+          step: info.title || card.name,
+          status: card.status,
+          input: card.input,
+          output: card.output,
+          exitCode: info.exitCode,
+          paths: info.paths,
+        });
         broadcast();
       };
       client.onThought = (text) => {
@@ -1595,18 +1728,24 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         ex.thought = ((ex.thought ?? "") + text).slice(-4000);
         ex.step = "思考中";
         ex.updatedAt = now();
+        runStore.appendText(run.id, "thought", text);
       };
       client.onUsage = (update) => {
         const ex = executions.get(run.id);
         if (!ex) return;
-        ex.usage = { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null, at: now() };
+        const normalized = normalizeUsage(update, { provider: `acp:${instanceId}`, model: pickedModel, at: now() });
+        ex.usage = normalized
+          ? { ...normalized, used: update.used ?? null, size: update.size ?? null }
+          : { used: update.used ?? null, size: update.size ?? null, cost: update.cost ?? null, at: now() };
         ex.updatedAt = now();
+        if (normalized) runStore.usage(run.id, normalized);
       };
       client.onSessionInfo = (update) => {
         const ex = executions.get(run.id);
         if (!ex) return;
         if (update.title) ex.sessionTitle = String(update.title);
         ex.updatedAt = now();
+        runStore.event(run.id, "status", { status: "working", step: update.title });
       };
       client.onText = (text) => {
         chunks.push(text);
@@ -1616,6 +1755,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           ex.step = "写回话";
           ex.updatedAt = now();
         }
+        runStore.appendText(run.id, "text", text);
       };
       client.onPermission = (params, requestId) =>
         new Promise((resolve) => {
@@ -1624,6 +1764,11 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           if (process.env.DEBUG_LOGIN) console.error("[acp permission]", JSON.stringify(params).slice(0, 1200));
           // 权限卡不能只给 allow / reject：必须说清助手要执行什么、改哪个文件。
           const ask = describePermissionRequest(params);
+          runStore.event(run.id, "permission", {
+            status: "pending",
+            text: ask.title,
+            input: ask.rawCommand,
+          });
           const choices = (params.options ?? []).map((option, index) => {
             const rawKind = String(option.kind ?? "").trim();
             const name = String(option.name ?? option.label ?? "").trim();
@@ -1654,6 +1799,11 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
               autoEx.updatedAt = now();
             }
             broadcast();
+            runStore.event(run.id, "permission", {
+              status: "approved",
+              text: `${ask.title}（只读操作自动批准）`,
+              input: ask.rawCommand,
+            });
             resolve({ outcome: "selected", optionId: allowed?.id ?? "allow" });
             return;
           }
@@ -1696,6 +1846,13 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             timer: null,
             answer: (optionId) => {
               if (!optionId) return;
+              const chosen = (question.options ?? []).find((item) => String(item.id) === String(optionId));
+              const approved = !/拒绝|reject|deny/i.test(String(chosen?.label ?? ""));
+              runStore.event(run.id, "permission", {
+                status: approved ? "approved" : "rejected",
+                text: `用户选择：${chosen?.label ?? optionId}`,
+                input: ask.rawCommand,
+              });
               if (ex) {
                 ex.status = "working";
                 ex.step = "按你的选择继续";
@@ -1710,6 +1867,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           entry.timer = setTimeout(() => {
             if (client.pendingPermissions?.get(question.id) !== entry) return;
             entry.settle({ outcome: "cancelled" });
+            runStore.event(run.id, "permission", { status: "cancelled", text: "权限请求超时取消", input: ask.rawCommand });
             const latest = findProject(projectId);
             const dead = latest?.messages.find((m) => m.id === question.id);
             if (latest && dead && !dead.answer) {
@@ -1825,16 +1983,21 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             });
           }
         }
+        runStore.finish(run.id, {
+          status: target?.status === "failed" ? "failed" : "stopped",
+          usage: turnUsage,
+          error: promptError || undefined,
+        });
         save();
         broadcast();
         return;
       }
-
       const plan = options.expectDispatch ? extractDispatch(text) : null;
       Object.assign(target, {
         kind: "result",
         status: "done",
         endedAt: now(),
+        usage: turnUsage ?? target.usage,
         title: `${assistant.name}处理完了`,
         minutes: "刚刚",
         text: plan
@@ -1891,9 +2054,16 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           deliveries.push({ to, task: item.task });
         }
         if (deliveries.length) {
-          // 一次派活一个组 id：子任务都挂到同一个 dispatchId 下，父结果卡留 childDispatchId 便于回查。
-          const childDispatchId = uid("dp");
-          target.childDispatchId = childDispatchId;
+          // 一次派活一个组：子任务都挂到同一个 dispatchId 下，父结果卡留 childDispatchId 便于回查。
+          const dispatch = newDispatch(after, {
+            rootRunId: target.rootRunId ?? run.id,
+            parentRunId: run.id,
+            byAgentId: assistant.id,
+            byAgentName: assistant.name,
+            source: "dispatch_block",
+            at: now(),
+          });
+          target.childDispatchId = dispatch.id;
           postMessage(after, {
             channel: "collab",
             author: "Arrow",
@@ -1905,11 +2075,16 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           });
           // 子任务并行跑，各自用自己那个 Agent 的会话。
           for (const delivery of deliveries) {
+            addDispatchTask(dispatch, {
+              agentId: delivery.to.id,
+              agentName: delivery.to.name,
+              task: delivery.task,
+            });
             scheduleRealReply(after.id, delivery.task, delivery.to, {
               dispatchedBy: assistant.name,
               parentRunId: run.id,
               rootRunId: target.rootRunId ?? run.id,
-              dispatchId: childDispatchId,
+              dispatchId: dispatch.id,
             });
           }
         } else {
@@ -1923,6 +2098,7 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         }
       }
 
+      runStore.finish(run.id, { status: "done", usage: turnUsage });
       save();
       broadcast();
     })
@@ -2026,6 +2202,20 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     instanceId: "codex", model, status: "working", step: "启动 Codex", output: "",
     worktree: workspaceDir, activities: [], startedAt: now(), updatedAt: now(),
   });
+  runStore.start(run.id, {
+    projectId,
+    messageId: run.id,
+    agentId: assistant.id,
+    agentName: assistant.name,
+    model,
+    transport: "codex",
+    parentRunId: run.parentRunId,
+    rootRunId: run.rootRunId,
+    dispatchId: run.dispatchId,
+    startedAt: run.startedAt,
+    title: run.title,
+    step: "启动 Codex",
+  });
   delete project.typing;
   save();
   broadcast();
@@ -2083,6 +2273,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       target.status = "stopped";
       target.endedAt = now();
       if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
+      runStore.finish(run.id, { status: "stopped", usage: ex?.usage });
       save();
       broadcast();
       releaseLease();
@@ -2120,6 +2311,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         ex.step = `自动续跑（第 ${autoContinue + 1} 次）`;
         ex.updatedAt = now();
       }
+      runStore.finish(run.id, { status: "incomplete", usage: ex?.usage });
       save();
       broadcast();
       scheduleCodexReply(
@@ -2137,6 +2329,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       target.status = "failed";
       target.endedAt = now();
       if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
+      runStore.finish(run.id, { status: "failed", usage: ex?.usage, error: stderr });
       postMessage(live, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
         text: `Codex 这次没跑完：${String(stderr || "没有输出").slice(-300)}`,
@@ -2150,6 +2343,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       kind: "result",
       status: timedOut ? "failed" : looksLikePlan ? "incomplete" : "done",
       endedAt: now(),
+      usage: ex?.usage ?? target.usage,
       title: timedOut
         ? `${assistant.name}这次没跑完（超时）`
         : looksLikePlan
@@ -2186,6 +2380,10 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     ledger.transcript.push(`用户：${userText}`);
     if (finalText) ledger.transcript.push(`助手：${finalText}`);
     if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
+    runStore.finish(run.id, {
+      status: timedOut ? "failed" : looksLikePlan ? "incomplete" : "done",
+      usage: ex?.usage,
+    });
     save();
     broadcast();
     releaseLease();
@@ -2204,6 +2402,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     if (event.type === "thread.started" && event.thread_id) {
       threadId = event.thread_id;
       if (ex) { ex.step = "已连上 Codex"; ex.updatedAt = now(); }
+      runStore.event(run.id, "status", { status: "working", step: "已连上 Codex" });
     }
     if (event.type === "item.completed" || event.type === "item.started") {
       const item = event.item ?? {};
@@ -2211,11 +2410,20 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         if (event.type === "item.completed") {
           finalText = finalText ? `${finalText}\n${item.text}` : item.text;
           if (ex) { ex.output = finalText.slice(-3000); ex.step = "写回话"; ex.updatedAt = now(); }
+          runStore.appendText(run.id, "text", item.text);
         }
       }
       if (item.type === "command_execution") {
+        const toolId = `cmd:${item.id ?? item.command ?? "run"}`;
         if (event.type === "item.started") {
           if (ex) { ex.step = `跑命令：${String(item.command ?? "").slice(0, 60)}`; ex.updatedAt = now(); }
+          runStore.event(run.id, "command", {
+            toolId,
+            name: "执行命令",
+            step: `跑命令：${String(item.command ?? "").slice(0, 60)}`,
+            status: "in_progress",
+            input: String(item.command ?? ""),
+          });
         } else {
           toolCount += 1;
           activities.push({
@@ -2227,11 +2435,21 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
             at: now(),
           });
           if (ex) { ex.activities = activities.slice(-40); ex.updatedAt = now(); }
+          runStore.event(run.id, "command", {
+            toolId,
+            name: "执行命令",
+            step: `跑命令：${String(item.command ?? "").slice(0, 60)}`,
+            status: item.status ?? "completed",
+            input: String(item.command ?? ""),
+            output: String(item.aggregated_output ?? ""),
+            exitCode: item.exit_code,
+          });
         }
       }
       if (item.type === "file_change" && event.type === "item.completed") {
         toolCount += 1;
         const paths = (item.changes ?? []).map((change) => change.path ?? change.file ?? "").filter(Boolean);
+        runStore.event(run.id, "file", { status: item.status ?? "completed", paths });
         if (paths.length && ex) {
           ex.step = `改文件：${paths[0].split(/[\\/]/).pop()}`;
           // 本地 activities 要跟结果卡一起落库，别只记在执行态里（重启就没了）。
@@ -2262,9 +2480,17 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
         const thought = String(item.text ?? summary ?? "").trim();
         activities.push({ kind: "reasoning", title: thought.slice(0, 500), at: now() });
         if (ex) { ex.step = "思考中"; ex.activities = activities.slice(-40); ex.updatedAt = now(); }
+        runStore.appendText(run.id, "thought", thought);
       }
     }
-    if (event.type === "turn.completed") finish(false);
+    if (event.type === "turn.completed") {
+      const normalized = normalizeUsage(event.usage, { provider: "acp:codex", model, at: now() });
+      if (normalized) {
+        if (ex) ex.usage = mergeUsage(ex.usage, normalized);
+        runStore.usage(run.id, normalized);
+      }
+      finish(false);
+    }
   };
 
   child.stdout.on("data", (chunk) => {
@@ -2461,6 +2687,7 @@ async function customChat(provider, model, messages, controller, options = {}) {
   try {
     let convo = trimToInputLimit(messages, provider.inputLimit);
     let lastText = "";
+    let totalUsage = null;
     const rounds = advanced.tools && !advanced.responses ? 4 : 1;
     for (let round = 0; round < rounds; round += 1) {
       if (advanced.responses) {
@@ -2470,7 +2697,8 @@ async function customChat(provider, model, messages, controller, options = {}) {
           max_output_tokens: maxTokens,
           ...(advanced.thinking ? { reasoning: { effort: "medium" } } : {}),
         }, controller);
-        return extractResponsesText(data);
+        const usage = normalizeUsage(data?.usage, { provider: "custom:openai", model: modelId, at: now() });
+        return { text: extractResponsesText(data), usage, model: modelId };
       }
       const data = await postJson(endpoint, headers, {
         model: modelId,
@@ -2481,17 +2709,19 @@ async function customChat(provider, model, messages, controller, options = {}) {
         ...(advanced.thinking ? { reasoning_effort: "medium" } : {}),
         ...(advanced.tools ? { tools: CUSTOM_TOOLS, tool_choice: "auto" } : {}),
       }, controller);
+      const roundUsage = normalizeUsage(data?.usage, { provider: "custom:openai", model: modelId, at: now() });
+      if (roundUsage) totalUsage = mergeUsage(totalUsage, roundUsage);
       const message = data?.choices?.[0]?.message ?? {};
       lastText = String(message.content ?? "").trim();
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls.slice(0, 4) : [];
-      if (!advanced.tools || !calls.length) return lastText;
+      if (!advanced.tools || !calls.length) return { text: lastText, usage: totalUsage, model: modelId };
       convo = [
         ...convo,
         { role: "assistant", content: message.content ?? "", tool_calls: calls },
         ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: runCustomTool(call, options) })),
       ];
     }
-    return lastText || "工具调用了几轮还没收敛，先停在这里。";
+    return { text: lastText || "工具调用了几轮还没收敛，先停在这里。", usage: totalUsage, model: modelId };
   } finally {
     clearTimeout(timer);
   }
@@ -2536,6 +2766,20 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
     instanceId: assistant.instanceId, model, status: "working", step: "调用 API",
     output: "", worktree: workspaceDir, activities: [], startedAt: now(), updatedAt: now(),
   });
+  runStore.start(run.id, {
+    projectId,
+    messageId: run.id,
+    agentId: assistant.id,
+    agentName: assistant.name,
+    model,
+    transport: "custom",
+    parentRunId: run.parentRunId,
+    rootRunId: run.rootRunId,
+    dispatchId: run.dispatchId,
+    startedAt: run.startedAt,
+    title: run.title,
+    step: "调用 API",
+  });
   const controller = new AbortController();
   customRuns.set(run.id, { projectId, assistantId: assistant.id, stopped: false, controller });
   // 自定义模型这一轮也先拍检查点：撤销和「回到动手之前」都要用它当基线。
@@ -2578,10 +2822,11 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
       ex.step = title;
       ex.activities = [...(ex.activities ?? []), { kind: "tool", title, at: now() }].slice(-40);
       ex.updatedAt = now();
+      runStore.event(run.id, "tool", { step: title, name: title, status: "completed" });
       broadcast();
     },
   })
-    .then((text) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, text, null, handoffMeta(options), diffBase))
+    .then((result) => finishCustomRun(projectId, run.id, assistant, sessionKey, userText, result?.text ?? "", null, handoffMeta(options), diffBase, result?.usage ?? null, result?.model ?? model))
     .catch((error) => {
       const stopped = customRuns.get(run.id)?.stopped;
       finishCustomRun(projectId, run.id, assistant, sessionKey, userText, "", stopped ? null : error, handoffMeta(options), diffBase);
@@ -2589,7 +2834,7 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
     .finally(() => workspaceLeases.release(leaseToken));
 }
 
-function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}, diffBase = null) {
+function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text, error, handoff = {}, diffBase = null, usage = null, model = "") {
   const live = findProject(projectId);
   const target = live?.messages.find((message) => message.id === runId);
   const ex = executions.get(runId);
@@ -2599,6 +2844,7 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     target.status = "stopped";
     target.endedAt = now();
     if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
+    runStore.finish(runId, { status: "stopped", usage: usage ?? ex?.usage });
     save();
     broadcast();
     return;
@@ -2607,6 +2853,7 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     target.status = "failed";
     target.endedAt = now();
     if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
+    runStore.finish(runId, { status: "failed", usage: usage ?? ex?.usage, error: String(error?.message ?? error) });
     postMessage(live, {
       channel: "collab", author: "Arrow", role: "system", kind: "text",
       text: `${assistant.name} 调用自定义模型失败：${String(error?.message ?? error).slice(-300)}`,
@@ -2615,10 +2862,17 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
     broadcast();
     return;
   }
+  if (usage) {
+    target.usage = usage;
+    if (ex) ex.usage = usage;
+    runStore.usage(runId, usage);
+  }
+  if (model) target.model = target.model ?? model;
   Object.assign(target, {
     kind: "result",
     status: "done",
     endedAt: now(),
+    usage: target.usage ?? null,
     title: `${assistant.name}处理完了`,
     minutes: "刚刚",
     text: text || "这一步做完了。",
@@ -2640,6 +2894,7 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
   ledger.transcript.push(`用户：${userText}`);
   if (text) ledger.transcript.push(`助手：${text}`);
   if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
+  runStore.finish(runId, { status: "done", usage: usage ?? ex?.usage });
   save();
   broadcast();
 }
@@ -2771,7 +3026,7 @@ async function scheduleTeamAssistantReply(projectId, userText) {
         controller,
       );
       clearTimeout(timer);
-      text = String(answer ?? "").trim();
+      text = String(answer?.text ?? answer ?? "").trim();
       if (text) meta = `${provider.name} · ${provider.model}`;
     } catch {
       text = "";
@@ -2950,6 +3205,11 @@ function applyAnswer(project, message, option, text = "") {
       try {
         landHostWrite(findProject(pending.projectId), pending.file, pending.content, pending.name, pending.by);
         ok = true;
+        runStore.event(pending.client?.activeRunId, "file", {
+          status: "completed",
+          name: pending.name,
+          paths: [String(pending.file ?? "").split(/[\\/]/).slice(-2).join("/")],
+        });
       } catch {
         ok = false;
       }
@@ -4757,6 +5017,8 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
               status,
               input: term.label.slice(0, 500),
               output: term.output.slice(-4000),
+              exitCode: term.exitStatus?.exitCode ?? null,
+              paths: [],
             });
           };
           let lastCardAt = 0;
@@ -4873,6 +5135,11 @@ function openAcpSession(instanceId, workspaceDir = null, model = null, scope = "
             try {
               landHostWrite(project, file, content, name, executions.get(client.activeRunId)?.agentName ?? "助手");
               ok = true;
+              runStore.event(client.activeRunId, "file", {
+                status: "completed",
+                name,
+                paths: [NodePath.relative(client.workspaceDir || APP_DIR, file).split(NodePath.sep).join("/")],
+              });
             } catch { ok = false; }
           }
           replyHostWrite(client, message.id, ok);
@@ -5953,6 +6220,65 @@ const server = NodeHttp.createServer(async (req, res) => {
         : body);
     }
 
+    // 运行列表：按项目读 runIndex + 消息，老数据没有 runIndex 也能列出来。
+    const runsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/runs$/);
+    if (runsMatch && req.method === "GET") {
+      const project = findProject(runsMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const rootId = String(url.searchParams.get("rootId") ?? "").trim();
+      const parentId = String(url.searchParams.get("parentId") ?? "").trim();
+      const dispatchId = String(url.searchParams.get("dispatchId") ?? "").trim();
+      const before = Number(url.searchParams.get("before"));
+      const wanted = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.trunc(wanted), 200) : 50;
+      const all = runSummaries(project).filter((run) => {
+        if (rootId && run.rootRunId !== rootId) return false;
+        if (parentId && run.parentRunId !== parentId) return false;
+        if (dispatchId && run.dispatchId !== dispatchId) return false;
+        if (Number.isFinite(before) && before > 0 && (run.startedAt ?? 0) >= before) return false;
+        return true;
+      });
+      return json(res, 200, { runs: all.slice(0, limit), hasMore: all.length > limit });
+    }
+
+    // 单 run 事件分页：明细走 HTTP，SSE 只负责状态与用量摘要。
+    const runEventsMatch = pathname.match(/^\/api\/projects\/([^/]+)\/runs\/([^/]+)\/events$/);
+    if (runEventsMatch && req.method === "GET") {
+      const project = findProject(runEventsMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const runId = decodeURIComponent(runEventsMatch[2]);
+      const record = runStore.get(runId);
+      const message = (project.messages ?? []).find((item) => item.id === runId || item.runId === runId);
+      if (!record && !message) return json(res, 404, { error: "没有这次运行" });
+      const afterSeq = Number(url.searchParams.get("afterSeq") ?? 0);
+      const wanted = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.trunc(wanted), 200) : 50;
+      const source = Array.isArray(record?.events) && record.events.length ? record.events : syntheticEventsFromMessage(message);
+      const events = source.filter((event) => Number(event.seq ?? 0) > (Number.isFinite(afterSeq) ? afterSeq : 0));
+      const page = events.slice(0, limit);
+      return json(res, 200, {
+        runId,
+        events: page,
+        nextSeq: page.at(-1)?.seq ?? (Number.isFinite(afterSeq) ? afterSeq : 0),
+        hasMore: events.length > limit,
+        usage: record?.usage ?? message?.usage ?? null,
+      });
+    }
+
+    // 派活组列表：只返回摘要，详细子运行走 /runs?dispatchId=。
+    const dispatchesMatch = pathname.match(/^\/api\/projects\/([^/]+)\/dispatches$/);
+    if (dispatchesMatch && req.method === "GET") {
+      const project = findProject(dispatchesMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const before = Number(url.searchParams.get("before"));
+      const wanted = Number(url.searchParams.get("limit"));
+      const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.trunc(wanted), 100) : 50;
+      const all = [...(project.dispatches ?? [])]
+        .filter((dispatch) => !(Number.isFinite(before) && before > 0 && (dispatch.at ?? 0) >= before))
+        .sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+      return json(res, 200, { dispatches: all.slice(0, limit), hasMore: all.length > limit });
+    }
+
     // 检查点：列出 / 手动打点 / 预览差异 / 回滚
     const checkpointMatch = pathname.match(/^\/api\/projects\/([^/]+)\/checkpoints(?:\/([^/]+))?(?:\/(diff|restore))?$/);
     if (checkpointMatch) {
@@ -6343,6 +6669,14 @@ const server = NodeHttp.createServer(async (req, res) => {
         } else if (agentMentions.length === 1) {
           scheduleRealReply(project.id, text, agentMentions[0], { viaMention: true });
         } else if (agentMentions.length > 1) {
+          const dispatch = newDispatch(project, {
+            rootRunId: message.id,
+            parentRunId: null,
+            byAgentName: author,
+            source: "multi_mention",
+            at: now(),
+          });
+          message.childDispatchId = dispatch.id;
           postMessage(project, {
             channel: "collab",
             author: "Arrow",
@@ -6350,7 +6684,18 @@ const server = NodeHttp.createServer(async (req, res) => {
             kind: "text",
             text: `这条同时派给了 ${agentMentions.map((a) => a.name).join("、")}，各自做各自那份。`,
           });
-          for (const target of agentMentions) scheduleRealReply(project.id, text, target, { viaMention: true });
+          for (const target of agentMentions) {
+            addDispatchTask(dispatch, {
+              agentId: target.id,
+              agentName: target.name,
+              task: text.slice(0, 500),
+            });
+            scheduleRealReply(project.id, text, target, {
+              viaMention: true,
+              rootRunId: message.id,
+              dispatchId: dispatch.id,
+            });
+          }
         } else if (humanMentions.length) {
           // 只 @ 了人：这就是一句通知，不触发任何 Agent。
         } else {
@@ -6417,7 +6762,20 @@ const server = NodeHttp.createServer(async (req, res) => {
 
         save();
         broadcast();
-        scheduleRealReply(project.id, prompt, to);
+        const dispatch = newDispatch(project, {
+          rootRunId: source?.rootRunId ?? source?.runId ?? source?.id ?? null,
+          parentRunId: source?.runId ?? null,
+          byAgentId: from?.id,
+          byAgentName: fromName,
+          source: "manual_handoff",
+          at: now(),
+        });
+        addDispatchTask(dispatch, { agentId: to.id, agentName: to.name, task: prompt });
+        scheduleRealReply(project.id, prompt, to, {
+          parentRunId: source?.runId ?? null,
+          rootRunId: source?.rootRunId ?? source?.runId ?? source?.id ?? null,
+          dispatchId: dispatch.id,
+        });
         return json(res, 201, { ok: true, mode });
       }
 
@@ -7374,12 +7732,21 @@ const remoteHub = mountRemoteAgents(server, {
     if (!project) return;
 
     if (message.type === "message.delta") {
-      entry.text += String(message.text ?? "");
+      const chunk = String(message.text ?? "");
+      entry.text += chunk;
+      runStore.appendText(entry.runId, "text", chunk);
       return;
     }
     if (message.type === "task.done") {
       remoteTasks.delete(message.taskId);
       delete project.typing;
+      const usage = normalizeUsage(message.usage, {
+        provider: "remote",
+        model: message.model ?? entry.model ?? "",
+        at: now(),
+      });
+      if (usage) runStore.usage(entry.runId, usage);
+      runStore.finish(entry.runId, { status: "done", usage });
       postMessage(project, {
         channel: entry.channel,
         author: link.name,
@@ -7387,9 +7754,13 @@ const remoteHub = mountRemoteAgents(server, {
         kind: "text",
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
+        runId: entry.runId,
+        rootRunId: entry.rootRunId ?? entry.runId,
+        status: "done",
+        endedAt: now(),
+        usage,
         dispatchedBy: entry.dispatchedBy ?? null,
         parentRunId: entry.parentRunId ?? null,
-        rootRunId: entry.rootRunId ?? null,
         dispatchId: entry.dispatchId ?? null,
         handoffDepth: entry.handoffDepth ?? 0,
         handoffChain: entry.handoffChain ?? [],
@@ -7424,7 +7795,7 @@ const remoteHub = mountRemoteAgents(server, {
         owner: link.owner,
         channel: entry.channel,
         dispatchedBy: entry.dispatchedBy,
-        tokens: Number(message.usage?.tokens ?? 0) || null,
+        tokens: tokensTotal(usage) ?? (Number(message.usage?.tokens ?? 0) || null),
         chars: (entry.text || "").length,
         artifacts: artifactNames,
         status: "done",
@@ -7434,11 +7805,19 @@ const remoteHub = mountRemoteAgents(server, {
     if (message.type === "task.error") {
       remoteTasks.delete(message.taskId);
       delete project.typing;
+      runStore.finish(entry.runId, {
+        status: "failed",
+        error: String(message.message ?? message.code ?? ""),
+      });
       postMessage(project, {
         channel: entry.channel,
         author: "Arrow",
         role: "system",
         kind: "text",
+        runId: entry.runId,
+        rootRunId: entry.rootRunId ?? entry.runId,
+        status: "failed",
+        endedAt: now(),
         text: `${link.name} 那边出错了：${message.message ?? message.code ?? "未知原因"}`,
       });
       recordAudit({
@@ -7517,6 +7896,9 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     projectId,
     channel,
     text: "",
+    runId: taskId,
+    agentName: assistant.name,
+    model: assistant.model ?? "",
     agentId: assistant.remoteId,
     dispatchedBy: options.dispatchedBy ?? lastHuman?.author ?? "我",
     ...handoffMeta(options),
@@ -7540,6 +7922,19 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     broadcast();
     return;
   }
+  runStore.start(taskId, {
+    projectId,
+    messageId: null,
+    agentId: assistant.id,
+    agentName: assistant.name,
+    model: assistant.model ?? "",
+    transport: "remote",
+    parentRunId: link.parentRunId,
+    rootRunId: link.rootRunId,
+    dispatchId: link.dispatchId,
+    title: `远端 Agent：${assistant.name}`,
+    step: "已投递给远端 Agent",
+  });
 
   setTimeout(() => {
     if (!remoteTasks.has(taskId)) return;
@@ -7547,11 +7942,16 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     const live = findProject(projectId);
     if (!live) return;
     delete live.typing;
+    runStore.finish(taskId, { status: "failed", error: "远端 Agent 超时未回话" });
     postMessage(live, {
       channel,
       author: "Arrow",
       role: "system",
       kind: "text",
+      runId: taskId,
+      rootRunId: link.rootRunId ?? taskId,
+      status: "failed",
+      endedAt: now(),
       text: `${assistant.name} ${Math.round(REMOTE_TIMEOUT_MS / 1000)} 秒没有回话，可能卡住了。可以再叫一次，或让它重连。`,
     });
   }, REMOTE_TIMEOUT_MS);
@@ -7592,6 +7992,117 @@ function runDiffFiles(message) {
     seen.add(file.path);
     return true;
   });
+}
+
+// ---------- 运行 / 派活接口的读模型 ----------
+
+function runStatusOf(message) {
+  return String(message?.status ?? deriveRunStatus(message));
+}
+
+function runSummaryFromMessage(message, childCount = 0) {
+  const usage = message?.usage ?? null;
+  return {
+    runId: message?.runId ?? message?.id ?? "",
+    messageId: message?.id ?? null,
+    parentRunId: message?.parentRunId ?? null,
+    rootRunId: message?.rootRunId ?? message?.runId ?? message?.id ?? null,
+    dispatchId: message?.dispatchId ?? null,
+    agentId: message?.agentId ?? null,
+    agentName: String(message?.author ?? ""),
+    status: runStatusOf(message),
+    title: String(message?.title ?? message?.text ?? "").slice(0, 200),
+    startedAt: message?.startedAt ?? message?.at ?? null,
+    endedAt: message?.endedAt ?? (message?.kind === "result" ? message?.at ?? null : null),
+    usage,
+    tokensTotal: tokensTotal(usage),
+    contextUsed: usage?.context?.used ?? usage?.used ?? null,
+    contextSize: usage?.context?.size ?? usage?.size ?? null,
+    childrenCount: childCount,
+  };
+}
+
+function runSummaryFromIndex(index) {
+  return {
+    runId: index.runId,
+    messageId: index.messageId ?? null,
+    parentRunId: index.parentRunId ?? null,
+    rootRunId: index.rootRunId ?? null,
+    dispatchId: index.dispatchId ?? null,
+    agentId: index.agentId ?? null,
+    agentName: index.agentName ?? "",
+    status: index.status ?? "working",
+    title: String(index.title ?? ""),
+    startedAt: index.startedAt ?? null,
+    endedAt: index.endedAt ?? null,
+    usage: null,
+    tokensTotal: index.tokensTotal ?? null,
+    contextUsed: index.contextUsed ?? null,
+    contextSize: index.contextSize ?? null,
+    childrenCount: 0,
+  };
+}
+
+function runSummaries(project) {
+  const byId = new Map();
+  const childCount = new Map();
+  for (const message of project?.messages ?? []) {
+    if (message?.parentRunId) childCount.set(message.parentRunId, (childCount.get(message.parentRunId) ?? 0) + 1);
+    if (message?.kind !== "run" && message?.kind !== "result") continue;
+    const summary = runSummaryFromMessage(message, 0);
+    byId.set(summary.runId, summary);
+  }
+  for (const index of Object.values(db.runIndex ?? {})) {
+    if (index.projectId !== project?.id) continue;
+    const current = byId.get(index.runId);
+    if (current) {
+      const merged = {
+        ...runSummaryFromIndex(index),
+        ...current,
+        status: current.status ?? index.status,
+        parentRunId: current.parentRunId ?? index.parentRunId ?? null,
+        rootRunId: current.rootRunId ?? index.rootRunId ?? null,
+        dispatchId: current.dispatchId ?? index.dispatchId ?? null,
+        tokensTotal: current.tokensTotal ?? index.tokensTotal ?? null,
+        contextUsed: current.contextUsed ?? index.contextUsed ?? null,
+        contextSize: current.contextSize ?? index.contextSize ?? null,
+      };
+      byId.set(index.runId, merged);
+    } else {
+      byId.set(index.runId, runSummaryFromIndex(index));
+    }
+  }
+  return [...byId.values()]
+    .map((summary) => ({ ...summary, childrenCount: childCount.get(summary.runId) ?? 0 }))
+    .sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
+}
+
+function syntheticEventsFromMessage(message) {
+  if (!message) return [];
+  const events = [];
+  let seq = 0;
+  const push = (type, at, payload = {}) => {
+    seq += 1;
+    events.push({ seq, at: at ?? message.at ?? Date.now(), type, ...payload });
+  };
+  push("run.start", message.startedAt ?? message.at, { step: "运行卡", status: "working" });
+  for (const activity of message.activities ?? []) {
+    const type = activity.kind === "command" ? "command" : activity.kind === "file" ? "file" : activity.kind === "reasoning" ? "thought" : "tool";
+    push(type, activity.at, {
+      step: activity.title,
+      text: activity.kind === "reasoning" ? activity.title : undefined,
+      name: activity.title,
+      status: activity.status,
+      output: activity.output,
+      exitCode: activity.exitCode,
+      paths: activity.files,
+    });
+  }
+  if (message.usage) push("usage", message.endedAt ?? message.at, { usage: message.usage });
+  if (message.kind === "result" || message.endedAt) {
+    push("run.end", message.endedAt ?? message.at, { status: runStatusOf(message) });
+  }
+  return events;
 }
 
 function serveStatic(pathname, res) {
