@@ -156,16 +156,24 @@ export interface DispatchSummary {
 export interface ProjectRepo {
   mode?: "none" | "local" | "clone" | "link" | string;
   provider?: string;
+  providerLabel?: string;
   url?: string;
   baseBranch?: string;
   branchPrefix?: string;
   dir?: string;
   credentialRef?: string;
+  credentialReady?: boolean;
   sync?: "manual" | "interval" | string;
   intervalSec?: number;
   lastFetchAt?: number | null;
   head?: string;
   remoteHead?: string;
+  currentBranch?: string;
+  ready?: boolean;
+  dirty?: number;
+  status?: string;
+  error?: string;
+  cloneTask?: { id?: string; status?: string; startedAt?: number | null; endedAt?: number | null; error?: string } | null;
   ahead?: number;
   behind?: number;
   pr?: { enabled?: boolean; provider?: string };

@@ -657,27 +657,33 @@ update.usage?.{input_tokens, output_tokens, cached_input_tokens, total_tokens}
 
 | 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| GET | `/api/projects/:id/repo` | 成员 | 状态：mode/url/base/head/ahead/behind/lastFetch/凭据是否就绪 |
-| POST | `/api/projects/:id/repo/link` | 管理员 | 关联已有目录或本地仓 |
-| POST | `/api/projects/:id/repo/clone` | 管理员 | 克隆到 `repo/`；异步任务返回 `{ taskId }` |
-| POST | `/api/projects/:id/repo/fetch` | 成员 | 只读拉取远端引用 |
-| POST | `/api/projects/:id/repo/pull` | 管理员 | 快进或拒绝；要求主工作区干净且无租约 |
-| POST | `/api/projects/:id/repo/push` | 管理员 | 只推 `arrow/*` 或 `agent/*`，拒绝推 base |
-| POST | `/api/projects/:id/repo/pr` | 管理员 | 用 `gh` 或 provider API 开 PR，返回 URL |
-| GET | `/api/projects/:id/repo/branches` | 成员 | 本地/远端分支与领先落后 |
-| DELETE | `/api/projects/:id/repo` | 管理员 | 解除关联，不删文件 |
+| GET | `/api/projects/:id/repo` | 成员 | 状态：mode/url/base/head/ahead/behind/dirty/currentBranch/credentialReady/cloneTask |
+| POST | `/api/projects/:id/repo/link` | 管理员 | 关联工作区内已有本地仓（拒 bare / 工作区外目录） |
+| POST | `/api/projects/:id/repo/clone` | 管理员 | 克隆到 `repo/`；返回 `202 { taskId, repo }`，完成后回写状态 |
+| POST | `/api/projects/:id/repo/fetch` | 成员 | 只读拉取远端引用，更新 `lastFetchAt` |
+| POST | `/api/projects/:id/repo/pull` | 管理员 | 仅快进；有租约/脏工作区/分叉时 409 |
+| POST | `/api/projects/:id/repo/push` | 管理员 | 只推 `arrow/*` 或 `agent/*`；先 dry-run 再真推 |
+| POST | `/api/projects/:id/repo/pr` | 管理员 | `gh` 优先；缺失时走 provider REST，失败不抛 500 |
+| GET | `/api/projects/:id/repo/branches` | 成员 | 本地/远端分支与当前分支 |
+| POST | `/api/projects/:id/repo/credential` | 管理员 | 保存 HTTPS Token 到本机 secrets，不回传任何片段 |
+| DELETE | `/api/projects/:id/repo/credential` | 管理员 | 清除本机凭据 |
+| DELETE | `/api/projects/:id/repo`（或 `/repo/unlink`） | 管理员 | 解除关联，不删文件 |
 
 错误码统一：
 
 | code | HTTP | 含义 |
 |---|---|---|
+| `not_repo` | 409 | 未关联仓库 / 关联目录不可用 |
+| `target_exists` | 409 | `repo/` 已存在，需显式 replace |
 | `leased` | 409 | 有 Agent 正在该目录干活 |
 | `dirty` | 409 | 工作区有未提交改动 |
 | `not_fast_forward` | 409 | 无法快进合并 |
-| `conflict` | 409 | 合并冲突，需人工 |
-| `auth` | 401/403 | 凭据缺失或无权限 |
+| `protected_branch` | 409 | 试图推送主分支 |
+| `no_branch` | 409 | 本地没有该分支 |
+| `auth` | 403 | 凭据缺失或认证失败 |
 | `network` | 502 | 远端不可达 |
-| `not_repo` | 409 | 未关联仓库 |
+| `bad_url` | 400 | 地址格式或协议不允许 |
+| `unavailable` | 200 | 没装 gh 且平台无 REST 适配（前端提示手动开 PR） |
 
 ### 6.2 现有接口扩展（不破坏）
 
@@ -978,18 +984,24 @@ buildProjectBrief(project, { files, repo, includeDocText = false }) -> {
 
 ### 9.2 目标目录模型
 
-引入 `project.repo` 后，统一由 `repoDir(project)` 决定：
+**已实施的「项目唯一仓库源」规则**：一个项目只认一个代码仓。
+
+- `mode:"none"`（默认）：沿用旧行为，工作区根是 git 仓，Agent 非并行时直接写根目录。
+- `mode:"clone"`：代码仓固定为 `<workspace>/repo`；Agent 一律使用 `<workspace>/worktrees/<agentId>`。
+- `mode:"link"`：代码仓固定为用户关联的目录（须在工作区内，或显式 `ARROW_REPO_ALLOW_OUTSIDE=1`）；Agent 同样强制 worktree。
+- `mode:"local"`：保留为本地初始化仓的兼容模式，行为与旧 `parallel` 一致。
 
 | mode | `repoDir` | Agent 工作目录 | 说明 |
 |---|---|---|---|
-| `none`（默认） | 无 | `workspaceFor()` 根 | 保持现状，完全不变 |
-| `local` | `<workspace>/repo` | `parallel` ? worktree : `repo/` | 现有并行能力 |
+| `none`（默认） | 无（旧行为 `<workspace>/repo` 仅并行时初始化） | `parallel` ? worktree : `workspaceFor()` 根 | 保持现状，完全不变 |
+| `local` | `<workspace>/repo` | `parallel` ? worktree : `repo/` | 兼容旧并行能力 |
 | `clone` | `<workspace>/repo` | 强制 worktree（即使 UI 未开并行） | 克隆远端后每个 Agent 一个分支 |
-| `link` | 用户指定目录（须在工作区内或显式允许） | 同上 | 关联已有本地仓 |
+| `link` | 用户指定且已校验的目录 | 强制 worktree | 关联已有本地仓，不复制历史 |
 
-- `assets/` 留在工作区根，并由仓库 `.gitignore` 忽略（或放入 `.arrow/assets`），避免把资料提交进代码仓。
-- 检查点仍作用于 Agent 实际工作目录；`recordCheckpoint()` 已按目录工作（[L3329-L3348](file:///workspace/Arrow-o2dsu2mm/app/server.mjs#L3329-L3348)），无需改语义。
-- 新增 `agentWorkspace(project, assistant)`，替换三处 `project.parallel ? agentWorktree(...) : workspaceFor(...)`（[ACP L1448](file:///workspace/Arrow-o2dsu2mm/app/server.mjs#L1448)、[Codex L1956](file:///workspace/Arrow-o2dsu2mm/app/server.mjs#L1956)、[Custom L2472](file:///workspace/Arrow-o2dsu2mm/app/server.mjs#L2472)）。这是**唯一必须改的执行入口**，风险集中且可控。
+- 关联/克隆仓库后，`workspaceFor()` **不再给工作区根执行 `git init`**；根目录只放 `项目说明.txt`、`assets/`，避免「根仓库 + repo 仓库」两套历史互相打架。
+- 新增 `agentWorkspace(project, assistant)` 统一三处执行入口（ACP / Codex / custom）与网关；`checkpointWorkspace()`、手动打点、diff 默认作用域也按同一规则选择 Agent worktree。
+- `assets/` 留在工作区根；克隆仓的 `.gitignore` 由用户维护（本期不自动改用户仓库内容）。
+- 检查点仍作用于 Agent 实际工作目录；`recordCheckpoint()` 按目录工作，语义不变。
 
 ### 9.3 克隆/关联流程
 
@@ -1209,11 +1221,13 @@ Provider 适配器只做三件事：
 
 ### 阶段 4：仓库对接
 
+> **状态：服务端已实施（2026-12-19）**；前端 `RepoModal.tsx` 与项目卡状态待做。实施记录见第 20 节。
+
 **范围**
 
 - 新增 `app/lib/repos.mjs`（provider 适配 + git 封装）。
 - `project.repo` 数据模型与 `agentWorkspace()` 替换三处执行入口。
-- 接口：status/link/clone/fetch/pull/push/branches/pr/unlink。
+- 接口：status/link/clone/fetch/pull/push/branches/pr/unlink/credential。
 - 前端 `RepoModal.tsx` 与项目卡状态。
 - 凭据：secrets 扩展；审计；错误码。
 
@@ -1272,7 +1286,8 @@ Provider 适配器只做三件事：
 | 纯函数 | `run-events-test.mjs` | seq、截断、白名单、上限 |
 | 纯函数 | `usage-ledger-test.mjs` | 四种 provider 形状、累加、unknown、分项成本 |
 | 纯函数 | `blueprint-test.mjs` | 信号识别、角色上限、不可用实例过滤、幂等合并 |
-| 纯函数 | `repo-test.mjs` | provider 识别、URL 解析、分支白名单、错误映射 |
+| 纯函数 | `repo-test.mjs` | provider 识别、URL 解析、分支白名单、错误映射、PR 请求、服务编排 |
+| 接口 | `repo-api-test.mjs` | clone/link/fetch/pull/push/PR/凭据/权限/唯一仓库源 |
 | 接口 | `blueprint-api-test.mjs` | 生成/预览/过期判定/勾选调整/幂等应用/配置去重/LLM 回退/权限 |
 | 接口 | `api-tests.mjs` 扩展 | runs/dispatches/events、usage v2、blueprint apply、repo status |
 | E2E | `e2e-rules.mjs` / 新 `e2e-dispatch.mjs` | 主 Agent 派 2 子任务 → 折叠 → 详情 → token |
@@ -1557,7 +1572,79 @@ POST /api/projects/:id/config/apply
 
 ---
 
-**文档结束**。阶段 0 / 1 / 3 的实施记录见第 17、18、19 节。
+## 20. 阶段 4 实施记录（2026-12-19）
+
+### 20.1 已落地范围
+
+| 能力 | 实现 |
+|---|---|
+| 数据模型 | `project.repo` 统一由 `normalizeRepoConfig()` 归一化：mode/provider/url/baseBranch/branchPrefix/dir/credentialRef/sync/intervalSec/status/error/head/remoteHead/ahead/behind/lastFetchAt/cloneTask/pr |
+| 唯一仓库源 | `clone/link` 后代码仓固定在 `<workspace>/repo` 或关联目录；`workspaceFor()` 不再给工作区根 `git init`；`agentWorkspace()` 统一 ACP / Codex / custom / 网关 / 检查点 / diff 的目录选择，`clone/link` 强制 Agent worktree |
+| clone | 管理员；协议白名单（https/http/ssh/git；本地路径与 `file://` 仅 `ARROW_REPO_ALLOW_FILE=1`）；目标已存在需 `replace`；`--single-branch`，可选 `--depth`；返回 `202 { taskId }`，后台完成/失败写回并广播；失败清理半成品；服务重启把 `cloning` 标为失败 |
+| link | 管理员；必须是工作区内（或 `ARROW_REPO_ALLOW_OUTSIDE=1`）的非 bare git 仓库；拒绝工作区根、非 git 目录；自动读取当前分支与 `origin` 地址 |
+| fetch | 成员；`git fetch --prune origin`，只更新引用，写 `lastFetchAt`，不动工作区 |
+| pull | 管理员；有租约 → `leased`、脏工作区 → `dirty`、只允许 `--ff-only`、分叉 → `not_fast_forward`；切换回基线分支再拉 |
+| push | 管理员；只允许 `arrow/*` 与 `agent/*`，主分支/自定义基线一律拒绝；先 `--dry-run` 再真推；没装凭证时走 `auth` |
+| PR | 管理员；`gh` 存在时用 `gh pr create` 解析 URL；缺失时走 provider REST（GitHub / GitLab / Gitee）；平台不支持或没 Token 返回 `{ ok:false, unavailable:true }`（HTTP 200，不抛 500）；不自动合并 |
+| 凭据 | HTTPS Token 只写本机 `secrets.local.json` 的 `repo:<projectId>`；git 通过 `GIT_CONFIG_*` 注入 `Authorization: Basic`，不进 URL、不进命令行参数、不进 db；错误信息统一脱敏 token 与 URL 账号 |
+| 权限与审计 | 状态/分支/成员可读，fetch 成员可触发，clone/link/pull/push/PR/凭据/解绑仅管理员；写操作记 `repo.clone/link/fetch/pull/push/pr/credential/unlink`，只记 URL/分支/结果 |
+| 解绑 | `DELETE /repo` 与 `DELETE /repo/unlink` 等价；只清配置与本机凭据，不删任何文件 |
+
+### 20.2 接口契约
+
+```text
+GET    /api/projects/:id/repo                     → RepoStatus
+POST   /api/projects/:id/repo/clone               → 202 { ok, taskId, repo }
+POST   /api/projects/:id/repo/link                → 200 { ok, repo }
+POST   /api/projects/:id/repo/fetch               → 200 { ok, lastFetchAt, head, remoteHead, repo }
+POST   /api/projects/:id/repo/pull                → 200 { ok, baseBranch, head, remoteHead, repo }
+POST   /api/projects/:id/repo/push                → 200 { ok, branch, remoteUrl, head, repo }
+POST   /api/projects/:id/repo/pr                  → 200 { ok, url, via } | { ok:false, unavailable:true, code, reason }
+GET    /api/projects/:id/repo/branches            → { baseBranch, current, branches, remotes }
+POST   /api/projects/:id/repo/credential          → 200 { ok, credentialReady:true }
+DELETE /api/projects/:id/repo/credential          → 200 { ok, credentialReady:false }
+DELETE /api/projects/:id/repo[/unlink]            → 200 { ok, repo }
+```
+
+`RepoStatus` 主要字段：`mode/provider/providerLabel/url/baseBranch/branchPrefix/dir/ready/head/remoteHead/currentBranch/ahead/behind/dirty/lastFetchAt/sync/intervalSec/status/error/cloneTask/credentialReady/pr`。接口不返回 Token、`credentialRef` 细节或任何密钥片段。
+
+### 20.3 采用的默认口径
+
+| 项 | 口径 |
+|---|---|
+| 唯一仓库源 | `clone/link` 后不再使用工作区根作为代码仓；Agent 一律 worktree，避免双仓库历史 |
+| clone 形态 | HTTP 立即返回 `202 {taskId}`，实际克隆在后台跑（超时 300s）；进度/结果看 `GET /repo` 的 `cloneTask` |
+| 本地路径 | 默认拒绝 `file://` 与绝对路径；测试/特殊部署显式设 `ARROW_REPO_ALLOW_FILE=1` |
+| 工作区外关联 | 默认拒绝；显式设 `ARROW_REPO_ALLOW_OUTSIDE=1` 才允许 |
+| SSH | 依赖本机 `ssh-agent` / 默认 ssh 配置，本期不提供私钥路径配置 |
+| 分支 | 推送白名单固定 `arrow/*`、`agent/*`；不传 `branch` 且有 `agentId` 时默认 `agent/<agentId>` |
+| PR | 只创建不合并；`gh` 优先，缺失走 REST；平台不支持返回 `unavailable` 而不是报错 |
+| 凭据 | 只存本机 secrets；清除凭据不影响仓库配置；解绑会清凭据但不删文件 |
+
+### 20.4 改动文件
+
+- 新增：`app/lib/repos.mjs`、`app/tools/repo-test.mjs`、`app/tools/repo-api-test.mjs`
+- 修改：`app/server.mjs`（仓库路由、`repoService` 注入、`agentWorkspace()`、唯一仓库源、`workspaceFor()`、检查点/diff 目录选择、重启清理克隆任务）、`app/tools/run-tests.mjs`、`web/src/lib/types.ts`
+
+### 20.5 测试结果
+
+- `node app/tools/repo-test.mjs`：90 项全通过（URL/协议、远端解析、provider、分支白名单、错误分类、脱敏、三家 PR 请求、link/fetch/pull/push/clone/PR/解绑服务编排）。
+- `node app/tools/repo-api-test.mjs`：69 项全通过（本地 bare 仓 clone → 状态 → Agent worktree → 提交 → push → 远端分支；快进/脏工作区/分叉 pull；fetch；凭据只存本机且不入库/不回传/不进日志；gh 缺失 PR `unavailable`；link 边界；DELETE 解绑；普通成员 403）。
+- `npm --prefix app test`：18 套回归全部通过；`npm --prefix web run build` 通过。
+
+### 20.6 阶段 4 遗留
+
+- 克隆任务不可取消；服务重启会标失败，但不会自动续传。
+- Provider REST 只内置 GitHub / GitLab / Gitee 公有云地址；GitHub Enterprise / 自建 GitLab 的 host 适配留到后续。
+- `sync:"interval"` 字段已存但还没有后台定时 fetch；本期只支持手动 fetch。
+- SSH 只依赖本机 ssh 配置，尚未提供固定 key / `GIT_SSH_COMMAND` 配置项。
+- 多个项目关联同一个外部仓库时，租约按目录内存登记，跨项目并发写同一主仓仍可能冲突；建议一个项目一个主仓。
+- 关联仓库的 `.gitignore`、`assets/` 隔离未自动维护，需要用户自行忽略资料区。
+- 前端 `RepoModal.tsx` 与项目卡状态展示未做，接口已按契约就绪。
+
+---
+
+**文档结束**。阶段 0 / 1 / 3 / 4 的实施记录见第 17、18、19、20 节。
 
 ### 参考来源（T3 Code 公开资料）
 

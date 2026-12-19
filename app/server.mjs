@@ -36,6 +36,7 @@ import { createWorktreeService } from "./lib/worktrees.mjs";
 import { deriveRunStatus, runLink } from "./lib/run-events.mjs";
 import { migrateToV10 } from "./lib/schema.mjs";
 import { BLUEPRINT_SECTIONS, buildProjectBrief, briefHash, ruleBlueprint, validateBlueprint, mergeBlueprint, mergeLlmBlueprint } from "./lib/blueprint.mjs";
+import { createRepoService, normalizeRepoConfig } from "./lib/repos.mjs";
 import { createRunStore } from "./lib/run-store.mjs";
 import {
   addDispatchTask,
@@ -134,6 +135,19 @@ const worktreeService = createWorktreeService({
 
 const APP_DIR = NodePath.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = NodePath.join(APP_DIR, "public");
+
+// 项目仓库服务：clone/link/fetch/pull/push/PR 的实现都在 lib/repos.mjs，这里只注入运行环境。
+const repoService = createRepoService({
+  workspaceDir: (project) => NodePath.join(workspaceRoot(), project.id),
+  secretFor: (project) => repoSecret(project.id),
+  secretClear: (project) => clearRepoSecret(project.id),
+  exists: (target) => NodeFs.existsSync(target),
+  hasCommand: (command) => commandExists(command),
+  fetchImpl: (input, init) => fetch(input, init),
+  leaseHolder: (dir) => workspaceLeases.holder(dir),
+  env: process.env,
+  now: () => Date.now(),
+});
 
 // 本地/自托管配置：app/.env 里的键值补进 process.env，已经存在的环境变量优先。
 // 这样不管谁启动服务（本机 node、WorkBuddy、Docker），Supabase 和主机模式都不会丢。
@@ -599,6 +613,22 @@ function mergeSecrets(state) {
   return state;
 }
 
+// 仓库凭据同样只落本机 secrets.local.json：db 里只留 credentialRef（键名），不留 Token。
+function repoSecret(projectId) {
+  const value = readLocalSecrets()[`repo:${projectId}`];
+  return value && typeof value === "object" ? value : null;
+}
+
+function setRepoSecret(projectId, secret) {
+  writeLocalSecrets({ ...readLocalSecrets(), [`repo:${projectId}`]: secret });
+}
+
+function clearRepoSecret(projectId) {
+  const secrets = { ...readLocalSecrets() };
+  delete secrets[`repo:${projectId}`];
+  writeLocalSecrets(secrets);
+}
+
 async function bootstrap() {
   let raw = null;
   try {
@@ -651,6 +681,24 @@ async function bootstrap() {
   if (interrupted) {
     await store.save(splitSecrets(db)).catch(() => {});
     console.log(`服务重启：${interrupted} 个未完成的运行已标记为中断`);
+  }
+  // 克隆任务只活在进程里：重启后把「克隆中」标成失败，避免前端一直转圈。
+  let staleClones = 0;
+  for (const project of db.projects ?? []) {
+    if (project.repo?.status !== "cloning") continue;
+    project.repo = normalizeRepoConfig({
+      ...project.repo,
+      status: "failed",
+      error: "服务重启，克隆中断，请重新克隆",
+      cloneTask: project.repo.cloneTask
+        ? { ...project.repo.cloneTask, status: "failed", endedAt: Date.now(), error: "服务重启，克隆中断" }
+        : null,
+    });
+    staleClones += 1;
+  }
+  if (staleClones) {
+    await store.save(splitSecrets(db)).catch(() => {});
+    console.log(`服务重启：${staleClones} 个未完成的仓库克隆已标记为失败`);
   }
   if (store.mode !== "file") console.log(`状态存储: ${store.mode}`);
   // 服务刚起来时还没有任何远端连接，把上次残留的「在线」清掉，避免名单里挂着幽灵。
@@ -1580,8 +1628,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
   if (providerKind(instanceId) === "codex") return scheduleCodexReply(projectId, userText, assistant, options);
   if (providerKind(instanceId) === "custom") return scheduleCustomReply(projectId, userText, assistant, options);
 
-  // 启用并行时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
-  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  // 启用并行或已关联仓库时，每位 Agent 在自己的 git worktree 里干活，互不覆盖。
+  const workspaceDir = agentWorkspace(project, assistant);
   const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
     scheduleRealReply(projectId, userText, assistant, { ...options, leaseToken: token }),
   );
@@ -2170,7 +2218,7 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       broadcast();
     }
   }
-  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const workspaceDir = agentWorkspace(project, assistant);
   const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
     scheduleCodexReply(projectId, userText, assistant, { ...options, leaseToken: token }),
   );
@@ -2748,7 +2796,7 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
   }
 
   const model = agentModel(assistant) || provider.model;
-  const workspaceDir = project.parallel ? agentWorktree(projectId, assistant.id) : workspaceFor(projectId);
+  const workspaceDir = agentWorkspace(project, assistant);
   const leaseResult = acquireWorkspaceLease(project, workspaceDir, assistant, userText, options, (token) =>
     scheduleCustomReply(projectId, userText, assistant, { ...options, leaseToken: token }),
   );
@@ -3087,7 +3135,7 @@ async function startGatewayRun(body) {
     (project.assistants ?? []).find((a) => a.primary) ??
     (project.assistants ?? [])[0] ??
     { id: "gateway", name: "Arrow", instanceId: "demo" };
-  const workspaceDir = project.parallel ? agentWorktree(project.id, agent.id) : workspaceFor(project.id);
+  const workspaceDir = agentWorkspace(project, agent);
   const runId = uid("gw");
 
   const record = {
@@ -3884,15 +3932,17 @@ function applyBlueprint(project, blueprint, body = {}, actor = "我") {
 function workspaceFor(projectId) {
   const dir = NodePath.join(workspaceRoot(), projectId);
   NodeFs.mkdirSync(dir, { recursive: true });
+  const project = findProject(projectId);
   const intro = NodePath.join(dir, "项目说明.txt");
   if (!NodeFs.existsSync(intro)) {
-    const project = findProject(projectId);
     const text = project
       ? `${project.name}\n目标：${project.goal}\n成员：${(project.members ?? []).map((m) => m.name).join("、")}\n资料：${(project.files ?? []).map((f) => f.name).join("、") || "暂无"}\n`
       : "Arrow 项目工作区。\n";
     NodeFs.writeFileSync(intro, text, "utf8");
   }
-  ensureWorkspaceGit(dir);
+  // 关联/克隆远端仓库后，代码仓在 repo/（或关联目录），工作区根只放资料区，
+  // 不再给根目录 git init，避免「根仓库 + repo 仓库」两套历史互相打架。
+  if (!repoModeForcesWorktree(project)) ensureWorkspaceGit(dir);
   return dir;
 }
 
@@ -4052,7 +4102,7 @@ function diffFileList(diff) {
 function checkpointWorkspace(project, checkpoint) {
   if (checkpoint.worktree && NodeFs.existsSync(checkpoint.worktree)) return checkpoint.worktree;
   const agent = (project.assistants ?? []).find((item) => item.id === checkpoint.agentId);
-  if (agent && project.parallel) return agentWorktree(project.id, agent.id);
+  if (agent && (project.parallel || repoModeForcesWorktree(project))) return agentWorktree(project.id, agent.id);
   return workspaceFor(project.id);
 }
 
@@ -4495,8 +4545,19 @@ const PARALLEL_REPO = "repo";
 const PARALLEL_WORKTREES = "worktrees";
 
 function ensureProjectRepo(projectId) {
+  const project = findProject(projectId);
+  const cfg = normalizeRepoConfig(project?.repo);
   const base = workspaceFor(projectId);
+  if (cfg.mode === "link") {
+    if (!cfg.dir || !NodeFs.existsSync(NodePath.join(cfg.dir, ".git"))) {
+      throw new Error("关联的仓库目录不可用，请重新关联");
+    }
+    return cfg.dir;
+  }
   const repo = NodePath.join(base, PARALLEL_REPO);
+  if (cfg.mode === "clone" && !NodeFs.existsSync(NodePath.join(repo, ".git"))) {
+    throw new Error("仓库还没克隆好，先克隆或重新关联");
+  }
   if (!NodeFs.existsSync(NodePath.join(repo, ".git"))) {
     NodeFs.mkdirSync(repo, { recursive: true });
     NodeFs.writeFileSync(
@@ -4509,6 +4570,17 @@ function ensureProjectRepo(projectId) {
     gitSync([...GIT_IDENTITY, "commit", "-m", "初始化项目仓库"], repo);
   }
   return repo;
+}
+
+// 关联/克隆远端仓库后，Agent 一律在 worktree 里干活，避免直接写共享主仓。
+function repoModeForcesWorktree(project) {
+  const mode = project?.repo?.mode;
+  return mode === "clone" || mode === "link";
+}
+
+function agentWorkspace(project, assistant) {
+  if (project.parallel || repoModeForcesWorktree(project)) return agentWorktree(project.id, assistant.id);
+  return workspaceFor(project.id);
 }
 
 function agentWorktree(projectId, agentId) {
@@ -6664,7 +6736,7 @@ const server = NodeHttp.createServer(async (req, res) => {
       if (!checkpointId && req.method === "POST") {
         const body = await readBody(req);
         const agentId = String(body.agentId ?? "");
-        const dir = agentId && project.parallel
+        const dir = agentId && (project.parallel || repoModeForcesWorktree(project))
           ? agentWorktree(project.id, agentId)
           : workspaceFor(project.id);
         // 手动打点也要避开正在写的工作区：半截的文件会被拍进快照，
@@ -6760,9 +6832,12 @@ const server = NodeHttp.createServer(async (req, res) => {
           return json(res, 200, buildTurnDiffPayload(project, message));
         }
         const agentId = String(url.searchParams.get("agent") ?? "");
+        const fallbackAgent = agentId || (project.assistants ?? [])[0]?.id || "";
         const dir = scope === "worktree" || scope === "branch"
-          ? agentWorktree(project.id, agentId || (project.assistants ?? [])[0]?.id || "agent")
-          : workspaceFor(project.id);
+          ? agentWorktree(project.id, fallbackAgent || "agent")
+          : repoModeForcesWorktree(project) && fallbackAgent
+            ? agentWorktree(project.id, fallbackAgent)
+            : workspaceFor(project.id);
         if (!dir) return json(res, 404, { error: "没有可对比的目录" });
         const info = gitInfo(dir);
         if (!info) return json(res, 200, emptyDiffPayload(project.id, scope, "这个目录还不是 git 仓库，没有可对比的改动"));
@@ -6978,6 +7053,151 @@ const server = NodeHttp.createServer(async (req, res) => {
       save();
       broadcast();
       return json(res, 200, result);
+    }
+
+    // 项目唯一仓库源：clone/link 后代码仓固定在 repo/（或关联目录），读写都在 lib/repos.mjs。
+    const repoMatch = pathname.match(/^\/api\/projects\/([^/]+)\/repo(?:\/(clone|link|fetch|pull|push|pr|branches|unlink|credential))?$/);
+    if (repoMatch) {
+      const project = findProject(repoMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const me = personOf(req);
+      const op = repoMatch[2] ?? "";
+      const isMember = (project.members ?? []).some((item) => item.name === me.name) || isAdmin(project, me.name);
+      const repoFail = (result) => json(res, result.status ?? 400, result);
+      const auditRepo = (kind, extra = {}) =>
+        recordAudit({ kind, projectId: project.id, by: me.name, ...extra }, { save: false });
+
+      if (!op && req.method === "GET") return json(res, 200, repoService.status(project));
+
+      if (op === "branches" && req.method === "GET") {
+        const result = repoService.branches(project);
+        return result.error ? repoFail(result) : json(res, 200, result);
+      }
+
+      // 只读地更新远端引用：成员可触发，不动工作区。
+      if (op === "fetch" && req.method === "POST") {
+        if (!isMember) return json(res, 403, { error: "只有项目成员能拉取远端引用" });
+        const result = repoService.fetch(project);
+        if (result.error) return repoFail(result);
+        project.repo = normalizeRepoConfig({
+          ...project.repo,
+          lastFetchAt: result.lastFetchAt,
+          head: result.head || project.repo?.head,
+          remoteHead: result.remoteHead || project.repo?.remoteHead,
+        });
+        auditRepo("repo.fetch", { result: "ok" });
+        save();
+        broadcast();
+        return json(res, 200, { ...result, repo: repoService.status(project) });
+      }
+
+      if (!isAdmin(project, me.name)) {
+        return json(res, 403, { error: "只有组长或管理员能管理项目仓库" });
+      }
+
+      if (op === "credential") {
+        if (req.method === "POST") {
+          const body = await readBody(req);
+          const token = String(body.token ?? "").trim();
+          if (!token) return json(res, 400, { error: "先填访问令牌" });
+          setRepoSecret(project.id, { token, username: String(body.username ?? "").trim(), at: now() });
+          project.repo = normalizeRepoConfig({ ...project.repo, credentialRef: `repo:${project.id}` });
+          auditRepo("repo.credential", { result: "saved" });
+          save();
+          broadcast();
+          return json(res, 200, { ok: true, credentialReady: true });
+        }
+        if (req.method === "DELETE") {
+          clearRepoSecret(project.id);
+          project.repo = normalizeRepoConfig({ ...project.repo, credentialRef: "" });
+          auditRepo("repo.credential", { result: "cleared" });
+          save();
+          broadcast();
+          return json(res, 200, { ok: true, credentialReady: false });
+        }
+        return json(res, 405, { error: "不支持这个操作" });
+      }
+
+      if (op === "clone" && req.method === "POST") {
+        const started = repoService.clone(project, await readBody(req));
+        if (started.error) return repoFail(started);
+        project.repo = started.repo;
+        auditRepo("repo.clone", { url: started.repo.url, result: "started" });
+        save();
+        broadcast();
+        // 克隆在后台跑，完成/失败都写回 project.repo 并推给前端。
+        started.run.then((outcome) => {
+          project.repo = outcome.repo;
+          recordAudit({
+            kind: "repo.clone",
+            projectId: project.id,
+            by: me.name,
+            url: project.repo?.url ?? "",
+            result: outcome.ok ? "ok" : "failed",
+          });
+          save();
+          broadcast();
+        });
+        return json(res, 202, { ok: true, taskId: started.taskId, repo: repoService.status(project) });
+      }
+
+      if (op === "link" && req.method === "POST") {
+        const result = repoService.link(project, await readBody(req));
+        if (result.error) return repoFail(result);
+        project.repo = result.repo;
+        auditRepo("repo.link", { url: result.repo.url, result: "ok" });
+        save();
+        broadcast();
+        return json(res, 200, { ok: true, repo: repoService.status(project) });
+      }
+
+      if (op === "pull" && req.method === "POST") {
+        const result = repoService.pull(project);
+        if (result.error) return repoFail(result);
+        project.repo = normalizeRepoConfig({
+          ...project.repo,
+          head: result.head || project.repo?.head,
+          remoteHead: result.remoteHead || project.repo?.remoteHead,
+          lastFetchAt: result.lastFetchAt,
+          ahead: 0,
+          behind: 0,
+        });
+        auditRepo("repo.pull", { branch: result.baseBranch, result: "ok" });
+        save();
+        broadcast();
+        return json(res, 200, { ...result, repo: repoService.status(project) });
+      }
+
+      if (op === "push" && req.method === "POST") {
+        const result = repoService.push(project, await readBody(req));
+        if (result.error) return repoFail(result);
+        project.repo = normalizeRepoConfig({ ...project.repo, head: result.head || project.repo?.head });
+        auditRepo("repo.push", { branch: result.branch, result: "ok" });
+        save();
+        broadcast();
+        return json(res, 200, { ...result, repo: repoService.status(project) });
+      }
+
+      if (op === "pr" && req.method === "POST") {
+        const body = await readBody(req);
+        const result = await repoService.createPullRequest(project, body);
+        if (result.error) return repoFail(result);
+        auditRepo("repo.pr", { branch: String(body.branch ?? ""), result: result.ok ? "ok" : "unavailable" });
+        save();
+        broadcast();
+        return json(res, 200, result);
+      }
+
+      if ((!op || op === "unlink") && req.method === "DELETE") {
+        const result = repoService.unlink(project);
+        project.repo = result.repo;
+        auditRepo("repo.unlink", { result: "ok" });
+        save();
+        broadcast();
+        return json(res, 200, { ok: true, repo: repoService.status(project) });
+      }
+
+      return json(res, 404, { error: "没有这个操作" });
     }
 
     const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+)(?:\/([^/]+))?)?$/);

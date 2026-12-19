@@ -21,6 +21,8 @@ const SUITES = [
   ["运行与派活接口（事件 / token / 多 @）", "app/tools/runs-api-test.mjs"],
   ["自动配置方案（纯函数）", "app/tools/blueprint-test.mjs"],
   ["自动配置接口（生成 / 预览 / 幂等应用 / LLM 回退）", "app/tools/blueprint-api-test.mjs"],
+  ["仓库对接（URL / 分支 / PR 适配 / git 编排）", "app/tools/repo-test.mjs"],
+  ["仓库对接口（clone / link / pull / push / 凭据 / 权限）", "app/tools/repo-api-test.mjs"],
 ];
 
 let failed = 0;
