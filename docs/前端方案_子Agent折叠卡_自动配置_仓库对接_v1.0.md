@@ -1,8 +1,9 @@
 # 前端实现方案：子 Agent 折叠卡片 · 项目自适应 Agent 配置 · 仓库对接
 
 > 基线：Arrow v1.5.0，前端为 `web/`（React 19 + Zustand 5 + Vite 7 + Tailwind 4 + TypeScript strict）。
-> 范围：只做前端方案分析，**不修改任何代码**。涉及服务端的能力统一标为“契约请求”，由服务端角色确认与实现；本方案直接改动 `server.mjs` 的部分一律不写进前端提交。
+> 范围：本文件同时记录方案与实施状态。P0（契约与类型）与 P1（纯前端折叠卡）已实施；涉及服务端的能力仍统一标为“契约请求”，由服务端角色确认与实现。
 > 参考截图：用户上传的两张图，分别对应「对话流中的折叠派活卡」和「子 Agent 工作详情页」。
+> 实施状态（2026-12-19）：P0 ✅ 已完成；P1 ✅ 已完成（代码层）；P2/P3 ⬜ 待开始。实际改动、验证结果与遗留风险见 8.1、9.1。
 
 ---
 
@@ -941,10 +942,10 @@ postMessage(project, {
 
 | 阶段 | 内容 | 后端依赖 | 验收标准 | 回退方式 |
 | --- | --- | --- | --- | --- |
-| **P0 契约与类型** | 冻结 `parentRunId/dispatchId/usage/progress/stats/repo` 字段；补 `types.ts`；抽 `formatTokens/formatCost`；新增 `lib/run.ts` 归组纯函数 | 无（先按可选字段写） | `tsc --noEmit` 与 `npm --prefix web run build` 通过；纯函数单测可用临时脚本验证 | 纯新增，无行为变化 |
-| **P1 折叠卡 L1** | `dispatchedBy` 识别子卡；`SubAgentCard` 单行；状态/耗时/上下文展示；展开 L2 基础内容（prompt、步骤、工具、动作） | 无 | 演示 Agent 派发两条子任务时，群里出现两张折叠卡；点击展开/收起；停止可用；刷新不报错 | `MessageItem` 开关回退到原 RunCard/ResultCard |
-| **P2 实时与 token** | `executions` Map + `memo`；展开面板实时步骤/输出；token 三层展示；缺失态 | 服务端节流广播 + 精简投影 + `usage` 扩展 | 运行中子卡每 300~500ms 更新步骤；上下文百分比正确；无数据时显示“未上报” | 关闭实时订阅，只显示消息字段 |
-| **P3 父子归组与汇总** | 使用 `parentRunId/dispatchId` 挂载；父卡显示子任务数/状态汇总；处理孤儿/多级 | `parentRunId/dispatchId` 落库 | 主卡下挂 N 张子卡；父卡汇总“2 完成 / 1 运行中”；历史窗口截断时孤儿卡可读 | 回退到 P1 平铺 |
+| **P0 契约与类型** ✅ 已完成 | 扩展 `Message/Execution` 的子 Agent 契约（`parentRunId/dispatchId/dispatch/usage/progress/stats`）；新增 `lib/run.ts`；`format.ts` 的 `usageLabel` 兼容 `RunUsage`。`formatTokens/formatCost` 抽取留给 P2 | 无（字段全部可选） | 新增字段可编译；本次改动文件无 TS 错误；`npm run build` 通过 | 纯新增类型与纯函数，无行为变化 |
+| **P1 折叠卡 L1/L2** ✅ 已完成 | `dispatchedBy` 识别子卡；`SubAgentCard` 默认折叠单行；展开显示派发来源、原任务、步骤、工具、活动、文件与动作；`MessageItem` 在消息层分流；现有 `RunCard/ResultCard` 未改 | 无 | 子任务消息显示为折叠卡；点击展开/收起；停止/续跑/回滚/看改动/看完整进程入口可用；主 Agent 卡片保持不变 | `MessageItem` 去掉分流分支即回退到原 RunCard/ResultCard |
+| **P2 实时与 token** ⬜ 下一步（前后端并行） | 前端 `executions` Map + `memo`；`TokenMeter/RunTimeline`；展开面板实时步骤/输出；token 三层展示；缺失态。服务端节流广播 + 精简投影 + `usage` 扩展 | 服务端 `onText/onThought/onUsage` 节流广播；`executions` 精简字段；`usage.input/output/total`、`progress`、`stats` | 运行中子卡每 300~500ms 更新步骤；上下文百分比正确；真实 token 有则显示、无则“未上报”；不造成明显掉帧 | 关闭实时订阅，只显示消息快照 |
+| **P3 父子归组与汇总** ⬜ 下一步（先服务端落库） | 前端 `buildRunItems` 按 `parentRunId/dispatchId` 挂载；父卡显示子任务数/状态汇总；处理孤儿/多级；服务端把字段落到运行卡/结果卡 | `parentRunId` / `dispatchId` / `dispatch` 落库；可选单轮详情接口 | 主卡下挂 N 张子卡；父卡汇总“2 完成 / 1 运行中”；历史窗口截断时孤儿卡可读；旧服务端自动回退 P1 平铺 | 回退 `dispatchedBy` 平铺识别 |
 | **P4 完整详情与分享** | `RunDetailView/Modal`；标题、派发链、大纲、共享、底部动作条；hash 深链可选 | 单轮详情接口（可选） | 从卡片进入详情；刷新/分享链接能打开同一条；找不到时有空态 | 回退到 L2 展开 |
 | **P5 自动配置（前端规则）** | `AgentAutoSetupModal`；项目信号分析；建议 3~5 条；复用 `attachAssistant`；空/错态 | 无 | 新建项目后可一键分析并接入；只推荐可用执行器；失败逐条提示；不自动接入 | 隐藏入口，保留手动接入 |
 | **P6 自动配置（服务端建议）** | `suggest` 接口接入；缓存/签名/超时降级；编辑后接入；项目 profile 自适应展示 | `POST /agents/suggest` | 模型建议返回结构正确；超时降级到规则；签名变化才重算；采纳结果与手动接入一致 | 关闭服务端建议，使用 P5 |
@@ -952,9 +953,76 @@ postMessage(project, {
 | **P8 仓库连接与同步** | 连接/克隆/进度/拉取/推送/断开；凭据安全；错误映射 | repo 全套接口 + 凭据存储 | 克隆/关联成功；进度可见；无权限只读；推送失败有原因；不泄露 token | 禁用写操作，保留只读 |
 | **P9 硬化** | 可访问性、暗色/亮色、窄屏、性能、回归 | 无 | 键盘可操作；`prefers-reduced-motion` 生效；长列表不卡；`npm --prefix web run build` 通过；现有运行卡/结果卡/用量/并行无回退 | 按功能开关逐项关闭 |
 
+### 8.1 P0/P1 实施记录（2026-12-19）
+
+#### 8.1.1 阶段状态
+
+| 阶段 | 状态 | 说明 |
+| --- | --- | --- |
+| P0 契约与类型 | ✅ 已完成 | 类型全部为可选字段；`lib/run.ts` 为纯函数；未改动服务端 |
+| P1 折叠卡 L1/L2 | ✅ 已完成（代码层） | 默认折叠、展开详情、动作入口已接；未接 `executions`，未展示 token |
+| P2 实时与 token | ⬜ 下一步 | 依赖服务端节流广播与 `usage/progress/stats` 扩展 |
+| P3 父子归组与汇总 | ⬜ 下一步 | 依赖服务端持久化 `parentRunId/dispatchId` |
+
+#### 8.1.2 实际改动文件
+
+| 文件 | 类型 | 实际改动 |
+| --- | --- | --- |
+| [types.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/types.ts) | 改 | 新增 `RunUsage / RunProgress / RunStats / DispatchMeta`；`Message` 增加 `parentRunId / dispatchId / dispatch / agentId / progress / stats`；`Execution` 增加 `agentId / parentRunId / progress / stats`；`Message/Execution` 的 `usage` 统一为 `RunUsage` |
+| [run.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/run.ts) | 新增 | `isSubAgentRun()`：`channel === "collab"` + `kind` 为 `run/result` + `dispatchedBy`；`subAgentTitle()` 清洗标题；`subAgentStatus()` 状态映射；`subAgentProvenance()` 派发来源 |
+| [SubAgentCard.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/cards/SubAgentCard.tsx) | 新增 | L1 单行折叠（头像、`Agent：任务`、状态、耗时、chevron）；L2 展开（派发来源、原任务、步骤、活动、文件、工具、停止/续跑/回滚/看改动/看完整进程）；不订阅 `executions`、不展示 token |
+| [MessageItem.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/MessageItem.tsx) | 改 | 在子 Agent 消息层分流到 `SubAgentCard`；主 Agent 的运行/结果卡仍走原 `RunCard/ResultCard` |
+| [index.css](file:///workspace/Arrow-7jligo0f/web/src/index.css) | 改 | 新增 `.subagent-*` 样式；复用深浅色令牌；窄屏隐藏耗时；支持 `prefers-reduced-motion` |
+| [format.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/format.ts) | 改 | `usageLabel()` 改为接受 `RunUsage`，兼容 `null`，避免与 `used/size` 旧结构冲突 |
+| `app/server.mjs` 等服务端文件 | 未改 | 本阶段无服务端改动 |
+
+#### 8.1.3 构建与类型检查结果
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| 依赖安装 | `cd web && npm install --no-audit --no-fund` | 通过，安装 85 个包；`node_modules` 未入库 |
+| 类型检查 | `cd web && npx tsc --noEmit` | 本次新增/修改文件无错误；仍有 2 个**未改动基线文件**的错误：[WorktreesGcSection.tsx L73](file:///workspace/Arrow-7jligo0f/web/src/components/WorktreesGcSection.tsx#L73) 读取了 `WorktreeActionResult` 未声明的 `note` |
+| 生产构建 | `cd web && npm run build` | **通过**，89 modules；CSS 82.41 kB、JS 415.98 kB；产物输出 `app/public` |
+| 补丁检查 | `git diff --check` | 通过，无空白错误 |
+
+> 说明：`WorktreesGcSection` 的类型错误在本次改动前就存在，与 P0/P1 无关；为保持提交范围未顺手修改。如果要求 `tsc` 全绿，需要单独在 `WorktreeActionResult` 上补 `note?: string`。
+
+#### 8.1.4 P0/P1 行为说明
+
+- 识别条件只用 `dispatchedBy`：不依赖 `parentRunId/dispatchId`，旧服务端也能工作。
+- 折叠卡默认收起；展开/收起只改本地状态，不请求接口。
+- 展开内容全部来自消息快照：`prompt`、`lines`、`tools`、`activities`、`files`、`diff`。
+- 运行中可停止；停止/中断/超时/没动手可续跑；结果可看改动、撤销、回到这一步之前、看完整进程。
+- `run → result` 保持同一 `message.id`，卡片不会重挂载；展开状态按组件实例保留。
+- 现有 `RunCard / ResultCard` 未修改；主 Agent 的运行卡、结果卡、问答卡、上传卡行为不变。
+- **未接** `executions`、实时进度、token 与成本；这些留到 P2。
+
+#### 8.1.5 下一步 P2/P3 计划
+
+| 阶段 | 服务端 | 前端 |
+| --- | --- | --- |
+| **P2 实时与 token** | `onText/onThought/onUsage` 按 300~500ms 节流广播；`executions` 提供精简投影（`outputTail/thoughtTail/activities` 截断）；`usage` 扩展 `input/output/total`；补 `progress/stats` | `ChatView` 只订阅一次 `executions` 并构建 Map；`React.memo` 子卡；新增 `TokenMeter/RunTimeline`；`SubAgentCard` 接收 `execution` 显示实时步骤；缺失值统一“未上报”；抽 `formatTokens/formatCost` |
+| **P3 父子归组与汇总** | 在子运行卡/结果卡/权限卡持久化 `parentRunId/dispatchId`；父卡写 `dispatch` 元数据；可选补 `GET /runs/:runId` | 新增 `buildRunItems()`；按 `parentRunId → dispatchId → dispatchedBy` 优先级归组；父卡显示子任务数与状态汇总；处理孤儿卡、多级派发；旧服务端自动回退平铺 |
+
+P2 验收：运行中的子卡能看到步骤/输出变化，上下文百分比正确；有真实 token 才显示，没有显示“未上报”；帧更新不导致明显掉帧。
+P3 验收：主卡下挂 N 张子卡；父卡能汇总“2 完成 / 1 运行中”；消息窗口截断时子卡仍可独立阅读；旧数据不报错。
+
 ---
 
 ## 9. 风险与应对
+
+### 9.1 P0/P1 实施后遗留风险
+
+| 遗留风险 | 现状 | 影响 | 下一步 |
+| --- | --- | --- | --- |
+| **归组依赖 `dispatchedBy`** | 第一版只按名字识别子卡，不建父子树 | 同名派发、多级派发、历史消息截断时无法准确归组；父卡不能汇总子任务 | P3 落库 `parentRunId/dispatchId` 后改为精确归组 |
+| **远端直派误折叠** | 服务端对远端 Agent 直派也会写 `dispatchedBy: "我"` | 原本是用户直接派的活，也会显示成“我 → 远端 Agent”的折叠卡，语义上略有偏差 | P3 结合 `parentRunId/dispatchId` 或 `dispatch.kind` 区分“子任务”和“直派” |
+| **无实时进度与 token** | P1 不订阅 `executions`，不展示 token | 运行中只能看到消息里已有的步骤，看不到连续输出、耗时变化与 token 消耗 | P2 接服务端节流广播与 `usage/progress/stats` |
+| **消息窗口截断** | 首屏只有最近 80 条消息 | 父卡不在窗口时，子卡只能独立展示，派发链不完整；详情可能缺原任务 | P3 孤儿卡平铺 + P4 单轮详情接口/翻页兜底 |
+| **未做视觉走查** | 目前只完成 `tsc` 与 `vite build` | 折叠/展开动画、暗色、窄屏、Rail 拖宽后的实际观感未验证 | 用演示 Agent 触发一次 `<dispatch>`，在深浅色与窄屏下逐项走查 10.1 |
+| **基线类型错误** | `WorktreesGcSection.tsx` 的 `note` 字段未声明 | `tsc --noEmit` 不能完全返回 0，影响“全绿”判断 | 单独小修：给 `WorktreeActionResult` 补 `note?: string` |
+
+### 9.2 方案全量风险与应对
 
 | 风险 | 影响 | 应对 |
 | --- | --- | --- |
@@ -980,14 +1048,16 @@ postMessage(project, {
 
 ### 10.1 折叠卡
 
-- [ ] 主 Agent 派发 2 条子任务后，协作群出现 2 张折叠卡，默认收起。
-- [ ] 折叠行显示 Agent 名、任务、状态、耗时/上下文；不换行、不溢出。
-- [ ] 点击/Enter 展开，再点收起；滚动位置不跳。
-- [ ] 展开显示原任务、步骤、工具、文件、token、动作。
-- [ ] 运行中停止成功，状态变为“已停止”；失败有 toast，不乐观更新。
-- [ ] 中断/超时/没动手可续跑；完成后可看改动。
+> P1 已完成代码实施；`[x]` 表示代码层已具备，真实派发链路与视觉走查仍待补。
+
+- [x] 主 Agent 派发后，子任务消息显示为折叠卡，默认收起。
+- [x] 折叠行显示 Agent 名、任务、状态、耗时；不显示 token（留 P2）。
+- [x] 点击/Enter 展开，再点收起。
+- [x] 展开显示原任务、步骤、工具、文件、动作；token/实时进度留 P2。
+- [x] 运行中停止、异常续跑、完成后看改动/撤销/回滚/看完整进程入口已接。
+- [ ] 用演示 Agent 真实派发两条子任务，验证停止与续跑的完整链路。
 - [ ] SSE 断开显示“重连中”；恢复后数据补齐。
-- [ ] 历史窗口截断时子卡仍可读，不白屏。
+- [ ] 历史窗口截断时子卡仍可独立阅读，不白屏。
 - [ ] 暗色/亮色、窄屏、Rail 宽度变化下布局正常。
 
 ### 10.2 自动配置
@@ -1012,8 +1082,8 @@ postMessage(project, {
 
 ### 10.4 构建与回归
 
-- [ ] `npm --prefix web run build` 通过，产物输出 `app/public`。
-- [ ] `npx tsc --noEmit`（若项目脚本未包含）通过。
+- [x] `npm --prefix web run build` 通过，产物输出 `app/public`。
+- [ ] `npx tsc --noEmit` 完全通过（当前仅剩 `WorktreesGcSection` 基线错误）。
 - [ ] 现有运行卡、结果卡、问答卡、上传卡、AgentProcessModal、UsageModal、ParallelModal、DiffPanel 无行为回退。
 - [ ] `npm test`（服务端回归）不受前端改动影响。
 
@@ -1142,7 +1212,8 @@ items.map((item) =>
 
 ## 总结
 
-- **先做 P1/P2**：折叠卡与实时详情是用户感知最强的部分，且可以在 `dispatchedBy` + `executions` 上先跑起来。
-- **P0/P3 的协议字段是分水岭**：要让“主卡挂子卡、汇总 token、准确进度”稳定，必须让服务端把 `parentRunId/dispatchId/usage/progress` 落库并节流广播；否则前端只能做“看起来像”的过渡版。
+- **P0/P1 已落地**：契约类型、`lib/run.ts`、`SubAgentCard`、`MessageItem` 分流与样式已完成；构建通过，类型检查只剩基线错误；未改服务端。
+- **P2 是下一道体验分水岭**：要让子卡实时跳步骤、显示上下文与 token，必须让服务端节流广播并补齐 `usage/progress/stats`；否则当前只能看消息快照。
+- **P3 的协议字段决定归组质量**：要让“主卡挂子卡、汇总子任务、准确处理孤儿”，必须让服务端把 `parentRunId/dispatchId/dispatch` 落库；在此之前保留 `dispatchedBy` 平铺作为回退。
 - **自动配置坚持“建议 + 用户确认”**，先规则后模型，复用现有 `attachAssistant`，不要新造写入口。
 - **仓库对接先统一仓库源**，再谈连接与推送；在 `workspace` 与 `repo/` 双仓库问题解决前，前端应明确提示而不是假装已打通。
