@@ -348,6 +348,22 @@ try {
   });
   check("派活请求被接受", dispatched.status < 400, `${dispatched.status} ${JSON.stringify(dispatched.body).slice(0, 140)}`);
 
+  // v10 数据模型：运行卡必须带 runId/rootRunId/status，刷新后仍能定位这次运行。
+  let runCard = null;
+  for (let i = 0; i < 40; i += 1) {
+    const state = await call("/api/state");
+    const p = state.body.projects.find((item) => item.id === projectId);
+    runCard = (p?.messages ?? []).filter((m) => m.kind === "run" && m.author === "测试助手").at(-1) ?? null;
+    if (runCard?.status === "working") break;
+    runCard = null;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  check(
+    "运行卡带 runId 与根关系",
+    Boolean(runCard?.runId) && runCard.status === "working" && runCard.rootRunId === runCard.runId,
+    JSON.stringify(runCard ?? null).slice(0, 200),
+  );
+
   let held = null;
   for (let i = 0; i < 40; i += 1) {
     const leaseList = await call("/api/leases");

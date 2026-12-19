@@ -209,5 +209,49 @@ function run(author, at, usage, extra = {}) {
   check("报告：结果缺省也不炸", typeof formatUsageReport(undefined) === "string");
 }
 
+// 9. v2 口径：token 来自供应商，上下文只展示，不参与成本
+{
+  const v2run = (author, at, usage, extra = {}) => ({
+    id: `v2_${Math.random().toString(36).slice(2, 8)}`,
+    kind: "run",
+    role: "assistant",
+    author,
+    at,
+    usage: { schema: 2, ...usage },
+    ...extra,
+  });
+  const price = { "gpt-5": { input: 10, output: 30, cached: 2 }, default: { input: 10, output: 30, cached: 2 } };
+  const project = {
+    id: "p_v2",
+    name: "V2 项目",
+    messages: [
+      v2run("Codex", t(10), {
+        context: { used: 5000, size: 200000 },
+        tokens: { input: 1000, cached: 200, output: 300, total: 1300 },
+      }, { model: "gpt-5" }),
+      v2run("Codex", t(10, 11), {
+        context: { used: 7000, size: 200000 },
+        tokens: { input: 2000, output: 500, total: 2500 },
+      }, { model: "gpt-5" }),
+    ],
+  };
+  const r = aggregateUsage([project], { price });
+  eq("v2：上下文按 used/size 累加", [r.total.used, r.total.size], [12000, 400000]);
+  eq("v2：token 分项累加", r.total.tokens, { input: 3000, output: 800, cached: 200, reasoning: 0, total: 3800 });
+  // 第一轮：(1000-200)*10 + 200*2 + 300*30 = 17,400；第二轮：2000*10 + 500*30 = 35,000
+  eq("v2：成本按 token 分项算，缓存不重复计费", r.total.cost, 0.0524);
+  eq("v2：按 Agent 也带 token", r.byAgent[0].tokens.total, 3800);
+  eq("v2：价目来源 custom", r.price.source, "custom");
+
+  // 只有上下文、没有 token：成本无法估算，但上下文照常展示。
+  const unknown = v2run("OnlyContext", t(11), { context: { used: 100, size: 1000 } });
+  const missing = aggregateUsage([{ id: "p_unknown", messages: [unknown] }], { price: { default: 10 } });
+  eq("v2：没 token 时不补 0", missing.total.tokens, undefined);
+  eq("v2：没 token 成本为 null", missing.total.cost, null);
+  eq("v2：没 token 计数", missing.covered.tokensUnknown, 1);
+  eq("v2：没 token 计入 unpriced", missing.covered.unpriced, 1);
+  eq("v2：上下文仍然展示", missing.total.used, 100);
+}
+
 console.log(failed ? `\n${failed} 项没通过` : "\n全部通过");
 process.exit(failed ? 1 : 0);

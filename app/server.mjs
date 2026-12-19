@@ -33,6 +33,8 @@ import {
 } from "./lib/git.mjs";
 import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
 import { createWorktreeService } from "./lib/worktrees.mjs";
+import { runLink } from "./lib/run-events.mjs";
+import { migrateToV10 } from "./lib/schema.mjs";
 
 // 工作区租约：同一目录同一时间只让一个任务写。运行中的任务重启后本来就会中断，
 // 所以只放内存，不落盘，避免留下永远释放不了的幽灵锁。
@@ -231,7 +233,7 @@ function mentionUnread(project, name) {
 function seed() {
   const me = { id: "u_me", name: "我", color: "#1c1c20" };
   return {
-    version: 9,
+    version: 10,
     accounts: [],
     agents: [],
     llm: { model: DEFAULT_MODEL },
@@ -243,6 +245,8 @@ function seed() {
     net: { code: pairCode(), machine: MACHINE, at: Date.now() },
     people: [{ ...me, at: Date.now(), machine: MACHINE }],
     acpSessions: {},
+    runEvents: {},
+    runIndex: {},
     projects: [],
   };
 }
@@ -370,7 +374,11 @@ function migrateDb(raw) {
       }
       raw.version = 9;
     }
-    if (raw.version === 9) return raw;
+    if (raw.version === 9) {
+      // v10：补齐运行/派活/事件/自动配置/仓库字段；只加默认值，不改已有行为。
+      migrateToV10(raw);
+    }
+    if (raw.version === 10) return raw;
   } catch {
     return null;
   }
@@ -1064,6 +1072,8 @@ function dispatchAgentMentions(project, message) {
     (m) => m.name !== message.author && !chain.includes(m.name),
   );
   if (!mentions.length) return;
+  const dispatchId = uid("dp");
+  message.childDispatchId = dispatchId;
   const seen = new Set();
   for (const target of mentions) {
     if (seen.has(target.id)) continue;
@@ -1071,6 +1081,9 @@ function dispatchAgentMentions(project, message) {
     scheduleRealReply(project.id, String(message.text ?? ""), target, {
       viaMention: true,
       dispatchedBy: message.author,
+      parentRunId: message.id,
+      rootRunId: message.rootRunId ?? message.runId ?? message.id,
+      dispatchId,
       handoffDepth: depth + 1,
       handoffChain: [...chain, message.author],
     });
@@ -1232,6 +1245,19 @@ function capMessage(message) {
 
 function postMessage(project, message) {
   const full = capMessage({ id: uid("m"), at: now(), ...message });
+  // 运行身份：runId 与消息 id 一致；顶层运行把自己当根，子任务由调度方带 parentRunId。
+  if (full.kind === "run") {
+    full.runId = full.runId ?? full.id;
+    full.startedAt = full.startedAt ?? full.at;
+    full.status = full.status ?? "working";
+    if (full.parentRunId && !full.rootRunId) full.rootRunId = full.parentRunId;
+    if (!full.parentRunId) full.rootRunId = full.rootRunId ?? full.runId;
+    if (full.parentRunId && !full.dispatchId) full.dispatchId = `dp_${full.parentRunId}`;
+  } else if (full.kind === "result") {
+    full.runId = full.runId ?? full.id;
+    full.endedAt = full.endedAt ?? full.at;
+    full.status = full.status ?? "done";
+  }
   if (full.role === "assistant") delete project.typing;
   project.messages.push(full);
   if (project.messages.length > 400) project.messages.splice(0, project.messages.length - 400);
@@ -1494,11 +1520,14 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
         prompt: String(userText).slice(0, 4000),
         lines: ["接收任务", "调用助手", "等待回话"], stopped: false,
         instanceId,
+        model: pickedModel,
+        transport: "acp",
         sessionKey: sessionKeyFor(instanceId, workspaceDir, sessionScope),
         worktree: workspaceDir,
         agentId: assistant.id,
         dispatchedBy: options.dispatchedBy ?? null,
         viaMention: Boolean(options.viaMention),
+        ...runLink(options),
       });
 
       executions.set(run.id, {
@@ -1768,6 +1797,10 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       if (ledger.transcript.length > 40) ledger.transcript.splice(0, ledger.transcript.length - 40);
 
       if (!target || target.stopped || stopReason === "cancelled") {
+        if (target) {
+          target.status = stopReason === "cancelled" ? "failed" : "stopped";
+          target.endedAt = now();
+        }
         const stoppedEx = executions.get(run.id);
         if (stoppedEx) {
           stoppedEx.status = "stopped";
@@ -1800,6 +1833,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
       const plan = options.expectDispatch ? extractDispatch(text) : null;
       Object.assign(target, {
         kind: "result",
+        status: "done",
+        endedAt: now(),
         title: `${assistant.name}处理完了`,
         minutes: "刚刚",
         text: plan
@@ -1856,6 +1891,9 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
           deliveries.push({ to, task: item.task });
         }
         if (deliveries.length) {
+          // 一次派活一个组 id：子任务都挂到同一个 dispatchId 下，父结果卡留 childDispatchId 便于回查。
+          const childDispatchId = uid("dp");
+          target.childDispatchId = childDispatchId;
           postMessage(after, {
             channel: "collab",
             author: "Arrow",
@@ -1870,6 +1908,8 @@ function scheduleRealReply(projectId, userText, assistant, options = {}) {
             scheduleRealReply(after.id, delivery.task, delivery.to, {
               dispatchedBy: assistant.name,
               parentRunId: run.id,
+              rootRunId: target.rootRunId ?? run.id,
+              dispatchId: childDispatchId,
             });
           }
         } else {
@@ -1975,10 +2015,11 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     channel: "collab", author: assistant.name, role: "assistant", kind: "run",
     title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
     lines: ["接收任务", "启动 Codex", "等待回话"], stopped: false,
-    instanceId: "codex", sessionKey, worktree: workspaceDir, model,
+    instanceId: "codex", transport: "codex", sessionKey, worktree: workspaceDir, model,
     // 存下原话：中断后靠它把同一件事接着做，而不是让用户重打一遍。
     prompt: String(userText).slice(0, 4000),
     agentId: assistant.id,
+    ...runLink(options),
   });
   executions.set(run.id, {
     runId: run.id, projectId, projectName: project.name, agentName: assistant.name,
@@ -2039,6 +2080,8 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
       return;
     }
     if (target.stopped) {
+      target.status = "stopped";
+      target.endedAt = now();
       if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
       save();
       broadcast();
@@ -2091,6 +2134,8 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     }
 
     if (failed && !spoke) {
+      target.status = "failed";
+      target.endedAt = now();
       if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
       postMessage(live, {
         channel: "collab", author: "Arrow", role: "system", kind: "text",
@@ -2103,6 +2148,8 @@ function scheduleCodexReply(projectId, userText, assistant, options = {}) {
     }
     Object.assign(target, {
       kind: "result",
+      status: timedOut ? "failed" : looksLikePlan ? "incomplete" : "done",
+      endedAt: now(),
       title: timedOut
         ? `${assistant.name}这次没跑完（超时）`
         : looksLikePlan
@@ -2480,7 +2527,9 @@ function scheduleCustomReply(projectId, userText, assistant, options = {}) {
     channel: "collab", author: assistant.name, role: "assistant", kind: "run",
     title: `让${assistant.name}处理：${String(userText).slice(0, 20)}`,
     lines: ["接收任务", "调用 API", "等待回话"], stopped: false,
-    instanceId: assistant.instanceId, sessionKey, worktree: workspaceDir, model,
+    instanceId: assistant.instanceId, transport: "custom", sessionKey, worktree: workspaceDir, model,
+    agentId: assistant.id,
+    ...runLink(options),
   });
   executions.set(run.id, {
     runId: run.id, projectId, projectName: project.name, agentName: assistant.name,
@@ -2547,12 +2596,16 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
   customRuns.delete(runId);
   if (!live || !target) return;
   if (target.stopped) {
+    target.status = "stopped";
+    target.endedAt = now();
     if (ex) { ex.status = "stopped"; ex.step = "已停止"; ex.updatedAt = now(); }
     save();
     broadcast();
     return;
   }
   if (error) {
+    target.status = "failed";
+    target.endedAt = now();
     if (ex) { ex.status = "stopped"; ex.step = "没跑完"; ex.updatedAt = now(); }
     postMessage(live, {
       channel: "collab", author: "Arrow", role: "system", kind: "text",
@@ -2564,6 +2617,8 @@ function finishCustomRun(projectId, runId, assistant, sessionKey, userText, text
   }
   Object.assign(target, {
     kind: "result",
+    status: "done",
+    endedAt: now(),
     title: `${assistant.name}处理完了`,
     minutes: "刚刚",
     text: text || "这一步做完了。",
@@ -5741,6 +5796,11 @@ const server = NodeHttp.createServer(async (req, res) => {
         flow: "new",
         tasks: [],
         files: [],
+        // 阶段 0 数据模型：先留好派活/自动配置/仓库字段，行为仍由现有逻辑决定。
+        dispatches: [],
+        agentBlueprint: null,
+        blueprintHistory: [],
+        repo: { mode: "none", provider: "generic", url: "", baseBranch: "main", branchPrefix: "arrow/", dir: "repo", credentialRef: "", sync: "manual", intervalSec: 300, pr: { enabled: false, provider: "gh" } },
         messages: [
           {
             id: uid("m"), channel: "team", author: "Arrow", role: "system", kind: "text", at: now(),
@@ -7328,6 +7388,9 @@ const remoteHub = mountRemoteAgents(server, {
         text: entry.text || String(message.summary ?? "（没有回话）"),
         viaRemote: true,
         dispatchedBy: entry.dispatchedBy ?? null,
+        parentRunId: entry.parentRunId ?? null,
+        rootRunId: entry.rootRunId ?? null,
+        dispatchId: entry.dispatchId ?? null,
         handoffDepth: entry.handoffDepth ?? 0,
         handoffChain: entry.handoffChain ?? [],
       });
@@ -7449,6 +7512,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
   setTyping(project, assistant.name);
   const taskId = uid("rt");
   const lastHuman = [...(project.messages ?? [])].reverse().find((m) => m.role === "human");
+  const link = runLink(options);
   remoteTasks.set(taskId, {
     projectId,
     channel,
@@ -7456,6 +7520,7 @@ function scheduleRemoteReply(projectId, userText, assistant, options = {}) {
     agentId: assistant.remoteId,
     dispatchedBy: options.dispatchedBy ?? lastHuman?.author ?? "我",
     ...handoffMeta(options),
+    ...link,
   });
   const sent = remoteHub.assign(assistant.remoteId, {
     taskId,

@@ -2,18 +2,28 @@
 //
 // 数据来源（形状见 server.mjs）：
 //   project = { id, name, messages: [...], usage?: { used, size, at, turns } }
-//   message = { author, at, kind, model?, usage?: { used, size, cost?, at } }
+//   message = { author, at, kind, model?, usage?: LegacyUsage | UsageV2 }
+//   LegacyUsage = { used, size, cost?, at }
+//   UsageV2 = { schema: 2, context: { used, size }, tokens: { input, output, cached, reasoning, total, source }, cost? }
 // 只统计消息上的 usage。project.usage.turns 是历史累加值，可能缺，不拿来算。
 //
 // 口径说明（重要）：
 //   - used / size 是 Agent 上报的「上下文占用 / 上下文窗口」，不是账单上的计费 token。
-//     这里把 used 当作这一轮消耗的 token 数来估成本，只能当数量级参考。
-//   - 价目表只有一个综合单价（不区分输入/输出/缓存），单位「元 / 百万 token」。
+//     旧数据（没有 tokens）继续按 used 估成本，并在报告里标明；新数据只按 tokens 估成本。
+//   - 价目表支持综合单价（数字）和分项单价（{ input, output, cached }），单位「元 / 百万 token」。
 //   - Agent 自己上报的 usage.cost 可能是美元等其他币种（ACP 是 { amount, currency }），
 //     这里不混进估算，只按价目表算。
 
+import {
+  normalizePriceTable as normalizeV2Price,
+  priceFor as priceForV2,
+  costOfTokens,
+  tokensTotal,
+  usageFromMessage,
+} from "./lib/usage-ledger.mjs";
+
 /** 成本说明，结果和报告里都会带上，提醒这是估算。 */
-export const COST_NOTE = "成本为按价目表估算的参考值（元），不是账单金额；token 数取自 Agent 上报的上下文占用。";
+export const COST_NOTE = "成本为按价目表估算的参考值（元），不是账单金额；新数据按供应商 token 估算，旧数据按上下文占用估算。";
 
 /**
  * 默认价目表：元 / 百万 token，综合单价，粗略估算用（不是官方报价）。
@@ -92,6 +102,13 @@ function addTo(bucket, row) {
   bucket.turns += 1;
   bucket.used += row.used;
   bucket.size += row.size;
+  // 只有 v2 数据才带 tokens；旧数据不凭空补 0，避免看起来像「上报了但为 0」。
+  if (row.tokens) {
+    bucket.tokens ??= { input: 0, output: 0, cached: 0, reasoning: 0, total: 0 };
+    for (const key of ["input", "output", "cached", "reasoning", "total"]) {
+      bucket.tokens[key] += num(row.tokens[key]) ?? 0;
+    }
+  }
   // 只要有一条能估价就开始累加；一条都估不了时保持 null，不假装是 0 元。
   if (row.cost !== null) bucket.cost = (bucket.cost ?? 0) + row.cost;
 }
@@ -117,7 +134,11 @@ export function aggregateUsage(projects, options = {}) {
   const from = toMs(options?.from);
   const to = toMs(options?.to);
   const usingDefault = options?.price === undefined;
-  const table = normalizePrice(usingDefault ? DEFAULT_PRICE : options.price);
+  const rawPrice = usingDefault ? DEFAULT_PRICE : options.price;
+  const table = normalizePrice(rawPrice);
+  // v2 价目支持 { input, output, cached }，和旧的一维表共用同一份配置。
+  const v2Table = normalizeV2Price(rawPrice);
+  const hasAnyPrice = Boolean(table || v2Table);
 
   const total = emptyBucket();
   const covered = {
@@ -127,12 +148,32 @@ export function aggregateUsage(projects, options = {}) {
     noTime: 0, // 没有时间戳的：设了 from/to 时被排除，没设时计入总数但不进 byDay
     noModel: 0, // 带 usage 但没标模型名的（成本按 default 估）
     unpriced: 0, // 带 usage 但找不到任何单价、没算进成本的
+    tokensUnknown: 0, // v2 数据但供应商没上报 token 的
   };
   const projectMap = new Map();
   const agentMap = new Map();
   const modelMap = new Map();
   const dayMap = new Map();
   const unknownModels = new Set();
+
+  // 一条 row 同时进总计和四个分组，避免 v2 / legacy 两条分支各写一遍。
+  const recordRow = (row, meta) => {
+    covered.withUsage += 1;
+    addTo(total, row);
+    if (!projectMap.has(meta.projectId)) projectMap.set(meta.projectId, { projectId: meta.projectId, projectName: meta.projectName, ...emptyBucket() });
+    addTo(projectMap.get(meta.projectId), row);
+    if (!agentMap.has(meta.agentName)) agentMap.set(meta.agentName, { agentName: meta.agentName, ...emptyBucket() });
+    addTo(agentMap.get(meta.agentName), row);
+    // 按模型分一次：用户要能回答「钱花在哪个模型上」，没标模型的单独一档。
+    const modelName = meta.model || "未标注模型";
+    if (!modelMap.has(modelName)) modelMap.set(modelName, { model: modelName, ...emptyBucket() });
+    addTo(modelMap.get(modelName), row);
+    if (meta.at !== null) {
+      const day = dayOf(meta.at);
+      if (!dayMap.has(day)) dayMap.set(day, { day, ...emptyBucket() });
+      addTo(dayMap.get(day), row);
+    }
+  };
 
   for (const project of Array.isArray(projects) ? projects : []) {
     if (!project || typeof project !== "object") continue;
@@ -158,13 +199,50 @@ export function aggregateUsage(projects, options = {}) {
         continue;
       }
 
+      const agentName = String(message.author ?? "").trim() || UNKNOWN_AGENT;
+      const rawModel = typeof message.model === "string" ? message.model : typeof usage.model === "string" ? usage.model : "";
+      const model = rawModel.trim();
+      if (!model) covered.noModel += 1;
+
+      // v2：供应商 token 才是计费口径；上下文只作为 used/size 展示，不参与成本。
+      const parsed = usageFromMessage(message);
+      if (parsed.v2) {
+        const v2 = parsed.usage;
+        const used = num(v2?.context?.used);
+        const size = num(v2?.context?.size);
+        const totalTokens = tokensTotal(v2);
+        if (used === null && size === null && totalTokens === null) covered.missingNumbers += 1;
+
+        const { rate, known } = priceForV2(model, v2Table, { useFamily: usingDefault });
+        if (model && !known && v2Table) unknownModels.add(model);
+        const cost = costOfTokens(v2, rate);
+        if (cost === null) covered.unpriced += 1;
+        if (!v2?.tokens || v2.tokens.source === "unknown") covered.tokensUnknown += 1;
+
+        const tokenRow = v2?.tokens && v2.tokens.source !== "unknown"
+          ? {
+              input: num(v2.tokens.input) ?? 0,
+              output: num(v2.tokens.output) ?? 0,
+              cached: num(v2.tokens.cached) ?? 0,
+              reasoning: num(v2.tokens.reasoning) ?? 0,
+              total: totalTokens ?? 0,
+            }
+          : null;
+        const row = {
+          used: used ?? 0,
+          size: size ?? 0,
+          cost,
+          ...(tokenRow ? { tokens: tokenRow } : {}),
+        };
+        recordRow(row, { projectId, projectName, agentName, model, at });
+        continue;
+      }
+
+      // legacy：没有 tokens 的旧数据，继续按上下文占用估成本，并在覆盖率里标出来。
       const used = num(usage.used);
       const size = num(usage.size);
       if (used === null || size === null) covered.missingNumbers += 1;
 
-      const rawModel = typeof message.model === "string" ? message.model : typeof usage.model === "string" ? usage.model : "";
-      const model = rawModel.trim();
-      if (!model) covered.noModel += 1;
       const { rate, known } = rateFor(model, table, usingDefault);
       if (model && !known && table) unknownModels.add(model);
       if (rate === null) covered.unpriced += 1;
@@ -174,32 +252,13 @@ export function aggregateUsage(projects, options = {}) {
         size: size ?? 0,
         cost: rate === null ? null : ((used ?? 0) / MILLION) * rate,
       };
-      covered.withUsage += 1;
-      addTo(total, row);
-
-      if (!projectMap.has(projectId)) projectMap.set(projectId, { projectId, projectName, ...emptyBucket() });
-      addTo(projectMap.get(projectId), row);
-
-      const agentName = String(message.author ?? "").trim() || UNKNOWN_AGENT;
-      if (!agentMap.has(agentName)) agentMap.set(agentName, { agentName, ...emptyBucket() });
-      addTo(agentMap.get(agentName), row);
-
-      // 按模型分一次：用户要能回答「钱花在哪个模型上」，没标模型的单独一档。
-      const modelName = model || "未标注模型";
-      if (!modelMap.has(modelName)) modelMap.set(modelName, { model: modelName, ...emptyBucket() });
-      addTo(modelMap.get(modelName), row);
-
-      if (at !== null) {
-        const day = dayOf(at);
-        if (!dayMap.has(day)) dayMap.set(day, { day, ...emptyBucket() });
-        addTo(dayMap.get(day), row);
-      }
+      recordRow(row, { projectId, projectName, agentName, model, at });
     }
   }
 
   // 有价目但一条数据都没有：花费确实是 0；没有价目才是「无法估算」的 null。
   const totalOut = finishBucket(total);
-  if (totalOut.turns === 0 && table) totalOut.cost = 0;
+  if (totalOut.turns === 0 && hasAnyPrice) totalOut.cost = 0;
 
   return {
     total: totalOut,
@@ -210,7 +269,7 @@ export function aggregateUsage(projects, options = {}) {
     covered,
     unknownModels: [...unknownModels].sort(),
     range: { from, to },
-    price: { source: table ? (usingDefault ? "default" : "custom") : "none", unit: "元/百万token" },
+    price: { source: hasAnyPrice ? (usingDefault ? "default" : "custom") : "none", unit: "元/百万token" },
     estimated: true,
     note: COST_NOTE,
   };
@@ -251,11 +310,15 @@ export function formatUsageReport(result) {
 
   lines.push("【用量与成本统计】（成本为估算）");
   lines.push(`范围：${rangeText}`);
-  lines.push(`总览：${total.turns} 轮，已用 ${fmtInt(total.used)} token，上下文窗口合计 ${fmtInt(total.size)}，成本 ${fmtCost(total.cost)}`);
+  lines.push(`总览：${total.turns} 轮，上下文占用 ${fmtInt(total.used)} / 窗口合计 ${fmtInt(total.size)}，成本 ${fmtCost(total.cost)}`);
+  if (total.tokens) {
+    lines.push(`计费 token：输入 ${fmtInt(total.tokens.input)}，输出 ${fmtInt(total.tokens.output)}，缓存 ${fmtInt(total.tokens.cached)}，总计 ${fmtInt(total.tokens.total)}`);
+  }
   lines.push(
     `覆盖：带用量 ${covered.withUsage ?? 0} 条，运行卡缺用量 ${covered.withoutUsage ?? 0} 条` +
       (covered.missingNumbers ? `，用量数字不全 ${covered.missingNumbers} 条（按 0 计）` : "") +
-      (covered.noTime ? `，无时间戳 ${covered.noTime} 条` : ""),
+      (covered.noTime ? `，无时间戳 ${covered.noTime} 条` : "") +
+      (covered.tokensUnknown ? `，未上报计费 token ${covered.tokensUnknown} 条（只展示上下文）` : ""),
   );
   if (r.price?.source === "none") lines.push("价目：没有价目表，成本不估算");
   else if (r.price?.source === "custom") lines.push("价目：自定义价目表（元/百万 token）");
@@ -269,7 +332,11 @@ export function formatUsageReport(result) {
   const agents = (r.byAgent ?? []).slice(0, 5);
   if (!agents.length) lines.push("  （暂无数据）");
   agents.forEach((agent, index) => {
-    lines.push(`  ${index + 1}. ${agent.agentName}：${agent.turns} 轮，${fmtInt(agent.used)} token，${fmtCost(agent.cost)}`);
+    lines.push(
+      `  ${index + 1}. ${agent.agentName}：${agent.turns} 轮，上下文 ${fmtInt(agent.used)}，` +
+        (agent.tokens ? `token ${fmtInt(agent.tokens.total)}，` : "") +
+        `${fmtCost(agent.cost)}`,
+    );
   });
 
   lines.push("");
@@ -277,7 +344,11 @@ export function formatUsageReport(result) {
   const models = (r.byModel ?? []).slice(0, 5);
   if (!models.length) lines.push("  （暂无数据）");
   models.forEach((model, index) => {
-    lines.push(`  ${index + 1}. ${model.model}：${model.turns} 轮，${fmtInt(model.used)} token，${fmtCost(model.cost)}`);
+    lines.push(
+      `  ${index + 1}. ${model.model}：${model.turns} 轮，上下文 ${fmtInt(model.used)}，` +
+        (model.tokens ? `token ${fmtInt(model.tokens.total)}，` : "") +
+        `${fmtCost(model.cost)}`,
+    );
   });
 
   lines.push("");

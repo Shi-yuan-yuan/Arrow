@@ -7,7 +7,10 @@ const ROOT = path.resolve(import.meta.dirname, "..", "..");
 const SUITES = [
   ["diff 解析", "app/tools/diff-parse-test.mjs"],
   ["基础模块（配置 / 身份 / 工作区 git / 租约）", "app/tools/modules-test.mjs"],
+  ["运行事件与运行身份（纯函数）", "app/tools/run-events-test.mjs"],
+  ["用量归一化与成本（纯函数）", "app/tools/usage-ledger-test.mjs"],
   ["用量统计", "app/tools/usage-test.mjs"],
+  ["version:10 迁移", "app/tools/migration-test.mjs"],
   ["工作区探测（占用 / 领先落后 / 合并状态）", "app/tools/worktrees-core-test.mjs"],
   ["F1 工作区看板（只读列表 / 详情 / 卡片字段）", "app/tools/worktrees-f1-test.mjs"],
   ["F2 安全合并（预检 / 冲突 / 合并检查点 / 丢弃）", "app/tools/worktrees-f2-test.mjs"],

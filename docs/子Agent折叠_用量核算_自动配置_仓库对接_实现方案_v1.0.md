@@ -1398,7 +1398,27 @@ node app/tools/api-tests.mjs
 
 ---
 
-**文档结束**。本方案只描述设计与实施路径，未修改任何代码；下一步建议先确认第 15 节的 9 个问题，再按阶段 0 → 1 → 2 顺序落地。
+## 17. 阶段 0 已采用的默认口径（2026-12-19）
+
+用户已确认按路线图顺序推进，第 15 节的待确认项先按以下默认值实施，后续可再调整：
+
+| # | 待确认项 | 阶段 0 默认口径 | 影响 |
+|---|---|---|---|
+| 1 | 「子 Agent」范围 | **全部纳入**：`<dispatch>`、结果 @ 接力、多 @ 并行、人工交接；用 `dispatch.source` 区分 | 消息都带 `parentRunId/rootRunId/dispatchId` |
+| 2 | Token 口径 | **新数据只认供应商 token**；旧数据走 legacy；上下文只展示，不参与成本 | `usage-ledger.mjs` 与 `usage.mjs` v2 分支 |
+| 3 | 自动配置触发点 | **只在用户点按钮时生成**，预览后应用，不自动执行 | 阶段 3 实现；阶段 0 只留 `agentBlueprint` 字段 |
+| 4 | 是否写全局模板 | **默认只写项目内 Agent**，不污染 `db.agents`；后续可加「保存为模板」 | 阶段 3 apply 默认 `createGlobal:false` |
+| 5 | LLM 增强 | **默认关闭**；启用时优先自定义 API；默认不发送资料正文 | 阶段 3；brief 只含元数据 |
+| 6 | 仓库平台与认证 | **优先 GitHub**；认证优先 SSH，其次 PAT；PR 优先 `gh`，缺失时走 provider REST | 阶段 4 |
+| 7 | repo 模式与 worktree | `clone/link` 后**强制每 Agent 一个 worktree**；`mode:"none"` 保持现状 | 阶段 4 |
+| 8 | 事件保留 | **300 个 run / 30 天**；超过阈值转 `run-store` 外置，云端可放 Supabase Storage | 阶段 5；阶段 0 先建 `runEvents` 容器 |
+| 9 | 成本币种 | **分币种显示，不自动折算**；价目表估算为人民币，供应商 cost 保留原币种 | `usage-ledger` 保留 `currency` |
+
+阶段 0 落地范围：数据模型字段、`run-events.mjs`、`usage-ledger.mjs`、`schema.mjs`、`version:10` 迁移、消息上的父子/派活关系、用量 v2 纯函数与回归；**不含**事件采集、接口、UI、自动配置应用、仓库 clone/push。
+
+---
+
+**文档结束**。本方案只描述设计与实施路径；阶段 0 的实施记录见上方第 17 节。
 
 ### 参考来源（T3 Code 公开资料）
 

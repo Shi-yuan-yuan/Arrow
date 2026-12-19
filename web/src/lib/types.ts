@@ -80,6 +80,124 @@ export interface ToolCall {
   [key: string]: unknown;
 }
 
+// 用量 v2：context 是上下文占用，tokens 才是供应商上报的计费 token。
+export interface RunUsage {
+  schema?: number;
+  provider?: string;
+  model?: string;
+  context?: { used?: number | null; size?: number | null; at?: number | null } | null;
+  tokens?: {
+    input?: number | null;
+    output?: number | null;
+    cached?: number | null;
+    reasoning?: number | null;
+    total?: number | null;
+    source?: "provider" | "derived" | "unknown" | string;
+  };
+  cost?: { amount?: number | null; currency?: string; estimated?: boolean; source?: string } | null;
+  legacy?: { used?: number | null; size?: number | null } | null;
+  at?: number | null;
+}
+
+export type RunStatus = "working" | "waiting" | "done" | "stopped" | "failed" | "interrupted" | "incomplete";
+
+export interface RunEvent {
+  seq: number;
+  at: number;
+  type: "run.start" | "status" | "text" | "thought" | "tool" | "command" | "file" | "usage" | "permission" | "artifact" | "run.end";
+  step?: string;
+  name?: string;
+  toolId?: string;
+  status?: string;
+  input?: string;
+  output?: string;
+  text?: string;
+  exitCode?: number;
+  paths?: string[];
+  usage?: RunUsage;
+  truncated?: boolean;
+}
+
+export interface DispatchTask {
+  index: number;
+  agentId?: string;
+  agentName: string;
+  task: string;
+  childRunId?: string | null;
+  status?: RunStatus | string;
+  tokens?: { input?: number; output?: number; total?: number } | null;
+  usageSource?: string;
+}
+
+export interface DispatchSummary {
+  id: string;
+  projectId?: string;
+  rootRunId: string;
+  parentRunId: string;
+  byAgentId?: string;
+  byAgentName?: string;
+  source?: "dispatch_block" | "mention" | "multi_mention" | "manual_handoff" | string;
+  at?: number;
+  status?: string;
+  tasks: DispatchTask[];
+  summary?: {
+    children?: number;
+    done?: number;
+    running?: number;
+    waiting?: number;
+    failed?: number;
+    tokens?: { input?: number; output?: number; total?: number };
+    contextUsed?: number;
+    contextSize?: number;
+    elapsedMs?: number;
+  };
+}
+
+export interface ProjectRepo {
+  mode?: "none" | "local" | "clone" | "link" | string;
+  provider?: string;
+  url?: string;
+  baseBranch?: string;
+  branchPrefix?: string;
+  dir?: string;
+  credentialRef?: string;
+  sync?: "manual" | "interval" | string;
+  intervalSec?: number;
+  lastFetchAt?: number | null;
+  head?: string;
+  remoteHead?: string;
+  ahead?: number;
+  behind?: number;
+  pr?: { enabled?: boolean; provider?: string };
+}
+
+export interface BlueprintAgent {
+  key: string;
+  name: string;
+  role?: string;
+  why?: string;
+  instanceId?: string;
+  model?: string;
+  capability?: string;
+  artifactFolder?: string;
+  primary?: boolean;
+  skills?: string[];
+  confidence?: number;
+  available?: boolean;
+  conflict?: string;
+}
+
+export interface AgentBlueprint {
+  id: string;
+  at?: number;
+  source?: "rule" | "llm" | "hybrid" | string;
+  model?: string;
+  status?: "proposed" | "applied" | "dismissed" | "stale" | string;
+  briefHash?: string;
+  agents?: BlueprintAgent[];
+  config?: Record<string, Array<{ label?: string; detail?: string }>>;
+}
+
 export interface Message {
   id: string;
   channel?: string;
@@ -120,11 +238,23 @@ export interface Message {
   prompt?: string;
   files?: string[];
   minutes?: string;
-  usage?: { used?: number; size?: number };
+  usage?: RunUsage & { used?: number; size?: number };
   reverted?: boolean;
   diff?: { patch?: string; untracked?: string[] };
   truncated?: boolean;
   fullBytes?: number;
+
+  // 运行身份（v10 数据模型）：父子关系、派活组、状态与传输方式
+  runId?: string;
+  rootRunId?: string;
+  parentRunId?: string | null;
+  dispatchId?: string | null;
+  childDispatchId?: string | null;
+  startedAt?: number;
+  endedAt?: number | null;
+  status?: RunStatus | string;
+  transport?: "acp" | "codex" | "custom" | "remote" | "demo" | string;
+  branch?: string;
 
   // 助手信息
   meta?: string;
@@ -215,6 +345,11 @@ export interface Project {
   assetFolders?: string[];
   config?: Record<string, ConfigItem[]>;
   parallel?: boolean;
+  // v10 数据模型：派活组、自动配置方案、仓库对接状态
+  dispatches?: DispatchSummary[];
+  agentBlueprint?: AgentBlueprint | null;
+  blueprintHistory?: AgentBlueprint[];
+  repo?: ProjectRepo;
   flow?: string;
   askBeforeRun?: boolean;
   typing?: TypingState;
@@ -237,6 +372,8 @@ export interface Execution {
   projectId?: string;
   projectName?: string;
   runId?: string;
+  parentRunId?: string | null;
+  dispatchId?: string | null;
   agentName?: string;
   status?: string;
   startedAt?: number;
@@ -245,7 +382,7 @@ export interface Execution {
   output?: string;
   thought?: string;
   tools?: ToolCall[];
-  usage?: { used?: number; size?: number };
+  usage?: RunUsage & { used?: number; size?: number };
   [key: string]: unknown;
 }
 
