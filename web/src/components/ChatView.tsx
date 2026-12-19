@@ -177,10 +177,16 @@ export function ChatView({ project, mode }: { project: Project; mode: Mode }) {
         </div>
         <div className="big">协作群还没有 Agent</div>
         <p>接一位进来，它就会在这里接活。你可以在上面输入 @ 指定谁做，也可以直接说一句交给主 Agent。</p>
-        <button className="btn btn-dark btn-sm" type="button" onClick={() => openOverlay("agents")}>
-          <Icon name="plus" className="size-3.5" />
-          接入 Agent
-        </button>
+        <div className="empty-actions">
+          <button className="btn btn-dark btn-sm" type="button" onClick={() => openOverlay("agentSuggest")}>
+            <Icon name="spark" className="size-3.5" />
+            按项目内容配一位
+          </button>
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => openOverlay("agents")}>
+            <Icon name="plus" className="size-3.5" />
+            接入已有 Agent
+          </button>
+        </div>
       </div>
     );
   })();

@@ -115,6 +115,22 @@ export function AssistantModal({ project, onClose }: { project: Project; onClose
 
   return (
     <Modal title="接入 Agent" onClose={onClose} wide>
+      <div className="agent-suggest-banner">
+        <div>
+          <strong>不知道该接谁？</strong>
+          <span>按项目目标、资料和任务生成候选 Agent，预览后再决定接入。</span>
+        </div>
+        <button
+          className="btn btn-dark btn-sm"
+          type="button"
+          onClick={() => {
+            openOverlay("agentSuggest");
+            onClose();
+          }}
+        >
+          按项目分析
+        </button>
+      </div>
       <p className="modal-note">
         这些是你配置过的 Agent。点「接入」会把这位 Agent 拉进当前项目；模型不对就点「设置」先改。
       </p>

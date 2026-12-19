@@ -39,7 +39,7 @@ interface AppStore {
 
   attachAssistant: (
     projectId: string,
-    agent: { agentId: string; name: string; role?: string; capability?: string; instanceId?: string; color?: string; primary?: boolean },
+    agent: { agentId: string; name: string; role?: string; capability?: string; instanceId?: string; model?: string; color?: string; primary?: boolean },
   ) => Promise<void>;
   removeAssistant: (projectId: string, assistantId: string) => Promise<void>;
   addConfig: (projectId: string, section: string, body: { label: string; detail?: string; command?: string }) => Promise<void>;

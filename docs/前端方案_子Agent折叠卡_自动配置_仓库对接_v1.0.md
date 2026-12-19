@@ -3,7 +3,7 @@
 > 基线：Arrow v1.5.0，前端为 `web/`（React 19 + Zustand 5 + Vite 7 + Tailwind 4 + TypeScript strict）。
 > 范围：本文件同时记录方案与实施状态。P0（契约与类型）与 P1（纯前端折叠卡）已实施；涉及服务端的能力仍统一标为“契约请求”，由服务端角色确认与实现。
 > 参考截图：用户上传的两张图，分别对应「对话流中的折叠派活卡」和「子 Agent 工作详情页」。
-> 实施状态（2026-12-19）：P0 ✅；P1 ✅；P2 ✅（代码层）；P3 ✅（代码层）；P4 ⬜ 下一步。实际改动、验证结果与遗留风险见 8.1、9.1。
+> 实施状态（2026-12-19）：P0 ✅；P1 ✅；P2 ✅（代码层）；P3 ✅（代码层）；P5 ✅（代码层）；P6 ✅（代码层，防御性适配）；P4/P7/P8 ⬜ 下一步。实际改动、验证结果与遗留风险见 8.1、8.2、9.1。
 
 ---
 
@@ -831,6 +831,7 @@ interface UiStore {
 | --- | --- | --- | --- |
 | `GET` | `/api/projects/:id/runs/:runId` | 单轮完整详情（含 prompt、activities、usage、parentRunId） | 从快照消息 + `/process` 兜底；找不到显示空态 |
 | `POST` | `/api/projects/:id/agents/suggest` | 基于项目内容生成 Agent 建议 | 前端启发式 |
+| `POST` | `/api/projects/:id/agents/apply` | 按蓝图幂等应用候选（服务端阶段 3） | 404/405 回退逐条 `POST /assistants` |
 | `GET` | `/api/projects/:id/repo` | 仓库状态 | 隐藏仓库入口或只显示 worktree 状态 |
 | `POST` | `/api/projects/:id/repo/connect` | 关联/克隆 | 按钮置灰“待后端支持” |
 | `GET` | `/api/projects/:id/repo/jobs/:jobId` | 连接进度 | 轮询/不确定进度 |
@@ -951,13 +952,13 @@ postMessage(project, {
 | **P2 实时与 token** ✅ 已完成（代码层） | 前端 `executions`/`runs` 索引 + `TokenMeter/RunEvents`；展开时按 `afterSeq/nextSeq` 增量拉事件；折叠行显示实时步骤、token/上下文；`usage` 区分上下文与真实 token；服务端接口按契约接入 | 服务端已就绪：`GET /runs`、`GET /runs/:runId/events`、字段 `parentRunId/rootRunId/dispatchId/status/usage/tokensTotal/contextUsed/contextSize/childrenCount/nextSeq` | 运行中子卡能显示步骤变化；有 `tokensTotal` 显示 token，只有 `used/size` 时显示“上下文”；无数据显示“未上报”；事件按增量追加不重复 | 关闭事件轮询，回退只读消息快照 |
 | **P3 父子归组与汇总** ✅ 已完成（代码层） | `MessageStream` + `buildRunTree`；按 `parentRunId → rootRunId → dispatchId→/dispatches` 归组；父卡汇总子任务状态/token/上下文；孤儿卡保留主流程；`childrenCount` 提示窗口外子任务 | 服务端字段与 `/dispatches` 接口已就绪；消息仍带 `parentRunId/rootRunId/dispatchId` | 主卡下挂 N 张子卡；父卡汇总“1 运行中 · 1 完成 · tokens 合计 2.7k”；找不到父卡时子卡独立展示；旧数据回退 `dispatchedBy` 平铺 | 关闭树形归组，回退 P1 平铺 |
 | **P4 完整详情与分享** | `RunDetailView/Modal`；标题、派发链、大纲、共享、底部动作条；hash 深链可选 | 单轮详情接口（可选） | 从卡片进入详情；刷新/分享链接能打开同一条；找不到时有空态 | 回退到 L2 展开 |
-| **P5 自动配置（前端规则）** | `AgentAutoSetupModal`；项目信号分析；建议 3~5 条；复用 `attachAssistant`；空/错态 | 无 | 新建项目后可一键分析并接入；只推荐可用执行器；失败逐条提示；不自动接入 | 隐藏入口，保留手动接入 |
-| **P6 自动配置（服务端建议）** | `suggest` 接口接入；缓存/签名/超时降级；编辑后接入；项目 profile 自适应展示 | `POST /agents/suggest` | 模型建议返回结构正确；超时降级到规则；签名变化才重算；采纳结果与手动接入一致 | 关闭服务端建议，使用 P5 |
+| **P5 自动配置（前端规则）** ✅ 已完成（代码层） | `AgentAutoSetupModal`；`projectProfile` 项目信号分析与 3 条候选；扫描结果/依据展示；勾选、编辑、执行器/模型选择；复用 `attachAssistant` 逐条接入；空/错态 | 无 | 新建项目后可一键分析并接入；只推荐可用执行器；失败逐条提示；不自动接入 | 隐藏入口，保留手动接入 |
+| **P6 自动配置（服务端建议）** ✅ 已完成（代码层，防御性适配） | `agentSetup` 接入 `suggest`/蓝图契约；8 秒超时、签名缓存、字段归一；蓝图预览与幂等应用优先，404/405 回退逐条 `/assistants`；项目 profile 自适应展示 | `POST /agents/suggest`、蓝图 `id`；`POST /agents/apply`（未就绪时回退） | 服务端建议返回结构正确；超时降级到规则；签名变化才重算；采纳结果与手动接入一致 | 关闭服务端建议，使用 P5 |
 | **P7 仓库只读状态** | `RepoModal` 状态页；本地 git/分支/改动/worktree 信息；入口与空态 | `GET /repo`（或先用 `/worktrees`+`/diff` 组合） | 能准确显示“未连接/仅本地/已连接”；并行模式提示双仓库风险 | 隐藏入口 |
 | **P8 仓库连接与同步** | 连接/克隆/进度/拉取/推送/断开；凭据安全；错误映射 | repo 全套接口 + 凭据存储 | 克隆/关联成功；进度可见；无权限只读；推送失败有原因；不泄露 token | 禁用写操作，保留只读 |
 | **P9 硬化** | 可访问性、暗色/亮色、窄屏、性能、回归 | 无 | 键盘可操作；`prefers-reduced-motion` 生效；长列表不卡；`npm --prefix web run build` 通过；现有运行卡/结果卡/用量/并行无回退 | 按功能开关逐项关闭 |
 
-### 8.1 P0/P1 实施记录（2026-12-19）
+### 8.1 P0-P3 实施记录（2026-12-19）
 
 #### 8.1.1 阶段状态
 
@@ -1021,9 +1022,73 @@ postMessage(project, {
 
 ---
 
+### 8.2 P5/P6 自动配置实施记录（2026-12-19）
+
+#### 8.2.1 阶段状态
+
+| 阶段 | 状态 | 说明 |
+| --- | --- | --- |
+| P5 前端规则 | ✅ 已完成（代码层） | 项目信号分析、3 条候选、扫描结果、编辑与逐条接入已接 |
+| P6 服务端建议 | ✅ 已完成（代码层，防御性适配） | `suggest` 8 秒超时、签名缓存、蓝图预览、幂等应用优先、404/405 回退 |
+| 真实联调 | ⬜ 待服务端合并 | 当前分支本地没有 `suggest`/`apply` 路由，只能按契约归一与降级 |
+
+#### 8.2.2 实际改动文件
+
+| 文件 | 类型 | 实际改动 |
+| --- | --- | --- |
+| [types.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/types.ts) | 改 | 新增 `AgentSuggestion / AgentSetupBasis / AgentBlueprint / AgentSuggestPayload / AgentSetupData` |
+| [projectProfile.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/projectProfile.ts) | 新增 | `projectSignature()`、`analyzeProject()`、`buildLocalSuggestions()`；按目标/资料扩展名/任务/现有 Agent 打分；排除 demo 与不可用执行器；生成证据与置信度 |
+| [agentSetup.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/agentSetup.ts) | 新增 | `fetchSuggestions()`（8 秒超时）、`applyBlueprint()`、`normalizeSuggestPayload()`；兼容 `suggestions/agents/items`、`blueprint/plan`、嵌套 `agent/executor` 字段 |
+| [AgentAutoSetupModal.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/AgentAutoSetupModal.tsx) | 新增 | 自动配置主流程：依据、扫描结果、蓝图预览、候选编辑、执行器/模型选择、主 Agent、勾选接入、逐条失败提示 |
+| [ui.ts](file:///workspace/Arrow-7jligo0f/web/src/store/ui.ts) | 改 | `Overlay` 新增 `agentSuggest` |
+| [ModalHost.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/ModalHost.tsx) | 改 | 渲染 `AgentAutoSetupModal` |
+| [Rail.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/Rail.tsx) | 改 | 项目配置区新增“按项目配置 Agent”入口 |
+| [ChatView.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/ChatView.tsx) | 改 | 协作群无 Agent 空态新增“按项目内容配一位”/“接入已有 Agent”两个入口 |
+| [AssistantModal.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/AssistantModal.tsx) | 改 | 接入 Agent 弹窗顶部新增“按项目分析”banner |
+| [store/app.ts](file:///workspace/Arrow-7jligo0f/web/src/store/app.ts) | 改 | `attachAssistant` 类型增加可选 `model`，保持与蓝图选择字段兼容 |
+| [index.css](file:///workspace/Arrow-7jligo0f/web/src/index.css) | 改 | 新增 `.agent-setup-*`、`.agent-suggest-banner`、`.empty-actions` 样式与窄屏适配 |
+
+#### 8.2.3 构建与类型检查结果
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| 类型检查 | `cd web && npx tsc --noEmit` | 本次 P5/P6 文件无错误；仍剩 2 个未改动基线错误：[WorktreesGcSection.tsx L73](file:///workspace/Arrow-7jligo0f/web/src/components/WorktreesGcSection.tsx#L73) |
+| 生产构建 | `cd web && npm run build` | **通过**，97 modules；CSS 90.71 kB、JS 452.27 kB；产物输出 `app/public` |
+| 规则/蓝图冒烟 | 临时 esbuild 脚本 | **通过**：工程类项目推断为 coding，生成“前端工程师/数据分析师/服务端工程师”，demo 执行器被排除；服务端 blueprint 字段可归一为候选 |
+| 弹窗渲染冒烟 | esbuild + `react-dom/server` | **通过**：`AgentAutoSetupModal` 可渲染标题、扫描 loading 与基础结构 |
+| 补丁检查 | `git diff --check` | 通过，无空白错误 |
+
+#### 8.2.4 P5/P6 行为说明
+
+- **入口**：右栏配置卡、协作群无 Agent 空态、接入 Agent 弹窗顶部三处均可打开。
+- **项目扫描**：展示项目类型、资料数、任务/计划数、现有 Agent 数与目标摘要；本机执行器区展示可用项和 `needs_login/needs_install/not_acp` 等原因。
+- **候选生成**：先请求 `POST /api/projects/:id/agents/suggest`；8 秒超时、404/405 或异常时降级到本地规则，并明确提示“已用本地规则”。
+- **蓝图预览**：服务端返回 `blueprint/plan` 时展示标题、摘要、警告与“幂等应用/仅预览”标记；候选仍由用户勾选确认。
+- **确认应用**：有蓝图 `id` 时先走 `POST /api/projects/:id/agents/apply`；接口未就绪（404/405）自动回退逐条 `attachAssistant`。全程不自动创建、不自动安装。
+- **幂等与去重**：已在项目的 `agentId`/名称默认禁用勾选；批量接入时按名称跳过已接入项；蓝图路径由服务端保证幂等。
+- **编辑**：名称、身份、能力、执行器、模型、主 Agent 均可改；执行器只列扫描可用项，模型只列 `/settings/models` 清单，缺失显示“跟随默认”。
+- **空/错态**：无可用执行器时禁止接入并提供“去 Agent 设置”；无项目信息时仍给通用“协作助手”并提示补充资料；失败逐条保留原因。
+
+#### 8.2.5 P5/P6 遗留风险与下一步
+
+| 风险 | 说明 | 下一步 |
+| --- | --- | --- |
+| 建议/蓝图接口未联调 | 本地分支没有真实路由，wrapper 与字段名靠归一化 | 服务端合并后用真实 `suggest/apply` 校准 `agentSetup.ts` |
+| 蓝图应用路径不确定 | 当前按 `POST /agents/apply` 调用，404/405 回退逐条接入 | 若服务端采用 `/agents/blueprints/:id/apply`，只需改 `applyBlueprint()` |
+| 幂等边界 | 逐条 `/assistants` 回退依赖名称/agentId 去重，服务端未提供幂等键时仍可能重复 | 优先蓝图应用；回退时保持弹窗内 `attachedNames` 去重 |
+| 模型字段 | 现有 `/assistants` 不持久化 `model`，选择模型主要用于蓝图应用 | 服务端在蓝图/接入接口中落库模型，或前端明确提示“跟随执行器默认” |
+| 扫描/模型失败 | `/agents/scan` 或 `/settings/models` 超时会令可用执行器为空 | 弹窗给出“去 Agent 设置”，不伪装可接入 |
+| 规则粗糙 | 关键词与扩展名启发式会误判综合项目 | 服务端模型建议优先；界面保留“低置信”和证据，用户可编辑 |
+| 未做浏览器视觉走查 | 仅完成类型检查、构建、规则与弹窗 SSR 冒烟 | 用真实项目在深浅色/窄屏下走查入口、候选卡与接入反馈 |
+| 基线类型错误 | `WorktreesGcSection` 的 `note` 字段未声明 | 单独小修 `note?: string` |
+
+下一步进入 **P7 仓库只读状态**：先按 `GET /repo` 做“未连接/仅本地/已连接”三态与 worktree 风险提示，再接 P8 连接/同步。
+
+---
+
 ## 9. 风险与应对
 
-### 9.1 P0-P3 实施后遗留风险
+### 9.1 P0-P6 实施后遗留风险
 
 | 遗留风险 | 现状 | 影响 | 下一步 |
 | --- | --- | --- | --- |
@@ -1035,6 +1100,8 @@ postMessage(project, {
 | **消息窗口截断** | 首屏只有最近 80 条消息；父卡不在窗口时子卡独立展示 | 派发链不完整；`childrenCount` 只能提示“还有 N 个不在当前消息窗口” | P4 单轮详情接口/翻页兜底；父卡侧可加载更早消息 |
 | **未做浏览器视觉走查** | 已完成 `tsc`、`vite build` 和 SSR 渲染冒烟 | 折叠/展开动画、事件追加滚动、暗色、窄屏、Rail 拖宽后的实际观感未验证 | 用真实 Agent 派发两条子任务，在深浅色与窄屏下逐项走查 10.1 |
 | **基线类型错误** | `WorktreesGcSection.tsx` 的 `note` 字段未声明 | `tsc --noEmit` 不能完全返回 0，影响“全绿”判断 | 单独小修：给 `WorktreeActionResult` 补 `note?: string` |
+
+> P5/P6 自动配置专项风险（蓝图路径、幂等边界、模型字段、规则误判）见 8.2.5。
 
 ### 9.2 方案全量风险与应对
 
@@ -1079,13 +1146,15 @@ postMessage(project, {
 
 ### 10.2 自动配置
 
-- [ ] 新建空项目能打开“按项目内容配置 Agent”。
-- [ ] 建议包含理由/证据/执行器/模型；不可用执行器不可选。
-- [ ] 只选中并点击后才接入；不会自动创建/安装。
-- [ ] 已在项目的 Agent 不重复接入。
-- [ ] 部分失败逐条提示；成功后右栏与协作群刷新。
-- [ ] 无 Agent/无模型/信息不足/超时都有明确空态或降级。
-- [ ] 编辑建议后能走现有 Agent 表单，不产生第二套配置逻辑。
+- [x] 新建空项目能打开“按项目内容配置 Agent”。
+- [x] 建议包含理由/证据/执行器/模型；不可用执行器不可选。
+- [x] 只选中并点击后才接入；不会自动创建/安装。
+- [x] 已在项目的 Agent 不重复接入。
+- [x] 部分失败逐条提示；成功后右栏与协作群刷新。
+- [x] 无 Agent/无模型/信息不足/超时都有明确空态或降级。
+- [x] 候选可在卡内编辑名称/身份/能力/执行器/模型；“手动配置”仍走现有 Agent 设置，不新造写接口。
+- [ ] 用真实 `suggest/apply` 联调蓝图 wrapper、幂等响应与失败码。
+- [ ] 深/浅色、窄屏、Rail 拖宽下走查候选卡与底部操作条。
 
 ### 10.3 仓库
 
@@ -1218,9 +1287,9 @@ tree.map((node) =>
 
 ## 总结
 
-- **P0-P3 已落地**：契约类型、`run.ts` 归组、`SubAgentCard`、`MessageStream`、`runs.ts/useRuns.ts`、`TokenMeter`、`RunEvents` 与样式已完成；构建通过，类型检查只剩基线错误；未改服务端。
+- **P0-P6 已落地（代码层）**：P0-P3 的折叠卡/运行事件/token/归组，P5-P6 的自动配置入口、规则候选、蓝图预览与确认应用均已完成；构建通过，类型检查只剩基线错误；未改服务端。
 - **P2 已按显式拉取实现**：没有 SSE run 帧，折叠行靠运行索引，展开面板靠 `afterSeq/nextSeq` 增量事件；`tokensTotal` 与 `used/size` 分开显示，ACP 只有上下文时不会冒充 token。
 - **P3 已按结构化字段归组**：`parentRunId/rootRunId/dispatchId` 优先，`dispatchedBy` 只做旧数据兼容；父卡汇总子任务状态、token 与上下文，孤儿卡保留主流程。
-- **下一步先联调再走查**：当前分支本地没有三个服务端路由，需用真实响应校准 wrapper、`nextSeq` 与事件类型；随后做 P4 独立详情/分享与视觉走查。
-- **自动配置坚持“建议 + 用户确认”**，先规则后模型，复用现有 `attachAssistant`，不要新造写入口。
+- **P5/P6 坚持“建议 + 用户确认”**：本地规则立即可用；服务端 `suggest` 8 秒超时降级；蓝图优先幂等应用，接口缺失时回退逐条 `/assistants`，绝不自动创建/安装。
+- **下一步先联调再走查**：当前分支本地没有运行/建议/蓝图路由，需用真实响应校准 wrapper、字段名与错误码；随后做 P4 详情分享、P7/P8 仓库与视觉走查。
 - **仓库对接先统一仓库源**，再谈连接与推送；在 `workspace` 与 `repo/` 双仓库问题解决前，前端应明确提示而不是假装已打通。

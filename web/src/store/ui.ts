@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-export type Overlay = "agents" | "executions" | "parallel" | "login" | "settings";
+export type Overlay = "agents" | "executions" | "parallel" | "login" | "settings" | "agentSuggest";
 
 interface UiStore {
   overlay: Overlay | null;

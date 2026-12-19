@@ -124,6 +124,20 @@ export function Rail({ project, width, onResize, onCollapse }: RailProps) {
             );
           })}
 
+          <button className="config-card" type="button" onClick={() => openOverlay("agentSuggest")}>
+            <span className="cfg-icon">
+              <Icon name="spark" className="size-4" />
+            </span>
+            <span className="cfg-copy">
+              <strong>按项目配置 Agent</strong>
+              <small>扫描目标、资料和任务，预览候选再接入</small>
+            </span>
+            <span className="cfg-count">建议</span>
+            <span className="cfg-add">
+              <Icon name="chevron" className="size-3.5" />
+            </span>
+          </button>
+
           <button className="config-card" type="button" onClick={() => setCheckpointsOpen(true)}>
             <span className="cfg-icon">
               <Icon name="history" className="size-4" />

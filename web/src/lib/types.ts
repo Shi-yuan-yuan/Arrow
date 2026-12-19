@@ -216,6 +216,73 @@ export interface DispatchesPayload {
   [key: string]: unknown;
 }
 
+/** 自动配置：一条候选 Agent 建议。 */
+export interface AgentSuggestion {
+  id: string;
+  name: string;
+  role: string;
+  capability: string;
+  reason: string;
+  evidence: string[];
+  confidence: "high" | "medium" | "low";
+  source: "rule" | "model";
+  instanceId?: string;
+  model?: string;
+  primary?: boolean;
+  assignTo?: string;
+  matchedAgentId?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentSetupBasis {
+  goal: string;
+  files: number;
+  tasks: number;
+  assistants: number;
+  signature: string;
+  profile?: string;
+  [key: string]: unknown;
+}
+
+/** 服务端阶段 3 的蓝图：只描述建议与幂等应用，不自动创建。 */
+export interface AgentBlueprint {
+  id?: string;
+  planId?: string;
+  revision?: string | number;
+  title?: string;
+  summary?: string;
+  note?: string;
+  warnings?: string[];
+  basis?: Partial<AgentSetupBasis>;
+  suggestions?: AgentSuggestion[];
+  agents?: AgentSuggestion[];
+  items?: AgentSuggestion[];
+  [key: string]: unknown;
+}
+
+export interface AgentSuggestPayload {
+  basis?: Partial<AgentSetupBasis>;
+  suggestions?: AgentSuggestion[];
+  agents?: AgentSuggestion[];
+  blueprint?: AgentBlueprint;
+  plan?: AgentBlueprint;
+  blueprintId?: string;
+  generatedAt?: number;
+  note?: string;
+  warnings?: string[];
+  source?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentSetupData {
+  basis: AgentSetupBasis;
+  suggestions: AgentSuggestion[];
+  generatedAt: number;
+  note?: string;
+  source: "server" | "rule";
+  blueprint?: AgentBlueprint;
+}
+
 export interface Message {
   id: string;
   channel?: string;

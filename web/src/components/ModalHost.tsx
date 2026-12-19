@@ -1,3 +1,4 @@
+import { AgentAutoSetupModal } from "@/components/AgentAutoSetupModal";
 import { AgentSettingsModal } from "@/components/AgentSettingsModal";
 import { CodebuddyLoginModal } from "@/components/CodebuddyLoginModal";
 import { ExecutionsModal } from "@/components/ExecutionsModal";
@@ -16,5 +17,6 @@ export function ModalHost({ project }: { project: Project | null }) {
   if (overlay === "executions") return <ExecutionsModal onClose={close} />;
   if (overlay === "login") return <CodebuddyLoginModal onClose={close} />;
   if (overlay === "parallel" && project) return <ParallelModal project={project} onClose={close} />;
+  if (overlay === "agentSuggest" && project) return <AgentAutoSetupModal project={project} onClose={close} />;
   return null;
 }
