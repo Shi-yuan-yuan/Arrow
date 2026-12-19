@@ -3,7 +3,7 @@ import { Avatar } from "@/components/Avatar";
 import { Composer } from "@/components/Composer";
 import { GuideCard } from "@/components/GuideCard";
 import { Icon } from "@/components/icons";
-import { MessageItem } from "@/components/MessageItem";
+import { MessageStream } from "@/components/MessageStream";
 import type { Message, Project } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { useUi } from "@/store/ui";
@@ -210,13 +210,18 @@ export function ChatView({ project, mode }: { project: Project; mode: Mode }) {
           </div>
         )}
 
-        {messages.length
-          ? messages.map((message) => (
-              <div className="msg-anchor" id={`msg-${message.id}`} key={message.id}>
-                <MessageItem message={message} project={project} me={me} onAnswer={handleAnswer} onAction={handleAction} />
-              </div>
-            ))
-          : empty}
+        {messages.length ? (
+          <MessageStream
+            key={project.id}
+            messages={messages}
+            project={project}
+            me={me}
+            onAnswer={handleAnswer}
+            onAction={handleAction}
+          />
+        ) : (
+          empty
+        )}
 
         {showTyping && typing && (
           <div className="msg assistant">

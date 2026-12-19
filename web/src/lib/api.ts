@@ -10,7 +10,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       cache: "no-store",
       ...init,
     });
-  } catch {
+  } catch (error) {
+    // 主动取消（轮询卸载、切换运行）不要伪装成“连不上服务”。
+    if ((error as Error)?.name === "AbortError") throw error;
     // fetch 直接抛错只可能是连不上（服务没起、网址不对、断网）。
     throw new Error(`连不上服务（${location.origin}）：确认这个地址对应的服务在运行，再刷新一次。`);
   }
@@ -23,8 +25,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-export function apiGet<T>(path: string): Promise<T> {
-  return request<T>(path);
+export function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
+  return request<T>(path, init);
 }
 
 export function apiPost<T>(path: string, body?: unknown): Promise<T> {

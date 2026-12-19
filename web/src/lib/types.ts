@@ -117,6 +117,105 @@ export interface DispatchMeta {
   children: Array<{ agentId?: string; name: string; task: string }>;
 }
 
+/** 服务端阶段 1 的运行记录（字段按接口契约可选，前端做防御性读取）。 */
+export interface RunRecord {
+  id?: string;
+  runId?: string;
+  projectId?: string;
+  parentRunId?: string | null;
+  rootRunId?: string | null;
+  dispatchId?: string | null;
+  agentId?: string;
+  agentName?: string;
+  author?: string;
+  status?: string;
+  title?: string;
+  step?: string;
+  prompt?: string;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  childrenCount?: number;
+  startedAt?: number;
+  updatedAt?: number;
+  at?: number;
+  minutes?: string;
+  [key: string]: unknown;
+}
+
+/** 运行过程事件；具体字段由服务端事件类型决定，这里只固化通用字段。 */
+export interface RunEvent {
+  seq?: number;
+  at?: number;
+  kind?: string;
+  type?: string;
+  title?: string;
+  text?: string;
+  detail?: string;
+  name?: string;
+  status?: string;
+  input?: string;
+  output?: string;
+  tool?: ToolCall;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  [key: string]: unknown;
+}
+
+export interface RunsPayload {
+  runs?: RunRecord[];
+  items?: RunRecord[];
+  list?: RunRecord[];
+  data?: RunRecord[];
+  nextBefore?: string | number | null;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
+export interface RunEventsPayload {
+  events?: RunEvent[];
+  items?: RunEvent[];
+  list?: RunEvent[];
+  data?: RunEvent[];
+  run?: RunRecord;
+  status?: string;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  nextSeq?: number;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
+export interface DispatchRecord {
+  id?: string;
+  dispatchId?: string;
+  rootRunId?: string | null;
+  parentRunId?: string | null;
+  title?: string;
+  status?: string;
+  childrenCount?: number;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  [key: string]: unknown;
+}
+
+export interface DispatchesPayload {
+  dispatches?: DispatchRecord[];
+  items?: DispatchRecord[];
+  list?: DispatchRecord[];
+  data?: DispatchRecord[];
+  nextBefore?: string | number | null;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
 export interface Message {
   id: string;
   channel?: string;
@@ -170,11 +269,17 @@ export interface Message {
   name?: string;
   instanceId?: string;
 
-  // 子 Agent 派发：P1 只用 dispatchedBy 识别；parentRunId/dispatchId 等后端落库后再用于精确归组。
+  // 子 Agent 派发：P1 只用 dispatchedBy 识别；P3 优先用 parentRunId/rootRunId/dispatchId 精确归组。
   parentRunId?: string;
+  rootRunId?: string;
   dispatchId?: string;
   dispatch?: DispatchMeta;
   agentId?: string;
+  childrenCount?: number;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  status?: string;
   progress?: RunProgress;
   stats?: RunStats;
 
@@ -292,8 +397,14 @@ export interface Execution {
   thought?: string;
   tools?: ToolCall[];
   usage?: RunUsage;
-  // 以下字段由服务端在 P2/P3 补齐；前端按可选字段读取，旧服务端不影响。
+  // 以下字段由服务端阶段 1 的 runs/events 接口补齐；前端按可选字段读取。
   parentRunId?: string;
+  rootRunId?: string;
+  dispatchId?: string;
+  childrenCount?: number;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
   progress?: RunProgress;
   stats?: RunStats;
   [key: string]: unknown;
