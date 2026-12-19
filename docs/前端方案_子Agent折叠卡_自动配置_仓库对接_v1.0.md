@@ -3,7 +3,7 @@
 > 基线：Arrow v1.5.0，前端为 `web/`（React 19 + Zustand 5 + Vite 7 + Tailwind 4 + TypeScript strict）。
 > 范围：本文件同时记录方案与实施状态。P0（契约与类型）与 P1（纯前端折叠卡）已实施；涉及服务端的能力仍统一标为“契约请求”，由服务端角色确认与实现。
 > 参考截图：用户上传的两张图，分别对应「对话流中的折叠派活卡」和「子 Agent 工作详情页」。
-> 实施状态（2026-12-19）：P0 ✅；P1 ✅；P2 ✅（代码层）；P3 ✅（代码层）；P5 ✅（代码层）；P6 ✅（代码层，防御性适配）；P4/P7/P8 ⬜ 下一步。实际改动、验证结果与遗留风险见 8.1、8.2、9.1。
+> 实施状态（2026-12-19）：P0 ✅；P1 ✅；P2 ✅（代码层）；P3 ✅（代码层）；P5 ✅（代码层）；P6 ✅（代码层，防御性适配）；P7 ✅（代码层）；P8 ✅（代码层，防御性适配）；P4 ⬜ 下一步。实际改动、验证结果与遗留风险见 8.1、8.2、8.3、9.1。
 
 ---
 
@@ -954,8 +954,8 @@ postMessage(project, {
 | **P4 完整详情与分享** | `RunDetailView/Modal`；标题、派发链、大纲、共享、底部动作条；hash 深链可选 | 单轮详情接口（可选） | 从卡片进入详情；刷新/分享链接能打开同一条；找不到时有空态 | 回退到 L2 展开 |
 | **P5 自动配置（前端规则）** ✅ 已完成（代码层） | `AgentAutoSetupModal`；`projectProfile` 项目信号分析与 3 条候选；扫描结果/依据展示；勾选、编辑、执行器/模型选择；复用 `attachAssistant` 逐条接入；空/错态 | 无 | 新建项目后可一键分析并接入；只推荐可用执行器；失败逐条提示；不自动接入 | 隐藏入口，保留手动接入 |
 | **P6 自动配置（服务端建议）** ✅ 已完成（代码层，防御性适配） | `agentSetup` 接入 `suggest`/蓝图契约；8 秒超时、签名缓存、字段归一；蓝图预览与幂等应用优先，404/405 回退逐条 `/assistants`；项目 profile 自适应展示 | `POST /agents/suggest`、蓝图 `id`；`POST /agents/apply`（未就绪时回退） | 服务端建议返回结构正确；超时降级到规则；签名变化才重算；采纳结果与手动接入一致 | 关闭服务端建议，使用 P5 |
-| **P7 仓库只读状态** | `RepoModal` 状态页；本地 git/分支/改动/worktree 信息；入口与空态 | `GET /repo`（或先用 `/worktrees`+`/diff` 组合） | 能准确显示“未连接/仅本地/已连接”；并行模式提示双仓库风险 | 隐藏入口 |
-| **P8 仓库连接与同步** | 连接/克隆/进度/拉取/推送/断开；凭据安全；错误映射 | repo 全套接口 + 凭据存储 | 克隆/关联成功；进度可见；无权限只读；推送失败有原因；不泄露 token | 禁用写操作，保留只读 |
+| **P7 仓库只读状态** ✅ 已完成（代码层） | `lib/repo.ts` 适配 `/repo`；`RepoModal` 展示唯一仓库源、模式、远端、分支、同步状态、最后提交、并行 repo 警告；未连接/仅本地/接口未就绪空态 | `GET /repo`，字段 `mode/path/branch/remote/status/parallel/capabilities/error` | 右栏能看到“已连接/仅本地/未连接”；未连接有空态；并行工作区有“仍需再推送”提示 | 隐藏仓库入口，保留本地 worktree |
+| **P8 仓库连接与同步** ✅ 已完成（代码层，防御性适配） | 连接/切换表单（关联工作区/克隆 repo）、HTTPS/SSH、clone job 轮询、fetch/pull/push、冲突列表、DiffPanel、PR compare 入口、凭据引导、断开、权限禁用 | `POST /repo/connect`、`GET /repo/jobs/:id`、`POST /repo/fetch|pull|push`、`DELETE /repo`；未就绪 404/405 显示降级提示 | 连接成功右栏显示已连接；clone 有步骤；冲突可看文件；push rejected 有提示；非管理员只读 | 关闭写操作，仅展示 P7 状态 |
 | **P9 硬化** | 可访问性、暗色/亮色、窄屏、性能、回归 | 无 | 键盘可操作；`prefers-reduced-motion` 生效；长列表不卡；`npm --prefix web run build` 通过；现有运行卡/结果卡/用量/并行无回退 | 按功能开关逐项关闭 |
 
 ### 8.1 P0-P3 实施记录（2026-12-19）
@@ -1082,13 +1082,70 @@ postMessage(project, {
 | 未做浏览器视觉走查 | 仅完成类型检查、构建、规则与弹窗 SSR 冒烟 | 用真实项目在深浅色/窄屏下走查入口、候选卡与接入反馈 |
 | 基线类型错误 | `WorktreesGcSection` 的 `note` 字段未声明 | 单独小修 `note?: string` |
 
-下一步进入 **P7 仓库只读状态**：先按 `GET /repo` 做“未连接/仅本地/已连接”三态与 worktree 风险提示，再接 P8 连接/同步。
+---
+
+### 8.3 P7/P8 仓库对接实施记录（2026-12-19）
+
+#### 8.3.1 阶段状态
+
+| 阶段 | 状态 | 说明 |
+| --- | --- | --- |
+| P7 只读状态 | ✅ 已完成（代码层） | 唯一仓库源、模式、远端、分支、同步、最后提交、并行 repo 与空态已接 |
+| P8 连接/同步/PR | ✅ 已完成（代码层，防御性适配） | 关联/克隆、HTTPS/SSH、job 轮询、fetch/pull/push、冲突、PR compare、凭据引导、断开、权限禁用 |
+| 真实联调 | ⬜ 待服务端合并 | 当前分支本地没有 `/repo` 路由；GET 404 显示“接口未就绪 + 本地状态” |
+
+#### 8.3.2 实际改动文件
+
+| 文件 | 类型 | 实际改动 |
+| --- | --- | --- |
+| [repo.ts](file:///workspace/Arrow-7jligo0f/web/src/lib/repo.ts) | 新增 | `RepoStatus/RepoConnectRequest/RepoJob/RepoActionResult`；`repoApi.get/connect/job/fetch/pull/push/disconnect/branches`；`normalizeRepoStatus()` 兼容 `{repo}` 包裹与字符串 remote；`fallbackRepo()`；`repoErrorHint()` 统一 401/403/404/非空/分支/冲突/push rejected/网络/空间错误 |
+| [RepoModal.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/RepoModal.tsx) | 新增 | 仓库状态页 + 连接/切换表单 + clone job 步骤 + 同步动作 + 冲突列表 + PR compare + DiffPanel + 凭据引导 + 只读/空态 |
+| [ui.ts](file:///workspace/Arrow-7jligo0f/web/src/store/ui.ts) | 改 | `Overlay` 新增 `repo` |
+| [ModalHost.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/ModalHost.tsx) | 改 | 渲染 `RepoModal` |
+| [Rail.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/Rail.tsx) | 改 | 项目配置区新增“代码仓库”入口 |
+| [ParallelModal.tsx](file:///workspace/Arrow-7jligo0f/web/src/components/ParallelModal.tsx) | 改 | 并行模式提示“合并后仍需再推送”，并提供“打开代码仓库” |
+| [index.css](file:///workspace/Arrow-7jligo0f/web/src/index.css) | 改 | 新增 `.repo-*` 样式：状态、连接表单、目标卡、job 步骤、冲突、空态与窄屏适配 |
+
+#### 8.3.3 构建与类型检查结果
+
+| 验证项 | 命令 | 结果 |
+| --- | --- | --- |
+| 类型检查 | `cd web && npx tsc --noEmit` | 本次 P7/P8 文件无错误；仍剩 2 个未改动基线错误：[WorktreesGcSection.tsx L73](file:///workspace/Arrow-7jligo0f/web/src/components/WorktreesGcSection.tsx#L73) |
+| 生产构建 | `cd web && npm run build` | **通过**，99 modules；CSS 97.31 kB、JS 469.05 kB；产物输出 `app/public` |
+| 仓库适配/弹窗冒烟 | 临时 esbuild 脚本 | **通过**：`{repo}` 包裹与字符串 remote 可归一；401 映射为权限提示；fallback 保留并行标记；`RepoModal` 可渲染 |
+| 补丁检查 | `git diff --check` | 通过，无空白错误 |
+
+#### 8.3.4 P7/P8 行为说明
+
+- **唯一仓库源**：状态页显示 `root/path`、远端、分支、凭据状态；并行模式额外提示 `workspace` 与 `repo/` 两个仓库，合并后仍需推送。
+- **三态**：已连接 / 仅本地 / 未连接；`GET /repo` 404 时显示“接口未就绪”，按本地兜底，不伪造远端。
+- **连接/切换**：选择“关联现有工作区”或“克隆到 `repo/`”，填写 URL、分支、HTTPS Token/SSH Key；不移动现有项目资料。
+- **clone 进度**：`POST /repo/connect` 返回 `jobId` 后轮询 `GET /repo/jobs/:id`，展示 pending/running/done/error 步骤；超时 120 秒提示。
+- **同步**：fetch/pull/push 分别调用接口；pull 前有未提交改动会确认；push 在 `ahead<=0` 时禁用。
+- **冲突**：展示冲突文件列表，点击“去看改动”打开工作区 `DiffPanel`。
+- **PR**：根据远端 provider 打开 GitHub/GitLab/Gitee compare 页面；没有网页地址时提示复制；不伪造 PR 创建接口。
+- **凭据**：Token 只提交一次，不写 localStorage；勾选“记住凭据”由服务端保存；状态页只显示“已保存/未保存”。
+- **权限**：非管理员只读，连接/同步/断开按钮禁用并提示。
+- **异常**：401/403、404、目录非空、分支不存在、冲突、push rejected、网络超时、空间不足均有中文提示。
+
+#### 8.3.5 P7/P8 遗留风险与下一步
+
+| 风险 | 说明 | 下一步 |
+| --- | --- | --- |
+| 未真实联调 | 本地无 `/repo`、`/repo/connect`、`/repo/jobs` 路由 | 服务端合并后用真实 clone/关联/权限/冲突数据校准 `repo.ts` 与字段 |
+| 契约差异 | wrapper、`jobId`、`ok/error`、`conflict` 字段可能不同 | 已兼容 `{repo}`、`job.id`、`ok:false`；联调时只需改适配层 |
+| 双仓库 | `workspace` 与 `repo/` 仍是两个 git 仓库 | 服务端统一唯一仓库源后再去掉“再推送一次”的提示 |
+| PR 能力有限 | 当前只打开 compare 页面，没有 PR 创建 API | 服务端提供 PR 接口后再补标题/描述/评审人 |
+| 凭据边界 | Token 不落前端，但“记住凭据”依赖服务端安全存储 | 服务端明确凭据存储与轮换策略；前端不显示 token |
+| 未做浏览器视觉走查 | 仅完成类型检查、构建与 SSR 冒烟 | 用真实仓库走查连接表单、job 步骤、冲突、无权限、窄屏 |
+
+下一步进入 **P4 详情分享** 与 **P9 硬化**；仓库侧等待服务端真实接口后联调。
 
 ---
 
 ## 9. 风险与应对
 
-### 9.1 P0-P6 实施后遗留风险
+### 9.1 P0-P8 实施后遗留风险
 
 | 遗留风险 | 现状 | 影响 | 下一步 |
 | --- | --- | --- | --- |
@@ -1158,13 +1215,15 @@ postMessage(project, {
 
 ### 10.3 仓库
 
-- [ ] 未连接/仅本地/已连接三种状态准确。
-- [ ] 连接前显示步骤与影响；克隆非空目录有二次确认。
-- [ ] 进度可见；失败保留表单并可重试。
-- [ ] 拉取/推送/断开有确认；无权限只读。
-- [ ] Token 不出现在 DOM（保存后）、Zustand、localStorage、URL。
-- [ ] 并行模式下明确提示 `repo/` 与主工作区的关系。
-- [ ] 冲突/401/404/非 git/网络错误都有可读文案。
+- [x] 未连接/仅本地/已连接三种状态准确。
+- [x] 连接前显示步骤与影响；克隆非空目录有二次确认。
+- [x] 进度可见；失败保留表单并可重试。
+- [x] 拉取/推送/断开有确认；无权限只读。
+- [x] Token 只提交一次，不写入 Zustand 持久化、localStorage、URL；提交后清空输入。
+- [x] 并行模式下明确提示 `repo/` 与主工作区的关系。
+- [x] 冲突/401/404/非 git/网络错误都有可读文案。
+- [ ] 用真实仓库联调 clone/关联、fetch/pull/push、PR 与凭据保存。
+- [ ] 深/浅色、窄屏下走查连接表单与 job 步骤。
 
 ### 10.4 构建与回归
 
@@ -1287,9 +1346,10 @@ tree.map((node) =>
 
 ## 总结
 
-- **P0-P6 已落地（代码层）**：P0-P3 的折叠卡/运行事件/token/归组，P5-P6 的自动配置入口、规则候选、蓝图预览与确认应用均已完成；构建通过，类型检查只剩基线错误；未改服务端。
+- **P0-P8 已落地（代码层）**：折叠卡/运行事件/token/归组、自动配置、仓库三态/连接/同步/PR 均已完成；构建通过，类型检查只剩基线错误；未改服务端。
 - **P2 已按显式拉取实现**：没有 SSE run 帧，折叠行靠运行索引，展开面板靠 `afterSeq/nextSeq` 增量事件；`tokensTotal` 与 `used/size` 分开显示，ACP 只有上下文时不会冒充 token。
 - **P3 已按结构化字段归组**：`parentRunId/rootRunId/dispatchId` 优先，`dispatchedBy` 只做旧数据兼容；父卡汇总子任务状态、token 与上下文，孤儿卡保留主流程。
 - **P5/P6 坚持“建议 + 用户确认”**：本地规则立即可用；服务端 `suggest` 8 秒超时降级；蓝图优先幂等应用，接口缺失时回退逐条 `/assistants`，绝不自动创建/安装。
-- **下一步先联调再走查**：当前分支本地没有运行/建议/蓝图路由，需用真实响应校准 wrapper、字段名与错误码；随后做 P4 详情分享、P7/P8 仓库与视觉走查。
+- **P7/P8 明确唯一仓库源**：未连接/仅本地/已连接三态；连接/克隆 job、同步、冲突、PR compare、凭据只提交一次；接口缺失显示“未就绪”并只保留本地状态。
+- **下一步先联调再走查**：当前分支本地没有运行/建议/仓库路由，需用真实响应校准 wrapper、字段名与错误码；随后做 P4 详情分享、P9 硬化与视觉走查。
 - **仓库对接先统一仓库源**，再谈连接与推送；在 `workspace` 与 `repo/` 双仓库问题解决前，前端应明确提示而不是假装已打通。

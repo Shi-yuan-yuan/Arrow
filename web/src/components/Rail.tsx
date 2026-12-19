@@ -138,6 +138,20 @@ export function Rail({ project, width, onResize, onCollapse }: RailProps) {
             </span>
           </button>
 
+          <button className="config-card" type="button" onClick={() => openOverlay("repo")}>
+            <span className="cfg-icon">
+              <Icon name="folder" className="size-4" />
+            </span>
+            <span className="cfg-copy">
+              <strong>代码仓库</strong>
+              <small>唯一仓库源、连接、同步与 PR</small>
+            </span>
+            <span className="cfg-count">Git</span>
+            <span className="cfg-add">
+              <Icon name="chevron" className="size-3.5" />
+            </span>
+          </button>
+
           <button className="config-card" type="button" onClick={() => setCheckpointsOpen(true)}>
             <span className="cfg-icon">
               <Icon name="history" className="size-4" />

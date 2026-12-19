@@ -5715,3 +5715,421 @@ button.exec-card:hover {
     justify-content: flex-end;
   }
 }
+
+.repo-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  max-height: calc(100vh - 150px);
+  overflow: auto;
+  padding-right: 4px;
+}
+
+.repo-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.repo-title {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  min-width: 0;
+}
+
+.repo-title > div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.repo-title strong {
+  overflow: hidden;
+  font-size: 13px;
+  color: var(--ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-title > div > span {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.repo-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  background: var(--surface);
+}
+
+.repo-icon.is-connected {
+  color: var(--green);
+  border-color: color-mix(in srgb, var(--green) 35%, var(--line));
+}
+
+.repo-icon.is-local {
+  color: var(--amber);
+  border-color: color-mix(in srgb, var(--amber) 35%, var(--line));
+}
+
+.repo-head-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}
+
+.repo-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface);
+}
+
+.repo-banner.is-warn {
+  color: var(--ink-2);
+  border-color: color-mix(in srgb, var(--amber) 35%, var(--line));
+  background: color-mix(in srgb, var(--amber) 7%, var(--surface));
+}
+
+.repo-error {
+  border: 1px solid color-mix(in srgb, var(--red, #b33) 30%, var(--line));
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--red, #b33) 6%, var(--surface));
+}
+
+.repo-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.repo-basis,
+.repo-status-grid {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.repo-basis {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.2fr) minmax(0, 0.6fr);
+}
+
+.repo-status-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.repo-basis div,
+.repo-status-grid div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.repo-basis small,
+.repo-status-grid small {
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.repo-basis strong,
+.repo-status-grid strong {
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--ink-2);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-remote {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 2px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.repo-remote span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.repo-remote div {
+  display: flex;
+  flex: none;
+  gap: 4px;
+}
+
+.repo-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.repo-empty {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  gap: 5px;
+  padding: 26px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 12px;
+  text-align: center;
+  background: var(--surface);
+}
+
+.repo-empty-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  border-radius: 12px;
+  color: var(--muted);
+  background: var(--bg);
+}
+
+.repo-empty strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.repo-empty p {
+  max-width: 460px;
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.repo-empty-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 5px;
+}
+
+.repo-conflict {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--red, #b33) 30%, var(--line));
+  border-radius: 9px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.repo-connect {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.repo-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.repo-section-head strong {
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.repo-section-head span {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.repo-targets {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.repo-target {
+  display: flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  text-align: left;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.repo-target.is-on {
+  border-color: color-mix(in srgb, var(--ink) 35%, var(--line));
+  background: color-mix(in srgb, var(--ink) 5%, var(--surface));
+}
+
+.repo-target b {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.repo-target span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.repo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.repo-field input,
+.repo-field select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  padding: 6px 8px;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.repo-form-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+.repo-remember {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--ink-2);
+}
+
+.repo-remember input {
+  accent-color: var(--ink);
+}
+
+.repo-form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.repo-job {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 11px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+}
+
+.repo-job-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.repo-job-head span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.repo-job-step {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.repo-job-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.repo-job-step.is-running .repo-job-dot {
+  background: var(--amber);
+}
+
+.repo-job-step.is-done .repo-job-dot {
+  background: var(--green);
+}
+
+.repo-job-step.is-error .repo-job-dot {
+  background: var(--red, #b33);
+}
+
+.repo-job-step.is-done {
+  color: var(--ink-2);
+}
+
+.repo-job-step.is-error {
+  color: var(--red, #b33);
+}
+
+@media (max-width: 720px) {
+  .repo-head,
+  .repo-section-head,
+  .repo-remote {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .repo-head-actions,
+  .repo-remote div {
+    justify-content: flex-end;
+  }
+
+  .repo-basis,
+  .repo-status-grid,
+  .repo-targets,
+  .repo-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
