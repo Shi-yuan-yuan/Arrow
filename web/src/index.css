@@ -1755,6 +1755,221 @@ html[data-theme="dark"] .msg.own .bubble {
   color: var(--muted);
 }
 
+/* ---------- 子 Agent 折叠卡 ---------- */
+
+.subagent-card {
+  width: 100%;
+  max-width: min(620px, 100%);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-radius 0.18s ease, background 0.18s ease;
+}
+
+.subagent-card.is-open {
+  border-radius: 12px;
+  background: var(--soft);
+}
+
+.subagent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.subagent-row:hover {
+  background: var(--soft);
+}
+
+.subagent-card.is-open .subagent-row:hover {
+  background: transparent;
+}
+
+.subagent-row:focus-visible {
+  outline: 2px solid var(--arrow-accent);
+  outline-offset: -2px;
+  border-radius: inherit;
+}
+
+.subagent-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.subagent-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.subagent-colon {
+  flex: none;
+  color: var(--faint);
+}
+
+.subagent-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.subagent-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.subagent-status.is-warn {
+  color: var(--amber);
+}
+
+.subagent-status.is-done {
+  color: var(--green);
+}
+
+.subagent-spinner {
+  width: 11px;
+  height: 11px;
+  border: 1.5px solid var(--line-2);
+  border-top-color: var(--amber);
+  border-radius: 999px;
+  animation: spin 0.8s linear infinite;
+}
+
+.subagent-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+}
+
+.subagent-dot.is-done {
+  background: var(--green-soft);
+  color: var(--green);
+}
+
+.subagent-dot.is-warn {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.subagent-dot.is-muted {
+  border: 1px solid var(--line);
+  background: var(--soft);
+  color: var(--muted);
+}
+
+.subagent-time {
+  font-size: 11px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.subagent-chevron {
+  flex: none;
+  color: var(--faint);
+  transition: transform 0.18s ease;
+}
+
+.subagent-card.is-open .subagent-chevron {
+  transform: rotate(90deg);
+}
+
+.subagent-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px 10px;
+  border-top: 1px solid var(--line);
+}
+
+.subagent-provenance {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+.subagent-prompt {
+  max-height: 180px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface);
+  padding: 7px 9px;
+}
+
+.subagent-prompt-label {
+  display: block;
+  margin-bottom: 3px;
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.subagent-prompt .prose-arrow {
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.subagent-steps,
+.subagent-activity {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.subagent-steps b,
+.subagent-activity b {
+  margin-right: 6px;
+  color: var(--faint);
+  font-weight: 500;
+}
+
+.subagent-muted {
+  font-size: 11.5px;
+  color: var(--faint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .subagent-card,
+  .subagent-chevron {
+    transition: none;
+  }
+
+  .subagent-spinner {
+    animation-duration: 2s;
+  }
+}
+
+@media (max-width: 520px) {
+  .subagent-time {
+    display: none;
+  }
+}
+
 .truncated-note {
   margin-top: 5px;
   font-size: 11px;

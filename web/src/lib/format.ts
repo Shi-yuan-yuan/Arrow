@@ -1,3 +1,5 @@
+import type { RunUsage } from "@/lib/types";
+
 export function timeLabel(ts?: number) {
   if (!ts) return "";
   const date = new Date(ts);
@@ -14,9 +16,9 @@ export function initial(name: string) {
   return text.length <= 2 ? text : text.slice(0, 1);
 }
 
-export function usageLabel(message: { usage?: { used?: number; size?: number } }) {
+export function usageLabel(message: { usage?: RunUsage }) {
   const usage = message?.usage;
-  if (!usage || (!usage.used && !usage.size)) return "";
+  if (!usage || (usage.used == null && usage.size == null)) return "";
   return ` · 上下文 ${usage.used ?? "-"} / ${usage.size ?? "-"}`;
 }
 

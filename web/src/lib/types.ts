@@ -80,6 +80,43 @@ export interface ToolCall {
   [key: string]: unknown;
 }
 
+/**
+ * 一轮运行的用量。
+ * used/size 是 Agent 上报的「上下文占用 / 上下文窗口」，不是账单 token；
+ * input/output/total 要等 Agent 真正上报才有，缺省时界面显示「未上报」，不要补 0。
+ */
+export interface RunUsage {
+  used?: number | null;
+  size?: number | null;
+  input?: number | null;
+  output?: number | null;
+  total?: number | null;
+  cost?: number | null;
+  at?: number | null;
+}
+
+/** 结构化进度；percent 必须由服务端明确给出才叫“进度”。 */
+export interface RunProgress {
+  percent?: number | null;
+  done?: number;
+  total?: number;
+  step?: string;
+}
+
+/** 一轮运行的过程计数；没有上报时不要用工具条数硬猜。 */
+export interface RunStats {
+  filesRead?: number;
+  searches?: number;
+  commands?: number;
+  filesChanged?: number;
+}
+
+/** 一次派发批次：主 Agent 拆出的子任务共享同一个 id。 */
+export interface DispatchMeta {
+  id: string;
+  children: Array<{ agentId?: string; name: string; task: string }>;
+}
+
 export interface Message {
   id: string;
   channel?: string;
@@ -120,7 +157,7 @@ export interface Message {
   prompt?: string;
   files?: string[];
   minutes?: string;
-  usage?: { used?: number; size?: number };
+  usage?: RunUsage;
   reverted?: boolean;
   diff?: { patch?: string; untracked?: string[] };
   truncated?: boolean;
@@ -132,6 +169,14 @@ export interface Message {
   dispatchedBy?: string;
   name?: string;
   instanceId?: string;
+
+  // 子 Agent 派发：P1 只用 dispatchedBy 识别；parentRunId/dispatchId 等后端落库后再用于精确归组。
+  parentRunId?: string;
+  dispatchId?: string;
+  dispatch?: DispatchMeta;
+  agentId?: string;
+  progress?: RunProgress;
+  stats?: RunStats;
 
   [key: string]: unknown;
 }
@@ -238,6 +283,7 @@ export interface Execution {
   projectName?: string;
   runId?: string;
   agentName?: string;
+  agentId?: string;
   status?: string;
   startedAt?: number;
   step?: string;
@@ -245,7 +291,11 @@ export interface Execution {
   output?: string;
   thought?: string;
   tools?: ToolCall[];
-  usage?: { used?: number; size?: number };
+  usage?: RunUsage;
+  // 以下字段由服务端在 P2/P3 补齐；前端按可选字段读取，旧服务端不影响。
+  parentRunId?: string;
+  progress?: RunProgress;
+  stats?: RunStats;
   [key: string]: unknown;
 }
 
