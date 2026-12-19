@@ -80,7 +80,10 @@ export interface ToolCall {
   [key: string]: unknown;
 }
 
-// 用量 v2：context 是上下文占用，tokens 才是供应商上报的计费 token。
+// 用量统一口径：
+// - context / legacy 是服务端 v2 结构，used/size 兼容旧消息卡；
+// - tokens / input/output/total 只在 Agent 真正上报时才有，缺省不要补 0；
+// - cost 既可能是 v2 的对象，也可能是旧口径的数字。
 export interface RunUsage {
   schema?: number;
   provider?: string;
@@ -94,28 +97,58 @@ export interface RunUsage {
     total?: number | null;
     source?: "provider" | "derived" | "unknown" | string;
   };
-  cost?: { amount?: number | null; currency?: string; estimated?: boolean; source?: string } | null;
+  cost?: number | { amount?: number | null; currency?: string; estimated?: boolean; source?: string } | null;
   legacy?: { used?: number | null; size?: number | null } | null;
+  used?: number | null;
+  size?: number | null;
+  input?: number | null;
+  output?: number | null;
+  total?: number | null;
   at?: number | null;
 }
 
 export type RunStatus = "working" | "waiting" | "done" | "stopped" | "failed" | "interrupted" | "incomplete";
 
-export interface RunEvent {
-  seq: number;
-  at: number;
-  type: "run.start" | "status" | "text" | "thought" | "tool" | "command" | "file" | "usage" | "permission" | "artifact" | "run.end";
+/** 结构化进度；percent 必须由服务端明确给出才叫“进度”。 */
+export interface RunProgress {
+  percent?: number | null;
+  done?: number;
+  total?: number;
   step?: string;
+}
+
+/** 一轮运行的过程计数；没有上报时不要用工具条数硬猜。 */
+export interface RunStats {
+  filesRead?: number;
+  searches?: number;
+  commands?: number;
+  filesChanged?: number;
+}
+
+/** 运行过程事件：服务端事件类型为准，这里只固化通用字段供防御性读取。 */
+export interface RunEvent {
+  seq?: number;
+  at?: number;
+  type?: string;
+  kind?: string;
+  title?: string;
+  text?: string;
+  detail?: string;
   name?: string;
+  step?: string;
   toolId?: string;
+  tool?: ToolCall;
   status?: string;
   input?: string;
   output?: string;
-  text?: string;
   exitCode?: number;
   paths?: string[];
   usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
   truncated?: boolean;
+  [key: string]: unknown;
 }
 
 export interface DispatchTask {
@@ -153,6 +186,90 @@ export interface DispatchSummary {
   };
 }
 
+/** 一次派发批次：主 Agent 拆出的子任务共享同一个 id。 */
+export interface DispatchMeta {
+  id: string;
+  children: Array<{ agentId?: string; name: string; task: string }>;
+}
+
+/** 服务端阶段 1 的运行记录（字段按接口契约可选，前端做防御性读取）。 */
+export interface RunRecord {
+  id?: string;
+  runId?: string;
+  projectId?: string;
+  parentRunId?: string | null;
+  rootRunId?: string | null;
+  dispatchId?: string | null;
+  agentId?: string;
+  agentName?: string;
+  author?: string;
+  status?: string;
+  title?: string;
+  step?: string;
+  prompt?: string;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  childrenCount?: number;
+  startedAt?: number;
+  updatedAt?: number;
+  at?: number;
+  minutes?: string;
+  [key: string]: unknown;
+}
+
+export interface RunsPayload {
+  runs?: RunRecord[];
+  items?: RunRecord[];
+  list?: RunRecord[];
+  data?: RunRecord[];
+  nextBefore?: string | number | null;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
+export interface RunEventsPayload {
+  events?: RunEvent[];
+  items?: RunEvent[];
+  list?: RunEvent[];
+  data?: RunEvent[];
+  run?: RunRecord;
+  status?: string;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  nextSeq?: number;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
+export interface DispatchRecord {
+  id?: string;
+  dispatchId?: string;
+  rootRunId?: string | null;
+  parentRunId?: string | null;
+  title?: string;
+  status?: string;
+  childrenCount?: number;
+  usage?: RunUsage;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  [key: string]: unknown;
+}
+
+export interface DispatchesPayload {
+  dispatches?: DispatchRecord[];
+  items?: DispatchRecord[];
+  list?: DispatchRecord[];
+  data?: DispatchRecord[];
+  nextBefore?: string | number | null;
+  hasMore?: boolean;
+  [key: string]: unknown;
+}
+
 export interface ProjectRepo {
   mode?: "none" | "local" | "clone" | "link" | string;
   provider?: string;
@@ -179,6 +296,7 @@ export interface ProjectRepo {
   pr?: { enabled?: boolean; provider?: string };
 }
 
+/** 自动配置：服务端规则引擎产出的候选 Agent。 */
 export interface BlueprintAgent {
   key: string;
   name: string;
@@ -215,8 +333,42 @@ export interface BlueprintBrief {
   [key: string]: unknown;
 }
 
+/** 自动配置：一条候选 Agent 建议（前端展示口径）。 */
+export interface AgentSuggestion {
+  id: string;
+  name: string;
+  role: string;
+  capability: string;
+  reason: string;
+  evidence: string[];
+  confidence: "high" | "medium" | "low";
+  source: "rule" | "model";
+  instanceId?: string;
+  model?: string;
+  primary?: boolean;
+  assignTo?: string;
+  matchedAgentId?: string;
+  [key: string]: unknown;
+}
+
+export interface AgentSetupBasis {
+  goal: string;
+  files: number;
+  tasks: number;
+  assistants: number;
+  signature: string;
+  profile?: string;
+  [key: string]: unknown;
+}
+
+/** 服务端阶段 3 的蓝图：只描述建议与幂等应用，不自动创建。 */
 export interface AgentBlueprint {
   id: string;
+  planId?: string;
+  revision?: string | number;
+  title?: string;
+  summary?: string;
+  note?: string;
   at?: number;
   source?: "rule" | "llm" | "hybrid" | string;
   model?: string;
@@ -233,7 +385,34 @@ export interface AgentBlueprint {
   createdAssistantIds?: string[];
   createdConfig?: Array<{ section?: string; id?: string; label?: string }>;
   skipped?: Array<{ key?: string; label?: string; reason?: string }>;
+  basis?: Partial<AgentSetupBasis>;
+  suggestions?: AgentSuggestion[];
+  items?: AgentSuggestion[];
+  [key: string]: unknown;
 }
+
+export interface AgentSuggestPayload {
+  basis?: Partial<AgentSetupBasis>;
+  suggestions?: AgentSuggestion[];
+  agents?: AgentSuggestion[];
+  blueprint?: AgentBlueprint;
+  plan?: AgentBlueprint;
+  blueprintId?: string;
+  generatedAt?: number;
+  note?: string;
+  warnings?: string[];
+  source?: string;
+  stale?: boolean;
+  [key: string]: unknown;
+}
+
+export interface AgentSetupData {
+  basis: AgentSetupBasis;
+  suggestions: AgentSuggestion[];
+  generatedAt: number;
+  note?: string;
+  source: "server" | "rule";
+  blueprint?: AgentBlueprint;}
 
 export interface Message {
   id: string;
@@ -275,7 +454,7 @@ export interface Message {
   prompt?: string;
   files?: string[];
   minutes?: string;
-  usage?: RunUsage & { used?: number; size?: number };
+  usage?: RunUsage;
   reverted?: boolean;
   diff?: { patch?: string; untracked?: string[] };
   truncated?: boolean;
@@ -299,6 +478,16 @@ export interface Message {
   dispatchedBy?: string;
   name?: string;
   instanceId?: string;
+
+  // 子 Agent 派发：P1 只用 dispatchedBy 识别；P3 优先用 parentRunId/rootRunId/dispatchId 精确归组。
+  dispatch?: DispatchMeta;
+  agentId?: string;
+  childrenCount?: number;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  progress?: RunProgress;
+  stats?: RunStats;
 
   [key: string]: unknown;
 }
@@ -412,6 +601,7 @@ export interface Execution {
   parentRunId?: string | null;
   dispatchId?: string | null;
   agentName?: string;
+  agentId?: string;
   status?: string;
   startedAt?: number;
   step?: string;
@@ -419,7 +609,15 @@ export interface Execution {
   output?: string;
   thought?: string;
   tools?: ToolCall[];
-  usage?: RunUsage & { used?: number; size?: number };
+  usage?: RunUsage;
+  // 以下字段由服务端阶段 1 的 runs/events 接口补齐；前端按可选字段读取。
+  rootRunId?: string;
+  childrenCount?: number;
+  tokensTotal?: number | null;
+  contextUsed?: number | null;
+  contextSize?: number | null;
+  progress?: RunProgress;
+  stats?: RunStats;
   [key: string]: unknown;
 }
 

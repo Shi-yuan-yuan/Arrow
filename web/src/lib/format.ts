@@ -1,3 +1,5 @@
+import type { RunUsage } from "@/lib/types";
+
 export function timeLabel(ts?: number) {
   if (!ts) return "";
   const date = new Date(ts);
@@ -14,9 +16,22 @@ export function initial(name: string) {
   return text.length <= 2 ? text : text.slice(0, 1);
 }
 
-export function usageLabel(message: { usage?: { used?: number; size?: number } }) {
+export function formatTokens(value?: number | null) {
+  if (value == null || !Number.isFinite(value)) return "—";
+  if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `${(value / 1_000).toFixed(1)}k`;
+  return String(Math.round(value));
+}
+
+export function formatCost(value?: number | null) {
+  if (value == null || !Number.isFinite(value)) return "未知";
+  if (value > 0 && value < 0.01) return `约 ¥${value.toFixed(4)}`;
+  return `约 ¥${value.toFixed(2)}`;
+}
+
+export function usageLabel(message: { usage?: RunUsage }) {
   const usage = message?.usage;
-  if (!usage || (!usage.used && !usage.size)) return "";
+  if (!usage || (usage.used == null && usage.size == null)) return "";
   return ` · 上下文 ${usage.used ?? "-"} / ${usage.size ?? "-"}`;
 }
 

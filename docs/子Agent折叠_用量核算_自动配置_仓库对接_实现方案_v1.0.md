@@ -1644,7 +1644,47 @@ DELETE /api/projects/:id/repo[/unlink]            → 200 { ok, repo }
 
 ---
 
-**文档结束**。阶段 0 / 1 / 3 / 4 的实施记录见第 17、18、19、20 节。
+## 21. 前后端合并联调记录（2026-12-19）
+
+### 21.1 补丁与冲突
+
+- 补丁 `frontend.patch`（sha256 `e5720724…023d`）已校验通过，以 `git apply -3` 合入，覆盖 `web/` 与 `docs/` 共 25 个文件。
+- 唯一冲突：`web/src/lib/types.ts`。双方都扩了运行/用量/派发/仓库/自动配置类型，且字段名重叠但口径不同。解决方式：以服务端实际实现为准，保留 v2 用量与阶段 3/4 字段，同时吸收前端新增类型；重复的 `parentRunId/rootRunId/dispatchId/status` 去重。
+- `web/src/components/WorktreesGcSection.tsx` 引用了 `freedBytes/note`，原 `WorktreeActionResult` 未声明；已在 `web/src/lib/worktrees.ts` 补可选字段（服务端回收接口尚未返回这两项，UI 会按空值展示）。
+
+### 21.2 契约差异与调整（以服务端为准）
+
+| 区域 | 前端补丁约定 | 服务端实际 | 处理 |
+|---|---|---|---|
+| Agent 方案生成 | `POST /agents/suggest` | `POST /agents/blueprint` | 客户端改调 blueprint，`normalizeSuggestPayload` 兼容 `{ blueprint, stale }` |
+| Agent 方案应用 | `POST /agents/apply {suggestionIds}` | `POST /agents/blueprint/apply {agentKeys, configKeys}` | 客户端映射 `id → agentKeys`，配置项不自动应用 |
+| 置信度 | `high/medium/low` | `0.45~0.95` 数值 | 客户端按 `≥0.75 high / ≥0.55 medium / 其余 low` 映射 |
+| 方案来源 | `source: rule/model` | `rule/llm/hybrid` | `llm/hybrid` 映射为 `model`；每个 Agent 的 `why` 作为理由与证据 |
+| 仓库连接 | `POST /repo/connect` + `/repo/jobs/:id` | `POST /repo/clone`（202 + `cloneTask`） | `repoApi.connect` 内部改调 clone；`repoApi.job` 轮询 `GET /repo` 并翻译为 job 步骤 |
+| 连接目标 | `target=workspace/repo` | 统一克隆到 `<workspace>/repo` | 两个 target 都走 clone，仅 UI 文案不同（记录为差异，后续可拆 link 引导） |
+| 仓库状态 | `remote/status/parallel/capabilities` | `mode/dir/head/dirty/ahead/behind` | `normalizeRepoStatus` 统一映射，组件层不变 |
+| 推送 | `POST /repo/push` 无分支 | 只允许 `arrow/*`、`agent/*` | 客户端先查 branches，优先当前 Agent 分支再推送 |
+| 仓库解绑 | `DELETE /repo` | `DELETE /repo` 或 `/repo/unlink` | 均支持 |
+| 运行/派发 | `runs/dispatches/events` 宽松字段 | 阶段 1 契约 | 保留服务端字段，`RunEvent` 合并 `kind/detail/title/tool` 等前端读取字段 |
+
+### 21.3 联调验证
+
+- `npx tsc --noEmit`：通过。
+- `npm --prefix web run build`：通过（`index-BVJN7l6b.js` / `index-Cn5VFD2N.css`）。
+- `npm --prefix app test`：18 套全部通过。
+- 本地启动冒烟（`PORT=4930`）：首页 200、静态资源 200；登录后 `GET /api/projects/:id/runs`、`/dispatches`、`/repo`、`/worktrees`、`/agents/blueprint` 均 200；`POST /agents/blueprint` 生成 `primary(0.9)+data(0.73)`；未关联仓库时 `/repo/branches` 按契约返回 409。
+- 无头 Chrome 渲染验证：登录页正常渲染（`登录协作台`、表单、样式均出现），说明构建产物可被浏览器执行。
+
+### 21.4 遗留
+
+- 仓库 `target=workspace` 目前等价于克隆到 `repo/`；若要真正「关联现有工作区仓库」，需要前端补目录选择并调用 `POST /repo/link`。
+- 仓库 GC 接口尚未返回 `freedBytes/note`，前端按空值展示。
+- Agent 方案的配置项（instructions/skills 等）前端暂未提供勾选，apply 固定 `configKeys: []`。
+- 本次只合并与联调，未提交、未推送。
+
+---
+
+**文档结束**。阶段 0 / 1 / 3 / 4 与前后端联调记录见第 17、18、19、20、21 节。
 
 ### 参考来源（T3 Code 公开资料）
 

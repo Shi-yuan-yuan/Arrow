@@ -7,6 +7,7 @@ import { Modal } from "@/components/Modal";
 import { apiGet, apiPost } from "@/lib/api";
 import type { Project, WorktreeInfo } from "@/lib/types";
 import { useApp } from "@/store/app";
+import { useUi } from "@/store/ui";
 
 interface Payload {
   enabled?: boolean;
@@ -16,6 +17,7 @@ interface Payload {
 export function ParallelModal({ project, onClose }: { project: Project; onClose: () => void }) {
   const notify = useApp((store) => store.notify);
   const reload = useApp((store) => store.reload);
+  const openOverlay = useUi((store) => store.open);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [enabled, setEnabled] = useState(false);
@@ -115,6 +117,12 @@ export function ParallelModal({ project, onClose }: { project: Project; onClose:
               onClick={() => void toggle()}
             >
               {busy === "toggle" ? "处理中…" : enabled ? "关闭并行" : "开启并行"}
+            </button>
+          </div>
+          <div className="repo-banner is-warn">
+            并行工作区使用独立 repo/，合并到 main 后仍需在「代码仓库」再推送一次。
+            <button className="btn btn-ghost btn-sm" type="button" onClick={() => openOverlay("repo")}>
+              打开代码仓库
             </button>
           </div>
           <div className="exec-list">

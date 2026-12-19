@@ -48,6 +48,8 @@ export interface WorktreeActionResult {
   output?: string;
   removed?: string[];
   kept?: string[];
+  note?: string;
+  freedBytes?: number | null;
 }
 
 const root = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/worktrees`;

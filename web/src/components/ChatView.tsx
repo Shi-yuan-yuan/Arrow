@@ -3,7 +3,7 @@ import { Avatar } from "@/components/Avatar";
 import { Composer } from "@/components/Composer";
 import { GuideCard } from "@/components/GuideCard";
 import { Icon } from "@/components/icons";
-import { MessageItem } from "@/components/MessageItem";
+import { MessageStream } from "@/components/MessageStream";
 import type { Message, Project } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { useUi } from "@/store/ui";
@@ -177,10 +177,16 @@ export function ChatView({ project, mode }: { project: Project; mode: Mode }) {
         </div>
         <div className="big">协作群还没有 Agent</div>
         <p>接一位进来，它就会在这里接活。你可以在上面输入 @ 指定谁做，也可以直接说一句交给主 Agent。</p>
-        <button className="btn btn-dark btn-sm" type="button" onClick={() => openOverlay("agents")}>
-          <Icon name="plus" className="size-3.5" />
-          接入 Agent
-        </button>
+        <div className="empty-actions">
+          <button className="btn btn-dark btn-sm" type="button" onClick={() => openOverlay("agentSuggest")}>
+            <Icon name="spark" className="size-3.5" />
+            按项目内容配一位
+          </button>
+          <button className="btn btn-ghost btn-sm" type="button" onClick={() => openOverlay("agents")}>
+            <Icon name="plus" className="size-3.5" />
+            接入已有 Agent
+          </button>
+        </div>
       </div>
     );
   })();
@@ -210,13 +216,18 @@ export function ChatView({ project, mode }: { project: Project; mode: Mode }) {
           </div>
         )}
 
-        {messages.length
-          ? messages.map((message) => (
-              <div className="msg-anchor" id={`msg-${message.id}`} key={message.id}>
-                <MessageItem message={message} project={project} me={me} onAnswer={handleAnswer} onAction={handleAction} />
-              </div>
-            ))
-          : empty}
+        {messages.length ? (
+          <MessageStream
+            key={project.id}
+            messages={messages}
+            project={project}
+            me={me}
+            onAnswer={handleAnswer}
+            onAction={handleAction}
+          />
+        ) : (
+          empty
+        )}
 
         {showTyping && typing && (
           <div className="msg assistant">

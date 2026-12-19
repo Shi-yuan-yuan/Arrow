@@ -7,7 +7,9 @@ import { Prose } from "@/components/Prose";
 import { QuestionCard } from "@/components/cards/QuestionCard";
 import { ResultCard } from "@/components/cards/ResultCard";
 import { RunCard } from "@/components/cards/RunCard";
+import { SubAgentCard } from "@/components/cards/SubAgentCard";
 import { timeLabel, truncNote } from "@/lib/format";
+import { isSubAgentRun } from "@/lib/run";
 import type { Message, Project } from "@/lib/types";
 import { useApp } from "@/store/app";
 import { useUi } from "@/store/ui";
@@ -92,6 +94,15 @@ export function MessageItem({ message, project, me, onAnswer, onAction }: Props)
   const assistant =
     project.assistants?.find((item) => item.name === author) ??
     (message.platform || author === team?.name ? team : undefined);
+
+  // 派活产生的子 Agent 轮次收进折叠卡；主 Agent 自己的运行/结果卡保持原样。
+  if (isSubAgentRun(message)) {
+    return (
+      <div className="msg subagent-message">
+        <SubAgentCard message={message} project={project} assistant={assistant} onAction={onAction} />
+      </div>
+    );
+  }
 
   let body = (
     <>
