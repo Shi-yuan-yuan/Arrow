@@ -13,6 +13,8 @@ export const RUN_STORE_DEFAULTS = {
   maxBytesPerRun: 300 * 1024,
   maxRuns: 300,
   maxAgeMs: 30 * 24 * 60 * 60 * 1000,
+  maxDiskBytes: 64 * 1024 * 1024,
+  maxFiles: 1000,
   flushMs: 2000,
   textFlushMs: 500,
 };
@@ -29,10 +31,11 @@ function eventBytes(event) {
   }
 }
 
-export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, now = Date.now }) {
+export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, now = Date.now, eventLog = null }) {
   const cfg = { ...RUN_STORE_DEFAULTS, ...limits };
   let timer = null;
   let dirty = false;
+  const dirtyRuns = new Set();
   const textBuffers = new Map(); // "runId:type" -> { runId, type, text, timer }
 
   const ensure = () => {
@@ -59,6 +62,8 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
     startedAt: record.startedAt ?? null,
     endedAt: record.endedAt ?? null,
     eventCount: Array.isArray(record.events) ? record.events.length : 0,
+    eventFile: record.eventFile ?? null,
+    eventBytes: num(record.eventBytes) ?? 0,
     tokensTotal: tokensTotal(record.usage),
     contextUsed: num(record.usage?.context?.used),
     contextSize: num(record.usage?.context?.size),
@@ -70,12 +75,35 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
     if (!db) return;
     record.updatedAt = now();
     db.runIndex[record.runId] = indexOf(record);
+    dirtyRuns.add(record.runId);
+  };
+
+  const persistRun = (record) => {
+    if (!eventLog || !record?.runId) return;
+    const saved = eventLog.write(record.runId, Array.isArray(record.events) ? record.events : []);
+    if (!saved) return;
+    record.eventFile = saved.file;
+    record.eventBytes = saved.bytes;
+    record.eventCount = saved.count;
+    record.eventsHydrated = true;
+  };
+
+  const flushDirty = () => {
+    if (!eventLog || !dirtyRuns.size) return;
+    const db = ensure();
+    if (!db) return;
+    for (const runId of [...dirtyRuns]) {
+      const record = db.runEvents?.[runId];
+      if (record) persistRun(record);
+      dirtyRuns.delete(runId);
+    }
   };
 
   const schedule = () => {
     if (timer) return;
     timer = setTimeout(() => {
       timer = null;
+      flushDirty();
       if (!dirty) return;
       dirty = false;
       save();
@@ -131,7 +159,18 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
   const start = (runId, meta = {}) => {
     const db = ensure();
     if (!db || !runId) return null;
-    if (db.runEvents[runId]) return db.runEvents[runId];
+    if (db.runEvents[runId]) {
+      const existing = db.runEvents[runId];
+      if (eventLog && !existing.eventsHydrated) {
+        const events = eventLog.read(runId);
+        if (events.length) {
+          existing.events = events;
+          existing.seq = Math.max(num(existing.seq) ?? 0, ...events.map((item) => num(item.seq) ?? 0));
+        }
+        existing.eventsHydrated = true;
+      }
+      return existing;
+    }
     const record = {
       ...emptyRunRecord({ ...meta, runId }),
       messageId: meta.messageId ?? runId,
@@ -140,6 +179,7 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
     db.runEvents[runId] = record;
     append(record, "run.start", { step: meta.step ?? "接收任务", status: "working" });
     touch(record);
+    persistRun(record);
     markDirty();
     onStart?.(record);
     return record;
@@ -217,6 +257,12 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
     for (const runId of Object.keys(db.runIndex ?? {})) {
       if (!keep.has(runId)) delete db.runIndex[runId];
     }
+    const removed = eventLog?.prune?.({ keepRunIds: keep, maxDiskBytes: cfg.maxDiskBytes, maxFiles: cfg.maxFiles }) ?? [];
+    for (const runId of removed) {
+      delete db.runEvents?.[runId];
+      delete db.runIndex?.[runId];
+      dirtyRuns.delete(runId);
+    }
   };
 
   const finish = (runId, options = {}) => {
@@ -234,6 +280,7 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
       usage: record.usage ?? undefined,
     });
     touch(record);
+    persistRun(record);
     prune();
     dirty = true;
     if (timer) {
@@ -247,6 +294,7 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
 
   const flush = () => {
     flushAllText();
+    flushDirty();
     if (timer) {
       clearTimeout(timer);
       timer = null;
@@ -257,8 +305,27 @@ export function createRunStore({ getDb, save, onStart, onFinish, limits = {}, no
     }
   };
 
-  const get = (runId) => ensure()?.runEvents?.[runId] ?? null;
+  const get = (runId) => {
+    const record = ensure()?.runEvents?.[runId] ?? null;
+    if (!record) return null;
+    if (eventLog && !record.eventsHydrated) {
+      const events = eventLog.read(runId);
+      if (events.length) record.events = events;
+      record.eventsHydrated = true;
+    }
+    return record;
+  };
   const index = (runId) => ensure()?.runIndex?.[runId] ?? null;
 
-  return { start, event, appendText, usage, finish, flush, prune, get, index };
+  const stats = () => ({
+    ...(eventLog?.stats?.() ?? { dir: "", files: 0, bytes: 0 }),
+    runs: Object.keys(ensure()?.runEvents ?? {}).length,
+    external: Boolean(eventLog),
+    maxRuns: cfg.maxRuns,
+    maxEventsPerRun: cfg.maxEvents,
+    maxBytesPerRun: cfg.maxBytesPerRun,
+    maxDiskBytes: cfg.maxDiskBytes,
+  });
+
+  return { start, event, appendText, usage, finish, flush, prune, get, index, stats };
 }

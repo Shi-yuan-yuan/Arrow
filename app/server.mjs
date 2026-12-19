@@ -38,6 +38,7 @@ import { migrateToV10 } from "./lib/schema.mjs";
 import { BLUEPRINT_SECTIONS, buildProjectBrief, briefHash, ruleBlueprint, validateBlueprint, mergeBlueprint, mergeLlmBlueprint } from "./lib/blueprint.mjs";
 import { createRepoService, normalizeRepoConfig } from "./lib/repos.mjs";
 import { createRunStore } from "./lib/run-store.mjs";
+import { createRunEventLog } from "./lib/run-event-log.mjs";
 import {
   addDispatchTask,
   applyRunToDispatch,
@@ -415,12 +416,28 @@ const blobs = createBlobs({ root: WORKSPACE_DIR });
 let db = null;
 let detectCache = { at: 0, data: null };
 
-// 运行事件存储：事件写 db.runEvents，列表写 db.runIndex；默认 2 秒节流、300 个 run 上限。
+// 运行事件存储：事件写 JSONL 外置文件，db 只留摘要与索引；可用 RUN_EVENTS_JSONL=0 回退旧行为。
+const RUN_EVENTS_EXTERNAL = process.env.RUN_EVENTS_JSONL !== "0";
+const RUN_EVENT_LIMITS = {
+  maxEvents: Math.max(10, Number(process.env.RUN_EVENT_MAX_EVENTS) || 120),
+  maxBytesPerRun: Math.max(16 * 1024, Number(process.env.RUN_EVENT_MAX_BYTES) || 300 * 1024),
+  maxRuns: Math.max(10, Number(process.env.RUN_STORE_MAX_RUNS) || 300),
+  maxAgeMs: Math.max(60_000, Number(process.env.RUN_STORE_MAX_AGE_MS) || 30 * 24 * 60 * 60 * 1000),
+  maxDiskBytes: Math.max(1024 * 1024, Number(process.env.RUN_EVENT_DISK_MAX) || 64 * 1024 * 1024),
+  maxFiles: Math.max(20, Number(process.env.RUN_EVENT_MAX_FILES) || 1000),
+  flushMs: Math.max(100, Number(process.env.RUN_EVENT_FLUSH_MS) || 2000),
+};
+const RUN_EVENT_PAGE_BYTES = Math.max(16 * 1024, Number(process.env.RUN_EVENT_PAGE_BYTES) || 256 * 1024);
+const runEventLog = RUN_EVENTS_EXTERNAL
+  ? createRunEventLog({ dir: NodePath.join(DATA_DIR, "run-events"), limits: RUN_EVENT_LIMITS })
+  : null;
 const runStore = createRunStore({
   getDb: () => db,
   save: () => save(),
   onStart: (record) => attachRunToDispatch(record),
   onFinish: (record) => syncFinishedRun(record),
+  limits: RUN_EVENT_LIMITS,
+  eventLog: runEventLog,
 });
 
 // 候选模型清单：人工维护的 JSON，只做下拉提示，不代表那个 Agent 一定能用。
@@ -583,6 +600,18 @@ function writeLocalSecrets(secrets) {
   }
 }
 
+// 事件正文已经外置到 run-events/*.jsonl，db 快照只留摘要，避免 db.json 被过程事件撑大。
+function stripRunEventBodies(state) {
+  if (!state || !runEventLog) return state;
+  const runEvents = {};
+  for (const [runId, record] of Object.entries(state.runEvents ?? {})) {
+    if (!record || typeof record !== "object") continue;
+    const { events, eventsHydrated, ...rest } = record;
+    runEvents[runId] = rest;
+  }
+  return { ...state, runEvents };
+}
+
 // 把 db 里出现的所有 Key 收进本地文件，返回一份「无 Key」的副本用于写盘。
 function splitSecrets(state) {
   if (!state) return state;
@@ -598,7 +627,7 @@ function splitSecrets(state) {
       })
     : state.customModels;
   if (changed) writeLocalSecrets(secrets);
-  return { ...state, customModels: stripped };
+  return stripRunEventBodies({ ...state, customModels: stripped });
 }
 
 // 启动时把本地 Key 合回内存，让业务代码照旧读 item.apiKey。
@@ -1069,11 +1098,20 @@ function json(res, code, body) {
 }
 
 function readBody(req) {
+  const maxBody = Math.max(64 * 1024, Number(process.env.MAX_BODY_BYTES) || 1_000_000);
   return new Promise((resolve, reject) => {
     let raw = "";
+    let rejected = false;
     req.on("data", (chunk) => {
+      if (rejected) return;
       raw += chunk;
-      if (raw.length > 1_000_000) reject(new Error("内容过大"));
+      if (raw.length > maxBody) {
+        rejected = true;
+        raw = "";
+        const error = new Error(`内容过大（上限 ${Math.round(maxBody / 1024)}KB）`);
+        error.status = 413;
+        reject(error);
+      }
     });
     req.on("end", () => {
       if (!raw) return resolve({});
@@ -6311,6 +6349,7 @@ const server = NodeHttp.createServer(async (req, res) => {
         net: { code: db.net?.code ?? "", machine: db.net?.machine ?? MACHINE, urls: hostMode === "local" ? lanUrls() : [], interfaces: hostMode === "local" ? lanInterfaces() : [], port: PORT },
         mentionUnread: projects.reduce((sum, p) => sum + (p.mentionUnread ?? 0), 0),
         executions: executionList,
+        runEventsStorage: runStore.stats(),
         avatars: db.avatars ?? {},
         teamAssistant: { ...TEAM_ASSISTANT, platform: true },
       });
@@ -6683,12 +6722,21 @@ const server = NodeHttp.createServer(async (req, res) => {
       const limit = Number.isFinite(wanted) && wanted > 0 ? Math.min(Math.trunc(wanted), 200) : 50;
       const source = Array.isArray(record?.events) && record.events.length ? record.events : syntheticEventsFromMessage(message);
       const events = source.filter((event) => Number(event.seq ?? 0) > (Number.isFinite(afterSeq) ? afterSeq : 0));
-      const page = events.slice(0, limit);
+      // 硬限制单页字节数：事件再多也不让一次响应撑爆内存/带宽。
+      const page = [];
+      let bytes = 0;
+      for (const event of events.slice(0, limit)) {
+        const size = JSON.stringify(event).length;
+        if (page.length && bytes + size > RUN_EVENT_PAGE_BYTES) break;
+        page.push(event);
+        bytes += size;
+      }
       return json(res, 200, {
         runId,
         events: page,
+        bytes,
         nextSeq: page.at(-1)?.seq ?? (Number.isFinite(afterSeq) ? afterSeq : 0),
-        hasMore: events.length > limit,
+        hasMore: events.length > page.length,
         usage: record?.usage ?? message?.usage ?? null,
       });
     }
@@ -8279,7 +8327,10 @@ const server = NodeHttp.createServer(async (req, res) => {
     if (req.method === "GET") return serveStatic(pathname, res);
     return json(res, 404, { error: "没有这个地址" });
   } catch (error) {
-    return json(res, 500, { error: error?.message ?? "服务器出了点问题" });
+    const status = Number(error?.status);
+    return json(res, Number.isFinite(status) && status >= 400 && status < 600 ? status : 500, {
+      error: error?.message ?? "服务器出了点问题",
+    });
   }
 });
 

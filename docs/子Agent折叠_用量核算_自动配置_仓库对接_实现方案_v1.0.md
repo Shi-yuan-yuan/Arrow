@@ -1684,7 +1684,52 @@ DELETE /api/projects/:id/repo[/unlink]            → 200 { ok, repo }
 
 ---
 
-**文档结束**。阶段 0 / 1 / 3 / 4 与前后端联调记录见第 17、18、19、20、21 节。
+## 22. 阶段 5 实施记录（事件外置与硬化）
+
+### 22.1 事件外置
+
+- 新增 `app/lib/run-event-log.mjs`：每个 run 一个 JSONL，目录 `DATA_DIR/run-events/`；临时文件加原子重命名；runId → base64url 文件名，超长用 SHA-1。
+- `run-store` 增加 `eventLog` 注入：启动、节流刷新、结束与 `flush()` 时写文件；`db.runEvents` 只保留 `eventFile/eventBytes/eventCount` 摘要，`splitSecrets()` 落盘前剥掉 `events`。
+- `runStore.get(runId)` 在重启后按需回读 JSONL；`start()` 对已存在的 run 先回读，避免续跑覆盖历史事件。
+- `RUN_EVENTS_JSONL=0` 可回退到阶段 1 的“事件随 db 落盘”。
+
+### 22.2 容量与性能硬限制
+
+| 限制 | 默认 | 环境变量 |
+|---|---|---|
+| 单 run 事件条数 | 120 | `RUN_EVENT_MAX_EVENTS` |
+| 单 run 字节 | 300KB | `RUN_EVENT_MAX_BYTES` |
+| 单条事件字节 | 32KB | 内部常量，超出裁正文/降级 |
+| 事件目录总字节 | 64MB | `RUN_EVENT_DISK_MAX` |
+| 事件文件数 | 1000 | `RUN_EVENT_MAX_FILES` |
+| 全库 run 数 | 300 | `RUN_STORE_MAX_RUNS` |
+| 事件保留时长 | 30 天 | `RUN_STORE_MAX_AGE_MS` |
+| 事件页响应字节 | 256KB | `RUN_EVENT_PAGE_BYTES` |
+| JSON 请求体 | 1MB | `MAX_BODY_BYTES`，超出 413 |
+
+- `/api/state` 新增 `runEventsStorage`（文件数、字节、上限、warning、run 数）。
+- 事件接口返回 `bytes`；因字节预算截断时 `hasMore` 仍为 true。
+- 事件目录超限时按 mtime 淘汰最老文件，并同步清理 `db.runEvents` / `runIndex`。
+
+### 22.3 SSE 取舍
+
+本期不新增逐事件 SSE 帧。事件详情继续走 `/runs/:id/events` 分页，SSE 增量帧只承载消息、执行摘要与状态；逐事件推送（`run.delta`，16KB/帧、200ms 合并）列为后续优化。
+
+### 22.4 回归与结果
+
+- 新增 `app/tools/run-event-log-test.mjs`：文件名可逆、损坏行、单条/单 run/目录上限、重启回读、淘汰清索引。
+- `runs-api-test.mjs` 扩展：db 不再保存事件正文、`eventFile` 落库、JSONL 含 `run.end`、`/api/state` 容量字段、事件响应 `bytes`。
+- `npm --prefix app test`：19 套全部通过；`npx tsc --noEmit` 与 `npm --prefix web run build` 通过。
+
+### 22.5 遗留
+
+- JSONL 为单进程同步写，未做跨进程锁；同一 DATA_DIR 多进程仍不受支持。
+- 长 runId 的哈希文件名无法反解，目录淘汰依赖 `runIndex.eventFile`；当前 runId 均较短。
+- 远端对象存储外置未实现，Supabase 模式仍为本地 JSONL + 云端 db 快照。
+
+---
+
+**文档结束**。阶段 0 / 1 / 3 / 4 / 5 与前后端联调记录见第 17、18、19、20、21、22 节。
 
 ### 参考来源（T3 Code 公开资料）
 

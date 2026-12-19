@@ -152,6 +152,7 @@ try {
   const events = await call(`/api/projects/${projectId}/runs/${run?.runId}/events`);
   const types = (events.body.events ?? []).map((event) => event.type);
   check("事件包含 run.start/thought/command/file/text/usage/run.end", ["run.start", "thought", "command", "file", "text", "usage", "run.end"].every((type) => types.includes(type)), types.join(","));
+  check("事件响应带字节预算", typeof events.body.bytes === "number", JSON.stringify(events.body.bytes));
   eq("事件 usage token", events.body.usage?.tokens?.total, 1300);
 
   const page1 = await call(`/api/projects/${projectId}/runs/${run?.runId}/events?limit=2`);
@@ -191,8 +192,16 @@ try {
   const eventsSaved = saved.runEvents ?? {};
   check("runEvents 已落盘", Object.keys(eventsSaved).length >= 3, String(Object.keys(eventsSaved).length));
   const savedRun = Object.values(eventsSaved).find((record) => record.agentName === "RunnerA");
-  check("落盘事件不超过 120 条", (savedRun?.events ?? []).length <= 120, String((savedRun?.events ?? []).length));
-  check("落盘事件带 run.end", (savedRun?.events ?? []).at(-1)?.type === "run.end");
+  check("db 不再保存事件正文", !("events" in (savedRun ?? {})), JSON.stringify(Object.keys(savedRun ?? {})));
+  check("db 记录 eventFile", Boolean(savedRun?.eventFile), JSON.stringify(savedRun ?? {}));
+  const logFile = savedRun?.eventFile ? path.join(DATA, "run-events", savedRun.eventFile) : "";
+  const logEvents = fs.existsSync(logFile)
+    ? fs.readFileSync(logFile, "utf8").trim().split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line))
+    : [];
+  check("JSONL 事件不超过 120 条", logEvents.length > 0 && logEvents.length <= 120, String(logEvents.length));
+  check("JSONL 事件带 run.end", logEvents.at(-1)?.type === "run.end");
+  const state = await call("/api/state");
+  check("state 暴露事件容量", state.body.runEventsStorage?.external === true && typeof state.body.runEventsStorage?.bytes === "number");
 } finally {
   await stop(child);
   fs.rmSync(sandbox, { recursive: true, force: true });

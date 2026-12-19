@@ -11,6 +11,7 @@ const SUITES = [
   ["用量归一化与成本（纯函数）", "app/tools/usage-ledger-test.mjs"],
   ["用量统计", "app/tools/usage-test.mjs"],
   ["运行事件存储与派活组（纯函数）", "app/tools/run-store-test.mjs"],
+  ["运行事件外置与容量上限（JSONL）", "app/tools/run-event-log-test.mjs"],
   ["version:10 迁移", "app/tools/migration-test.mjs"],
   ["工作区探测（占用 / 领先落后 / 合并状态）", "app/tools/worktrees-core-test.mjs"],
   ["F1 工作区看板（只读列表 / 详情 / 卡片字段）", "app/tools/worktrees-f1-test.mjs"],
