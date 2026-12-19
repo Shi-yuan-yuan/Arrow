@@ -187,6 +187,26 @@ export interface BlueprintAgent {
   conflict?: string;
 }
 
+export interface BlueprintConfigItem {
+  key?: string;
+  label?: string;
+  detail?: string;
+  enabled?: boolean;
+}
+
+export interface BlueprintBrief {
+  goal?: string;
+  name?: string;
+  tasks?: Array<{ title?: string; state?: string; owner?: string }>;
+  members?: Array<{ name?: string; role?: string }>;
+  files?: Array<{ name?: string; ext?: string; folder?: string; size?: number }>;
+  repo?: { mode?: string; languages?: string[]; topDirs?: string[] };
+  agents?: Array<{ name?: string; role?: string; instanceId?: string; primary?: boolean }>;
+  config?: Record<string, number>;
+  recent?: Array<{ author?: string; kind?: string; text?: string }>;
+  [key: string]: unknown;
+}
+
 export interface AgentBlueprint {
   id: string;
   at?: number;
@@ -194,8 +214,17 @@ export interface AgentBlueprint {
   model?: string;
   status?: "proposed" | "applied" | "dismissed" | "stale" | string;
   briefHash?: string;
+  brief?: BlueprintBrief;
   agents?: BlueprintAgent[];
-  config?: Record<string, Array<{ label?: string; detail?: string }>>;
+  config?: Record<string, BlueprintConfigItem[]>;
+  selection?: { agents?: string[]; config?: string[] };
+  warnings?: string[];
+  analysisUsage?: Record<string, unknown> | null;
+  llmError?: string;
+  appliedAt?: number;
+  createdAssistantIds?: string[];
+  createdConfig?: Array<{ section?: string; id?: string; label?: string }>;
+  skipped?: Array<{ key?: string; label?: string; reason?: string }>;
 }
 
 export interface Message {

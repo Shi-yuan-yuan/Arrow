@@ -420,12 +420,14 @@ prune({ keepRuns, keepDays })
   "briefHash": "sha1:...",
   "brief": {
     "goal": "……",
-    "tasks": 6,
-    "members": ["我", "陈老师"],
-    "files": [{ "name": "三年水质.csv", "folder": "数据", "size": 120000 }],
+    "name": "水质分析",
+    "tasks": [{ "title": "整理三年数据", "state": "todo", "owner": "我" }],
+    "members": [{ "name": "我", "role": "发起人" }],
+    "files": [{ "name": "三年水质.csv", "ext": "csv", "folder": "数据", "size": 120000 }],
     "repo": { "mode": "clone", "languages": ["python"], "topDirs": ["src", "data"] },
+    "agents": [{ "name": "主 Agent", "role": "统筹", "instanceId": "codex", "primary": true }],
     "config": { "instructions": 2, "skills": 3, "mcp": 0 },
-    "recentAuthors": ["主 Agent", "Codex"]
+    "recent": [{ "author": "主 Agent", "kind": "text", "text": "……" }]
   },
   "agents": [
     {
@@ -445,16 +447,24 @@ prune({ keepRuns, keepDays })
     }
   ],
   "config": {
-    "instructions": [{ "label": "结论前先给数据来源", "detail": "……" }],
-    "skills": [{ "label": "趋势图", "detail": "……" }],
+    "instructions": [{ "key": "instructions:0", "label": "结论前先给数据来源", "detail": "……", "enabled": true }],
+    "skills": [{ "key": "skills:0", "label": "趋势图", "detail": "……", "enabled": true }],
+    "connectors": [],
+    "experts": [],
+    "schedules": [],
     "mcp": []
-  }
+  },
+  "selection": { "agents": ["primary", "data"], "config": ["instructions:0"] },
+  "warnings": [],
+  "analysisUsage": null,
+  "llmError": ""
 }
 ```
 
 - 存 `project.agentBlueprint`（当前一份）+ `project.blueprintHistory`（最近 5 份，供回退对比）。
-- `briefHash` 用于判断「项目内容变了，方案是否过期」；`status:"stale"` 时 UI 提示重新生成。
-- 应用后 `status:"applied"`，记录 `appliedAt`、`createdAssistantIds`、`skipped`。
+- `briefHash` 用于判断「项目内容变了，方案是否过期」；读取时由服务端返回 `stale:boolean`，不改写 `status`。
+- 应用后 `status:"applied"`，记录 `appliedAt`、`createdAssistantIds`、`createdConfig`、`skipped`，并把 `briefHash` 刷新为应用后的项目状态，避免「一应用就过期」。
+- `config` 只生成 `instructions/connectors/experts/skills/schedules`；`mcp` 不生成启动命令，校验时丢弃并写 warning。
 
 ### 4.6 ProjectRepo（仓库配置）
 
@@ -635,11 +645,13 @@ update.usage?.{input_tokens, output_tokens, cached_input_tokens, total_tokens}
 
 | 方法 | 路径 | 请求 | 响应 |
 |---|---|---|---|
-| POST | `/api/projects/:id/agents/blueprint` | `{ refresh?:true, source?:"rule"|"auto", includeDocText?:false }` | `{ blueprint }`（生成并保存） |
-| GET | `/api/projects/:id/agents/blueprint` | — | `{ blueprint|null, stale:boolean }` |
-| PATCH | `/api/projects/:id/agents/blueprint` | `{ agentKeys?:[], configKeys?:[], status?:"dismissed" }` | `{ blueprint }`（仅调整选择） |
-| POST | `/api/projects/:id/agents/blueprint/apply` | `{ agentKeys?:[], configKeys?:[], createGlobal?:false }` | `{ created:[], skipped:[], blueprint }` |
-| POST | `/api/projects/:id/config/apply` | `{ section, items:[] }` | `{ added:[], skipped:[] }`（批量，供方案应用） |
+| POST | `/api/projects/:id/agents/blueprint` | `{ source?:"rule"|"auto"|"llm", useLLM?:boolean, includeDocText?:false }` | `{ blueprint, stale:false }`（生成并保存；`includeDocText` 当前不读取正文） |
+| GET | `/api/projects/:id/agents/blueprint` | — | `{ blueprint|null, stale:boolean }`（成员可读） |
+| PATCH | `/api/projects/:id/agents/blueprint` | `{ agentKeys?:[], configKeys?:[], status?:"dismissed", agents?:[] }` | `{ blueprint }`（仅调整勾选/状态，不创建） |
+| POST | `/api/projects/:id/agents/blueprint/apply` | `{ agentKeys?:[], configKeys?:[], force?:true }` | `{ created:[], skipped:[], createdConfig:[], blueprint }`；过期返回 409 `{ stale:true }` |
+| POST | `/api/projects/:id/config/apply` | `{ section, items:[] }` | `{ added:[], skipped:[] }`（批量，供方案应用；`mcp` 返回 400） |
+
+生成与应用仅组长/管理员可用；`source` 默认 `rule`，`auto` 只有存在自定义模型且 `useLLM !== false` 才调用 LLM，`llm` 强制尝试、失败回退规则方案并写 `llmError`。
 
 #### 仓库
 
@@ -1171,6 +1183,8 @@ Provider 适配器只做三件事：
 
 ### 阶段 3：按项目内容自动配置 Agent
 
+> **状态：已实施（2026-12-19，服务端）**。实施记录见第 19 节；前端 P2/P3 已按本文类型契约完成。
+
 **范围**
 
 - 新增 `app/lib/blueprint.mjs`：`buildProjectBrief/ruleBlueprint/validateBlueprint/mergeBlueprint`。
@@ -1259,6 +1273,7 @@ Provider 适配器只做三件事：
 | 纯函数 | `usage-ledger-test.mjs` | 四种 provider 形状、累加、unknown、分项成本 |
 | 纯函数 | `blueprint-test.mjs` | 信号识别、角色上限、不可用实例过滤、幂等合并 |
 | 纯函数 | `repo-test.mjs` | provider 识别、URL 解析、分支白名单、错误映射 |
+| 接口 | `blueprint-api-test.mjs` | 生成/预览/过期判定/勾选调整/幂等应用/配置去重/LLM 回退/权限 |
 | 接口 | `api-tests.mjs` 扩展 | runs/dispatches/events、usage v2、blueprint apply、repo status |
 | E2E | `e2e-rules.mjs` / 新 `e2e-dispatch.mjs` | 主 Agent 派 2 子任务 → 折叠 → 详情 → token |
 | 前端 | `npm --prefix web run build` + 手工/浏览器验收 | 折叠、展开、待确认、刷新保持 |
@@ -1467,7 +1482,82 @@ GET /api/projects/:id/dispatches?limit=50&before=
 
 ---
 
-**文档结束**。阶段 0 / 1 的实施记录见第 17、18 节。
+## 19. 阶段 3 实施记录（2026-12-19）
+
+### 19.1 已落地范围
+
+| 能力 | 实现 |
+|---|---|
+| 项目简报 | `buildProjectBrief()` 默认只含目标、任务、成员、资料文件名/扩展名/大小、语言与顶层目录、现有 Agent、配置计数、最近 10 条摘要；过滤 `.env`、`secrets.local.json`、`*.key/pem/p12/pfx`；总长 ≤8KB、资料 ≤50 份 |
+| 仓库信号 | `scanWorkspaceSignals()` 只读工作区目录结构与扩展名（≤1500 文件、深度 3，跳过 `.git/node_modules/dist/build/...`），不读正文、不读 git URL |
+| 规则引擎 | 8 类角色模板（主/数据/开发/测试/写作/调研/评审/运维）；按表格、代码、文档、测试目录与目标关键词打分；角色上限 5；无信号回退调研角色；每角色带 `why/confidence` |
+| 执行器选择 | `availableExecutors()` 合并扫描缓存中 `configured/ready`、`localProviderInstances()`、自定义模型（`api:<id>`）；模型取 `modelCatalogFor()`/`defaultModelFor()`；无执行器时 `instanceId` 空、`available:false` 并给引导文案 |
+| LLM 增强 | `source:"auto"|"llm"` 时用现有 `customChat`（`tools:false`，禁止工具调用）；严格 JSON 解析后 `mergeLlmBlueprint()` 并入规则方案；默认 60s 超时（`BLUEPRINT_LLM_TIMEOUT_MS` 可调），失败回退规则并写 `llmError` + warning |
+| 预览与时效 | `briefHash = sha1:<稳定 JSON>`；`GET` 返回 `{ blueprint, stale }`；项目资料/任务/Agent/配置变化后判定过期 |
+| 幂等应用 | `applyBlueprint()` 复用 `attachAssistant()`；按 `name`/`agentId`/`blueprintId+blueprintKey` 去重；主 Agent 互斥；配置按 `label` 去重；异常时内存级回滚；写 `status/appliedAt/createdAssistantIds/createdConfig/skipped` 与审计 `blueprint.apply` |
+| 只建议不安装 | 生成只写 `project.agentBlueprint` 并把上一份压入 `blueprintHistory`（保留 5 份）；不写 `db.agents`、不安装 CLI、不创建助手；apply 也只创建项目内助手 |
+| 应用后时效 | apply 结束时把 `briefHash` 刷新为应用后的项目状态，避免「一应用就过期」，保证重复应用返回 `skipped` 而不是 409 |
+| 权限 | `GET` 成员可读；生成 / 调整 / 应用 / 批量配置仅组长或管理员 |
+
+### 19.2 接口契约
+
+```text
+POST /api/projects/:id/agents/blueprint
+  body { source?:"rule"|"auto"|"llm", useLLM?:boolean, includeDocText?:false }
+  → { blueprint, stale:false }
+
+GET /api/projects/:id/agents/blueprint
+  → { blueprint|null, stale:boolean }
+
+PATCH /api/projects/:id/agents/blueprint
+  body { agentKeys?:[], configKeys?:[], status?:"dismissed", agents?:[] }
+  → { blueprint }            // 只调整勾选/状态，不创建任何东西
+
+POST /api/projects/:id/agents/blueprint/apply
+  body { agentKeys?:[], configKeys?:[], force?:true }
+  → { created:[Assistant], skipped:[{key,reason}], createdConfig:[{section,id,label}], blueprint }
+  → 409 { error, stale:true }   // 方案过期且未 force
+
+POST /api/projects/:id/config/apply
+  body { section, items:[{label,detail?}] }
+  → { added:[ConfigItem], skipped:[{label,reason}] }   // 非白名单分区 400
+```
+
+`AgentBlueprint` 主要字段：`id/at/source/model/status/briefHash/brief/agents/config/selection/warnings/analysisUsage/llmError/appliedAt/createdAssistantIds/createdConfig/skipped`。`agents[].key` 为角色键，`config[section][].key` 为 `section:index`，apply 与 PATCH 都用这两个键。
+
+### 19.3 采用的默认口径
+
+| 项 | 口径 |
+|---|---|
+| 触发方式 | 只在用户点按钮时生成，预览后手动应用；不自动创建、不自动安装 |
+| 落点 | 默认只写项目内 `assistants` 与 `config`，不写全局 `db.agents` |
+| LLM | 默认关闭（`source:"rule"`）；`auto` 需要已有自定义模型；brief 默认不含正文，`includeDocText` 当前只保留字段、不读取正文 |
+| MCP | 不生成启动命令；`validateBlueprint()` 会丢弃 `mcp` 并写 warning |
+| 过期 | 生成时记录 `briefHash`；apply 前校验，过期返回 409，需重新生成或显式 `force` |
+| 应用后 | 刷新 `briefHash` 到应用后的项目状态；重复 apply 不重复创建，返回 `skipped` |
+
+### 19.4 改动文件
+
+- 新增：`app/lib/blueprint.mjs`、`app/tools/blueprint-test.mjs`、`app/tools/blueprint-api-test.mjs`
+- 修改：`app/server.mjs`（brief/规则/执行器/LLM/应用 helper 与 5 条路由、`attachAssistant()` 抽取、`customChat` 支持 `tools:false`、`recordAudit` 支持延迟保存）、`app/tools/run-tests.mjs`、`web/src/lib/types.ts`
+
+### 19.5 测试结果
+
+- `node app/tools/blueprint-test.mjs`：31 项全通过（brief 隐私/8KB、空项目兜底、CSV 数据角色、Python 仓库、执行器与模型、上限/主 Agent 唯一/配置去重/mcp 丢弃、PATCH 与 LLM 合并）。
+- `node app/tools/blueprint-api-test.mjs`：60 项全通过（生成、预览、过期、勾选、幂等应用、配置去重、LLM 回退、无方案 404、过期 409、权限 403）。
+- `npm --prefix app test`：16 套回归全部通过；`npm --prefix web run build` 通过。
+
+### 19.6 阶段 3 遗留
+
+- LLM 增强目前只取 `customModelList()[0]`，尚未按团队模型设置或 ACP 实例路由；分析用量只记在 `analysisUsage`，未并入内部 run 账本。
+- 无执行器时 apply 会跳过角色（只给建议），前端需明确提示「先去设置接入」；若后续希望「先建空实例助手」，需要单独开关。
+- 工作区语言扫描按扩展名统计，混合语言仓库只取前 8 个；未解析依赖清单（`package.json/requirements.txt`）来区分前后端。
+- `includeDocText` 字段保留但未实现正文读取，正文外发仍需单独设计与提示。
+- blueprint 尚未接入 SSE 专用帧，前端依赖 `broadcast()` 后的项目快照刷新。
+
+---
+
+**文档结束**。阶段 0 / 1 / 3 的实施记录见第 17、18、19 节。
 
 ### 参考来源（T3 Code 公开资料）
 

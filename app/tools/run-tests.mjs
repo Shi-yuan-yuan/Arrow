@@ -19,6 +19,8 @@ const SUITES = [
   ["F4 回收与占用（未合并/有改动拒绝 / prune）", "app/tools/worktrees-f4-test.mjs"],
   ["接口回归（diff / 检查点 / 用量 / 续跑 / 租约）", "app/tools/api-tests.mjs"],
   ["运行与派活接口（事件 / token / 多 @）", "app/tools/runs-api-test.mjs"],
+  ["自动配置方案（纯函数）", "app/tools/blueprint-test.mjs"],
+  ["自动配置接口（生成 / 预览 / 幂等应用 / LLM 回退）", "app/tools/blueprint-api-test.mjs"],
 ];
 
 let failed = 0;

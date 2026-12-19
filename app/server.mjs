@@ -35,6 +35,7 @@ import { createLeaseRegistry, describeLease } from "./lib/leases.mjs";
 import { createWorktreeService } from "./lib/worktrees.mjs";
 import { deriveRunStatus, runLink } from "./lib/run-events.mjs";
 import { migrateToV10 } from "./lib/schema.mjs";
+import { BLUEPRINT_SECTIONS, buildProjectBrief, briefHash, ruleBlueprint, validateBlueprint, mergeBlueprint, mergeLlmBlueprint } from "./lib/blueprint.mjs";
 import { createRunStore } from "./lib/run-store.mjs";
 import {
   addDispatchTask,
@@ -2688,7 +2689,8 @@ async function customChat(provider, model, messages, controller, options = {}) {
     let convo = trimToInputLimit(messages, provider.inputLimit);
     let lastText = "";
     let totalUsage = null;
-    const rounds = advanced.tools && !advanced.responses ? 4 : 1;
+    const toolsEnabled = Boolean(advanced.tools) && !advanced.responses && options.tools !== false;
+    const rounds = toolsEnabled ? 4 : 1;
     for (let round = 0; round < rounds; round += 1) {
       if (advanced.responses) {
         const data = await postJson(responsesEndpoint(provider.baseUrl), headers, {
@@ -2707,14 +2709,14 @@ async function customChat(provider, model, messages, controller, options = {}) {
         max_tokens: maxTokens,
         stream: false,
         ...(advanced.thinking ? { reasoning_effort: "medium" } : {}),
-        ...(advanced.tools ? { tools: CUSTOM_TOOLS, tool_choice: "auto" } : {}),
+        ...(toolsEnabled ? { tools: CUSTOM_TOOLS, tool_choice: "auto" } : {}),
       }, controller);
       const roundUsage = normalizeUsage(data?.usage, { provider: "custom:openai", model: modelId, at: now() });
       if (roundUsage) totalUsage = mergeUsage(totalUsage, roundUsage);
       const message = data?.choices?.[0]?.message ?? {};
       lastText = String(message.content ?? "").trim();
       const calls = Array.isArray(message.tool_calls) ? message.tool_calls.slice(0, 4) : [];
-      if (!advanced.tools || !calls.length) return { text: lastText, usage: totalUsage, model: modelId };
+      if (!toolsEnabled || !calls.length) return { text: lastText, usage: totalUsage, model: modelId };
       convo = [
         ...convo,
         { role: "assistant", content: message.content ?? "", tool_calls: calls },
@@ -3523,6 +3525,360 @@ function revertResult(project, messageId) {
 function workspaceRoot() {
   const custom = db.settings?.workspaceDir;
   return custom ? NodePath.resolve(custom) : WORKSPACE_DIR;
+}
+
+// ---------- 自动配置：项目简报、规则方案与蓝图应用 ----------
+
+function scanWorkspaceSignals(projectId) {
+  const base = NodePath.join(workspaceRoot(), String(projectId ?? ""));
+  const result = { languages: [], topDirs: [] };
+  if (!projectId || !NodeFs.existsSync(base)) return result;
+  const skip = new Set([".git", "node_modules", "dist", "build", "public", "data", ".venv", "venv", "__pycache__", ".next", "coverage"]);
+  const counts = new Map();
+  let seen = 0;
+  try {
+    for (const entry of NodeFs.readdirSync(base, { withFileTypes: true })) {
+      if (entry.isDirectory() && !skip.has(entry.name) && !entry.name.startsWith(".")) result.topDirs.push(entry.name);
+    }
+  } catch {
+    return result;
+  }
+  const walk = (dir, depth) => {
+    if (depth > 3 || seen > 1500) return;
+    let entries;
+    try {
+      entries = NodeFs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (seen > 1500) break;
+      if (entry.name.startsWith(".")) continue;
+      if (entry.isDirectory()) {
+        if (!skip.has(entry.name)) walk(NodePath.join(dir, entry.name), depth + 1);
+        continue;
+      }
+      seen += 1;
+      const ext = NodePath.extname(entry.name).slice(1).toLowerCase();
+      if (ext) counts.set(ext, (counts.get(ext) ?? 0) + 1);
+    }
+  };
+  walk(base, 1);
+  const languageNames = {
+    py: "python", ts: "typescript", tsx: "typescript", js: "javascript", jsx: "javascript",
+    go: "go", java: "java", rs: "rust", rb: "ruby", php: "php", cs: "csharp", cpp: "cpp", c: "c",
+  };
+  result.languages = [...counts.entries()]
+    .filter(([ext]) => languageNames[ext])
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 8)
+    .map(([ext]) => languageNames[ext]);
+  return result;
+}
+
+function blueprintRepoBrief(project) {
+  const scan = scanWorkspaceSignals(project.id);
+  return {
+    mode: project.repo?.mode ?? "none",
+    languages: scan.languages,
+    topDirs: scan.topDirs,
+  };
+}
+
+function blueprintBriefFor(project) {
+  return buildProjectBrief(project, { repo: blueprintRepoBrief(project) });
+}
+
+function availableExecutors() {
+  const found = new Map();
+  const add = (item) => {
+    if (!item?.instanceId || item.instanceId === "demo" || found.has(item.instanceId)) return;
+    const models = (modelCatalogFor(item.instanceId) ?? [])
+      .map((model) => ({ id: String(model?.id ?? "").trim(), label: String(model?.label ?? model?.id ?? "") }))
+      .filter((model) => model.id);
+    const fallback = defaultModelFor(item.instanceId);
+    if (!models.length && fallback) models.push({ id: fallback, label: fallback });
+    found.set(item.instanceId, {
+      instanceId: item.instanceId,
+      name: String(item.name ?? item.instanceId),
+      models,
+      model: fallback ?? models[0]?.id ?? "",
+      available: true,
+    });
+  };
+  for (const item of scanCache.result?.items ?? []) {
+    if (item?.instanceId === "demo") continue;
+    if (item?.status === "configured" || item?.status === "ready") add(item);
+  }
+  for (const item of localProviderInstances()) add(item);
+  for (const provider of customModelList()) {
+    add({ instanceId: `api:${provider.id}`, name: provider.name });
+  }
+  return [...found.values()];
+}
+
+function attachAssistant(project, body = {}) {
+  const name = String(body.name ?? "").trim();
+  if (!name) return { error: "先给助手起个名字", status: 400 };
+  const agentId = String(body.agentId ?? "").trim();
+  const blueprintKey = String(body.blueprintKey ?? "").trim();
+  const blueprintId = String(body.blueprintId ?? "").trim();
+  const duplicate = project.assistants.find(
+    (assistant) =>
+      (agentId && assistant.agentId === agentId) ||
+      (blueprintKey && blueprintId && assistant.blueprintId === blueprintId && assistant.blueprintKey === blueprintKey),
+  );
+  if (duplicate) return { assistant: duplicate, duplicate: true };
+  const capability = String(body.capability ?? "").trim();
+  const artifactFolder = safeFileName(String(body.artifactFolder ?? "").trim(), "");
+  const assistant = {
+    id: uid("a"),
+    name,
+    role: String(body.role ?? "协作助手"),
+    owner: String(body.owner ?? "我"),
+    color: String(body.color ?? "#1c1c20"),
+    status: "ready",
+    note: capability || "刚接入，还没有任务",
+    instanceId: String(body.instanceId ?? "").trim() || undefined,
+    agentId: agentId || undefined,
+    model: String(body.model ?? "").trim() || undefined,
+    primary: Boolean(body.primary),
+    capability,
+    ...(artifactFolder ? { artifactFolder } : {}),
+    ...(blueprintId ? { blueprintId } : {}),
+    ...(blueprintKey ? { blueprintKey } : {}),
+  };
+  if (assistant.primary) {
+    for (const other of project.assistants) other.primary = false;
+    project.assistants.unshift(assistant);
+  } else {
+    project.assistants.push(assistant);
+  }
+  return { assistant };
+}
+
+function applyConfigItems(project, section, items = []) {
+  if (!BLUEPRINT_SECTIONS.includes(section)) return { added: [], skipped: [{ label: section, reason: "不支持的配置分区" }] };
+  project.config = normalizeConfig(project.config);
+  const added = [];
+  const skipped = [];
+  const existing = new Set((project.config[section] ?? []).map((item) => String(item.label ?? "").toLowerCase()));
+  for (const item of Array.isArray(items) ? items : []) {
+    const label = String(item?.label ?? "").trim();
+    if (!label) continue;
+    if (existing.has(label.toLowerCase())) {
+      skipped.push({ label, reason: "已存在同名配置" });
+      continue;
+    }
+    const row = {
+      id: uid("cfg"),
+      label,
+      detail: String(item?.detail ?? "").trim(),
+      enabled: item?.enabled !== false,
+    };
+    project.config[section].push(row);
+    existing.add(label.toLowerCase());
+    added.push(row);
+  }
+  return { added, skipped };
+}
+
+function parseJsonObject(text) {
+  const raw = String(text ?? "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("模型没有返回 JSON 对象");
+  return JSON.parse(raw.slice(start, end + 1));
+}
+
+async function refineBlueprintWithLlm(brief, base, executors) {
+  const provider = customModelList()[0];
+  if (!provider) throw new Error("没有可用的自定义模型");
+  const controller = new AbortController();
+  const timeout = Math.max(500, Number(process.env.BLUEPRINT_LLM_TIMEOUT_MS ?? 60_000) || 60_000);
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const result = await customChat(
+      provider,
+      provider.model,
+      [
+        {
+          role: "system",
+          content:
+            "你是项目配置助手。只输出 JSON，不解释，不调用工具。输出结构：{\"agents\":[{\"key\":\"data\",\"name\":\"\",\"role\":\"\",\"why\":\"\",\"instanceId\":\"\",\"model\":\"\",\"capability\":\"\",\"artifactFolder\":\"\",\"primary\":false,\"skills\":[],\"confidence\":0.8}],\"config\":{\"instructions\":[{\"label\":\"\",\"detail\":\"\"}],\"connectors\":[],\"experts\":[],\"skills\":[],\"schedules\":[]}}。角色最多 5 个，必须有一个 primary；instanceId/model 只能从 availableInstances 里选；不确定就少给，不要凑数。",
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            brief,
+            availableInstances: executors,
+            ruleAgents: base.agents,
+          }),
+        },
+      ],
+      controller,
+      { tools: false },
+    );
+    const candidate = parseJsonObject(result.text);
+    const merged = mergeLlmBlueprint(base, candidate, { availableInstances: executors });
+    merged.model = result.model ?? provider.model;
+    merged.analysisUsage = result.usage ?? null;
+    return merged;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function generateBlueprint(project, body = {}) {
+  const brief = blueprintBriefFor(project);
+  const executors = availableExecutors();
+  let blueprint = {
+    ...ruleBlueprint(brief, { availableInstances: executors }),
+    id: uid("bp"),
+    at: now(),
+    model: "",
+    status: "proposed",
+    briefHash: briefHash(brief),
+  };
+  blueprint = validateBlueprint(blueprint, { availableInstances: executors });
+  const source = String(body.source ?? "rule");
+  const wantsLlm = source === "llm" || (source === "auto" && body.useLLM !== false && customModelList().length > 0);
+  if (wantsLlm) {
+    try {
+      blueprint = await refineBlueprintWithLlm(brief, blueprint, executors);
+      blueprint.id = uid("bp");
+      blueprint.at = now();
+      blueprint.status = "proposed";
+      blueprint.briefHash = briefHash(brief);
+      blueprint = validateBlueprint(blueprint, { availableInstances: executors });
+    } catch (error) {
+      blueprint.llmError = String(error?.message ?? error).slice(0, 200);
+      blueprint.warnings = [...(blueprint.warnings ?? []), "LLM 增强不可用，已回退规则方案"];
+    }
+  }
+  const previous = project.agentBlueprint;
+  if (previous) {
+    project.blueprintHistory = [previous, ...(Array.isArray(project.blueprintHistory) ? project.blueprintHistory : [])]
+      .filter((item) => item && item.id !== blueprint.id)
+      .slice(0, 5);
+  }
+  project.agentBlueprint = blueprint;
+  save();
+  broadcast();
+  return blueprint;
+}
+
+function blueprintIsStale(project, blueprint) {
+  if (!project || !blueprint?.briefHash) return false;
+  return briefHash(blueprintBriefFor(project)) !== blueprint.briefHash;
+}
+
+function applyBlueprint(project, blueprint, body = {}, actor = "我") {
+  const agentKeys = Array.isArray(body.agentKeys)
+    ? body.agentKeys
+    : Array.isArray(blueprint.selection?.agents)
+      ? blueprint.selection.agents
+      : blueprint.agents.filter((agent) => agent.available !== false).map((agent) => agent.key);
+  const configKeys = Array.isArray(body.configKeys)
+    ? body.configKeys
+    : Array.isArray(blueprint.selection?.config)
+      ? blueprint.selection.config
+      : BLUEPRINT_SECTIONS.flatMap((section) => (blueprint.config?.[section] ?? []).map((item) => item.key));
+
+  const created = [];
+  const skipped = [];
+  const createdConfig = [];
+  try {
+    for (const key of agentKeys) {
+      const agent = blueprint.agents.find((item) => item.key === key);
+      if (!agent) {
+        skipped.push({ key, reason: "角色不存在" });
+        continue;
+      }
+      if (agent.available === false) {
+        skipped.push({ key, reason: agent.conflict || "执行器不可用" });
+        continue;
+      }
+      const exists = project.assistants.find(
+        (assistant) =>
+          assistant.name === agent.name ||
+          (agent.agentId && assistant.agentId === agent.agentId) ||
+          (assistant.blueprintId === blueprint.id && assistant.blueprintKey === agent.key),
+      );
+      if (exists) {
+        skipped.push({ key, reason: "已存在同名或同来源助手" });
+        continue;
+      }
+      const outcome = attachAssistant(project, {
+        name: agent.name,
+        role: agent.role,
+        capability: agent.capability,
+        artifactFolder: agent.artifactFolder,
+        instanceId: agent.instanceId,
+        model: agent.model,
+        primary: agent.primary,
+        blueprintId: blueprint.id,
+        blueprintKey: agent.key,
+        owner: actor,
+      });
+      if (outcome.error) {
+        skipped.push({ key, reason: outcome.error });
+        continue;
+      }
+      created.push(outcome.assistant);
+      if (outcome.duplicate) skipped.push({ key, reason: "已存在" });
+    }
+
+    for (const key of configKeys) {
+      const section = String(key).split(":")[0];
+      if (!BLUEPRINT_SECTIONS.includes(section)) {
+        skipped.push({ key, reason: "不支持的配置分区" });
+        continue;
+      }
+      const item = (blueprint.config?.[section] ?? []).find((row) => row.key === key);
+      if (!item) {
+        skipped.push({ key, reason: "配置项不存在" });
+        continue;
+      }
+      const result = applyConfigItems(project, section, [item]);
+      createdConfig.push(...result.added.map((row) => ({ section, id: row.id, label: row.label })));
+      skipped.push(...result.skipped.map((row) => ({ key, reason: row.reason })));
+    }
+  } catch (error) {
+    for (const assistant of created) {
+      const index = project.assistants.findIndex((item) => item.id === assistant.id);
+      if (index >= 0) project.assistants.splice(index, 1);
+    }
+    for (const item of createdConfig) {
+      const list = project.config?.[item.section] ?? [];
+      const index = list.findIndex((row) => row.id === item.id);
+      if (index >= 0) list.splice(index, 1);
+    }
+    throw error;
+  }
+
+  blueprint.status = "applied";
+  blueprint.appliedAt = now();
+  blueprint.createdAssistantIds = created.map((assistant) => assistant.id);
+  blueprint.createdConfig = createdConfig;
+  blueprint.skipped = skipped;
+  blueprint.selection = { agents: agentKeys, config: configKeys };
+  // 应用本身会改项目（多出助手与配置），把时效基准更新到应用后的状态，
+  // 否则一应用就过期，重复应用会被 409 挡住，幂等就形同虚设。
+  blueprint.briefHash = briefHash(blueprintBriefFor(project));
+  recordAudit(
+    {
+      kind: "blueprint.apply",
+      projectId: project.id,
+      by: actor,
+      blueprintId: blueprint.id,
+      created: created.length,
+      configs: createdConfig.length,
+      skipped: skipped.length,
+    },
+    { save: false },
+  );
+  return { created, skipped, createdConfig, blueprint };
 }
 
 function workspaceFor(projectId) {
@@ -6545,6 +6901,85 @@ const server = NodeHttp.createServer(async (req, res) => {
       return NodeFs.createReadStream(target).pipe(res);
     }
 
+    // 自动配置：生成/读取/调整/应用 blueprint。只写方案与勾选项，不自动安装执行器。
+    const blueprintMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agents\/blueprint(?:\/(apply))?$/);
+    if (blueprintMatch) {
+      const project = findProject(blueprintMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const me = personOf(req);
+      const isApply = blueprintMatch[2] === "apply";
+      if (!isApply && req.method === "GET") {
+        const blueprint = project.agentBlueprint ?? null;
+        return json(res, 200, {
+          blueprint,
+          stale: blueprint ? blueprintIsStale(project, blueprint) : false,
+        });
+      }
+      if (!isAdmin(project, me.name)) return json(res, 403, { error: "只有组长或管理员能生成或应用 Agent 方案" });
+      if (isApply && req.method === "POST") {
+        const blueprint = project.agentBlueprint;
+        if (!blueprint) return json(res, 404, { error: "还没有 Agent 方案，先生成一份" });
+        const body = await readBody(req);
+        if (blueprintIsStale(project, blueprint) && !body.force) {
+          return json(res, 409, { error: "项目内容已经变化，方案过期了，请重新生成", stale: true });
+        }
+        try {
+          const result = applyBlueprint(project, blueprint, body, me.name);
+          save();
+          broadcast();
+          return json(res, 200, result);
+        } catch (error) {
+          return json(res, 500, { error: `应用方案失败：${String(error?.message ?? error).slice(0, 200)}` });
+        }
+      }
+      if (req.method === "POST") {
+        const body = await readBody(req);
+        if (body.includeDocText) {
+          // 阶段 3 不读取资料正文；保留字段只为后续显式开关。
+          body.source = body.source ?? "rule";
+        }
+        const blueprint = await generateBlueprint(project, body);
+        return json(res, 200, { blueprint, stale: false });
+      }
+      if (req.method === "PATCH") {
+        if (!project.agentBlueprint) return json(res, 404, { error: "还没有 Agent 方案，先生成一份" });
+        const body = await readBody(req);
+        let blueprint = mergeBlueprint(project.agentBlueprint, {
+          ...(body.status ? { status: body.status } : {}),
+          ...(Array.isArray(body.agentKeys) || Array.isArray(body.configKeys)
+            ? {
+                selection: {
+                  agents: Array.isArray(body.agentKeys) ? body.agentKeys : project.agentBlueprint?.selection?.agents,
+                  config: Array.isArray(body.configKeys) ? body.configKeys : project.agentBlueprint?.selection?.config,
+                },
+              }
+            : {}),
+          ...(Array.isArray(body.agents) ? { agents: body.agents } : {}),
+        });
+        blueprint = validateBlueprint(blueprint, { availableInstances: availableExecutors() });
+        project.agentBlueprint = blueprint;
+        save();
+        broadcast();
+        return json(res, 200, { blueprint });
+      }
+      return json(res, 405, { error: "不支持这个操作" });
+    }
+
+    const configApplyMatch = pathname.match(/^\/api\/projects\/([^/]+)\/config\/apply$/);
+    if (configApplyMatch && req.method === "POST") {
+      const project = findProject(configApplyMatch[1]);
+      if (!project) return json(res, 404, { error: "没有这个项目" });
+      const me = personOf(req);
+      if (!isAdmin(project, me.name)) return json(res, 403, { error: "只有组长或管理员能批量应用配置" });
+      const body = await readBody(req);
+      const section = String(body.section ?? "");
+      if (!BLUEPRINT_SECTIONS.includes(section)) return json(res, 400, { error: "没有这类配置" });
+      const result = applyConfigItems(project, section, body.items);
+      save();
+      broadcast();
+      return json(res, 200, result);
+    }
+
     const rest = pathname.match(/^\/api\/projects\/([^/]+)(?:\/([a-z-]+)(?:\/([^/]+))?)?$/);
     if (rest) {
       const project = findProject(rest[1]);
@@ -6992,36 +7427,11 @@ const server = NodeHttp.createServer(async (req, res) => {
 
       if (action === "assistants" && req.method === "POST") {
         const body = await readBody(req);
-        const name = String(body.name ?? "").trim();
-        if (!name) return json(res, 400, { error: "先给助手起个名字" });
-        const agentId = String(body.agentId ?? "").trim();
-        const duplicate = agentId ? project.assistants.find((a) => a.agentId === agentId) : null;
-        if (duplicate) return json(res, 200, { assistant: duplicate, duplicate: true });
-        const capability = String(body.capability ?? "").trim();
-        const artifactFolder = safeFileName(String(body.artifactFolder ?? "").trim(), "");
-        const assistant = {
-          id: uid("a"),
-          name,
-          role: String(body.role ?? "协作助手"),
-          owner: "我",
-          color: String(body.color ?? "#1c1c20"),
-          status: "ready",
-          note: capability || "刚接入，还没有任务",
-          instanceId: String(body.instanceId ?? "").trim() || undefined,
-          agentId: agentId || undefined,
-          primary: Boolean(body.primary),
-          capability,
-          ...(artifactFolder ? { artifactFolder } : {}),
-        };
-        if (assistant.primary) {
-          for (const other of project.assistants) other.primary = false;
-          project.assistants.unshift(assistant);
-        } else {
-          project.assistants.push(assistant);
-        }
+        const outcome = attachAssistant(project, { ...body, owner: personOf(req).name });
+        if (outcome.error) return json(res, outcome.status ?? 400, { error: outcome.error });
         save();
         broadcast();
-        return json(res, 201, { assistant });
+        return json(res, outcome.duplicate ? 200 : 201, outcome.duplicate ? { assistant: outcome.assistant, duplicate: true } : { assistant: outcome.assistant });
       }
 
       const assistantMatch = rest[3];
@@ -7837,11 +8247,11 @@ const remoteHub = mountRemoteAgents(server, {
 });
 
 // 规则四：审计只记事实，不记正文。谁派的、谁干的、花了多少。
-function recordAudit(entry) {
+function recordAudit(entry, options = {}) {
   db.audits = Array.isArray(db.audits) ? db.audits : [];
   db.audits.unshift({ id: uid("au"), at: now(), ...entry });
   if (db.audits.length > 200) db.audits.length = 200;
-  save();
+  if (options.save !== false) save();
 }
 
 // 规则二：一句话里出现「写/保存/导出」这类动作，就要求 write 能力；要看文件要 read。
